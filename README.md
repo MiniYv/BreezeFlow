@@ -13,7 +13,7 @@ QQ NT 协议端运行时
 BreezeFlow 使用 QQ NT 客户端自身的本地服务读取消息和事件，再通过 OneBot v11 对外提供 HTTP、WebSocket 和管理面板接口。它还可以把当前注册的 OneBot 动作动态暴露为 MCP 工具，接入 DSH、Claude Desktop、Cursor 等 MCP 客户端。它不模拟 QQ 协议，业务决策、事件归一化、动作执行和数据存储都在独立的 Go daemon 中完成。
 
 ```text
-QQ 客户端
+QQ NT 客户端
   └─ 平台 native bridge（C）→ JS bridge → 本地事件/RPC 通道
                                       │
 obrtd（Go）→ 事件归一化、动作、OneBot v11、HTTP、WebSocket、WebUI
@@ -26,7 +26,7 @@ obrtd（Go）→ 事件归一化、动作、OneBot v11、HTTP、WebSocket、WebU
 - Node/V8/N-API：QQ 进程内 JS bridge
 - OneBot v11：HTTP 与 WebSocket API、事件和动作
 - React/Vite：内嵌管理 WebUI
-- SQLite/bbolt：运行数据、身份和消息索引
+- bbolt：运行数据、身份和消息索引
 - Xvfb、x11vnc、noVNC：无头 Linux 图形环境
 
 ## 平台状态
