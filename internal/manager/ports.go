@@ -1,0 +1,989 @@
+package manager
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"obrt/internal/bridge/qqsrc"
+	"obrt/internal/host/qq"
+	"obrt/internal/model"
+	"obrt/internal/obs"
+	"obrt/internal/protocol/wire"
+	"obrt/internal/session"
+)
+
+type proxySidecarReleaser interface {
+	ProxySidecarReady()
+}
+
+func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
+	max := wire.ClampMaxFrameBytes(cfg.MaxFrameBytes)
+	switch cfg.Kind {
+	case "tcp":
+		addr := cfg.Addr
+		if addr == "" {
+			addr = "127.0.0.1:6700"
+		}
+		return session.ListenTCP(addr, max)
+	case "unix":
+		if cfg.Addr == "" {
+			return nil, fmt.Errorf("manager: unix source requires addr")
+		}
+		return session.ListenUnix(cfg.Addr, max)
+	case "stdio":
+		if cfg.Addr == "" {
+			return nil, fmt.Errorf("manager: stdio source requires a command")
+		}
+		return session.StartStdio(cfg.Addr, max)
+	case "qq":
+		if cfg.DLLPath == "" {
+			return nil, fmt.Errorf("manager: qq source requires source.dllPath")
+		}
+		return qq.New(qq.Config{
+			ProcessName: cfg.ProcessName, DLLPath: cfg.DLLPath, PipeName: cfg.PipeName,
+			QQPath: cfg.QQPath, PID: cfg.PID, MaxFrameBytes: max, Log: log,
+			InjectMode: cfg.InjectMode, SessionAddr: cfg.SessionAddr,
+		}), nil
+	case "fake":
+		return session.NewFake(), nil
+	default:
+		return nil, fmt.Errorf("manager: unknown source kind %q", cfg.Kind)
+	}
+}
+
+func reservePort(want int, used map[int]bool) int {
+	if want <= 0 {
+		want = 3000
+	}
+	if !used[want] {
+		used[want] = true
+		return want
+	}
+	for i := 1; i <= 20; i++ {
+		cand := want + i*10
+		if cand > 65535 {
+			break
+		}
+		if !used[cand] {
+			used[cand] = true
+			return cand
+		}
+	}
+	used[want] = true
+	return want
+}
+
+// qqLink bridges a hook-pipe source into the event pipeline: accepts the
+// pipe connection, runs the capture reader and forwards model events to
+type qqLink struct {
+	src        session.Endpoint
+	log        *obs.Logger
+	onIdentity func(qqsrc.Identity)
+	// mediaLog paces the media failure lines so a burst cannot flood the log.
+	mediaLog *mediaLog
+
+	mu sync.Mutex
+	// cfgUIN is the account this instance is bound to. The bridge needs it before
+	// any identity record arrives: a send is reported as self-sent only when
+	// UserID equals SelfUIN, and a zero SelfUIN would file it as an incoming
+	// message instead.
+	cfgUIN  int64
+	cfgNick string
+	// recent holds the newest messages per conversation. A client recalls by the
+	// id it was given, and the service needs the server's id, so the mapping has
+	// to be kept.
+	recent map[string][]qq.Message
+	// groupNames caches group titles seen on any record, so member and gray
+	// events that carry only a group code still render a real name.
+	groupNames sync.Map
+	// convs lists conversations seen on any event; the poller sweeps them for
+	// records QQ's listener delays or drops.
+	convs map[qq.Peer]bool
+	// friendNicks caches peer titles seen on private records, so self-sent
+	// lines can name the other side (QQ's own-send echo carries none).
+	friendNicks sync.Map
+	// nickQueue holds peers waiting for a name lookup; nickAsked guards repeats.
+	nickQueue chan int64
+	nickAsked sync.Map
+	// sentRefs maps the seq this runtime handed out to the id the server assigned
+	// and the conversation it lives in. A recall needs all three, and the send
+	// reply carries none of them: they are learned from the listener, which
+	// reports this account's own messages.
+	sentRefs map[int64]sentRef
+	// pending holds sends whose server id has not come back yet.
+	pending []pendingSend
+	// earlyEcho holds listener records that arrived before the send reply.
+	earlyEcho map[convKey][]sentRef
+	// groupWatch is the poll set; groupSnaps is the last observed state.
+	groupWatch map[int64]bool
+	groupSnaps map[int64]*groupSnap
+	// msgRefs maps the server seq of every message seen this session to its id
+	// and sender, which is what a reply element needs.
+	msgRefs map[int64]msgRef
+	// cache holds originals by content hash, so a consumer never depends on the
+	// client having finished its own download.
+	cache *mediaCache
+	// qr caches the last login picture; see qrserve.go.
+	qr *qrCache
+	// qrSrv is the loopback login page, kept so it can be closed the moment login
+	// succeeds: the page hands out a login credential and has no use afterwards.
+	qrSrv   *http.Server
+	qrSrvMu sync.Mutex
+	// qrPage keeps the login page off unless this run was asked for it.
+	qrPage atomic.Bool
+	reader *qqsrc.Reader
+	svc    *qq.Service
+	// seenMsgs holds the message ids already reported: QQ delivers one message
+	// through several callbacks, and only the server id is common to all of them.
+	seenMsgs map[string]struct{}
+	// startedUni is when this process began. A list-update callback replays the
+	// whole conversation, so a message timestamped before this moment is history
+	// the client re-sent, not news.
+	startedUni int64
+	// evCh carries events pushed from QQ. The file tail stays as a fallback for
+	// when a push fails, so neither transport is a single point of loss.
+	evCh    chan qq.RawEvent
+	emit    func(model.Event)
+	selfUIN int64
+	nick    string
+	// attachedPID is the client this bridge holds a pipe to, 0 when detached.
+	attachedPID uint32
+	healthy     atomic.Bool
+	desc        atomic.Value
+}
+
+// msgRef is the reply target: the server id, the sender and the text QQ shows
+// inside the quote box. It also carries the conversation, because a recall of
+// somebody else's message needs the same three fields a send reply never
+// provides.
+type msgRef struct {
+	MsgID      string
+	SenderNick string
+	SenderUin  string
+	SenderUID  string
+	Text       string
+	Time       int64
+	PeerUID    string
+	Chat       int
+}
+
+// rememberMsgRef records one message for future reply lookups and recalls.
+func (l *qqLink) rememberMsgRef(seq int64, msgID, senderNick, senderUin, senderUID, text string, unix int64, peerUID string, chat int) {
+	if seq == 0 || msgID == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.msgRefs == nil {
+		l.msgRefs = make(map[int64]msgRef)
+	}
+	if len(l.msgRefs) > 8192 {
+		l.msgRefs = make(map[int64]msgRef)
+	}
+	l.msgRefs[seq] = msgRef{MsgID: msgID, SenderNick: senderNick, SenderUin: senderUin, SenderUID: senderUID,
+		Text: text, Time: unix, PeerUID: peerUID, Chat: chat}
+}
+
+// newQQLink wires a hook-pipe source to the capture bridge.
+func newQQLink(src session.Endpoint, log *obs.Logger, dataDir string) *qqLink {
+	l := &qqLink{src: src, log: log, nickQueue: make(chan int64, 256),
+		recent: make(map[string][]qq.Message), sentRefs: make(map[int64]sentRef), earlyEcho: make(map[convKey][]sentRef),
+		cache: newMediaCache(dataDir), mediaLog: newMediaLog(), qr: &qrCache{},
+		startedUni: time.Now().Unix()}
+	l.desc.Store("hook pipe")
+	return l
+}
+
+// convKey identifies a conversation for early-echo pairing.
+type convKey struct {
+	group int
+	peer  string
+}
+
+// sentRef is one message this account sent, as the listener reported it.
+type sentRef struct {
+	MsgID   string
+	PeerUID string
+	Chat    int
+}
+
+// pendingSend is a send whose server id is not known yet. The listener reports
+// the message a moment later, and the text plus conversation is what ties the
+// two together.
+type pendingSend struct {
+	seq     int64
+	chat    int
+	peerUID string
+	text    string
+}
+
+// rememberSent records the server id of a message this account sent, and pairs
+// the oldest pending send in the same conversation: sends are serialised
+// through the single bridge call path, so order is the pairing key.
+func (l *qqLink) rememberSent(seq int64, msgID, peerUID string, chat int, text string) {
+	if msgID == "" {
+		return
+	}
+	ref := sentRef{MsgID: msgID, PeerUID: peerUID, Chat: chat}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if seq != 0 {
+		l.sentRefs[seq] = ref
+	}
+	for i, p := range l.pending {
+		if p.chat == chat && p.peerUID == peerUID {
+			l.sentRefs[p.seq] = ref
+			l.pending = append(l.pending[:i], l.pending[i+1:]...)
+			return
+		}
+	}
+	// The echo can beat the send reply (observed: ~0.7s earlier on this build).
+	// Nothing to pair against yet, so keep the real server id by conversation;
+	// claimSent drains this when the send returns. Without it a fast echo leaves
+	// the recalled message unresolvable.
+	key := convKey{group: chat, peer: peerUID}
+	l.earlyEcho[key] = append(l.earlyEcho[key], ref)
+	if len(l.earlyEcho[key]) > 8 {
+		l.earlyEcho[key] = l.earlyEcho[key][1:]
+	}
+}
+
+// claimSent pairs a completed send with a listener record that arrived first.
+func (l *qqLink) claimSent(p pendingSend) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pending = append(l.pending, p)
+	if len(l.pending) > 32 {
+		l.pending = l.pending[1:]
+	}
+}
+
+// SetIdentitySink registers the self-identity consumer (uin/nick/avatar).
+func (l *qqLink) SetIdentitySink(cb func(qqsrc.Identity)) { l.onIdentity = cb }
+
+// SetSelfIdentity binds the account number and display name this bridge reports
+// self-sent messages for: a message sent from the phone or the desktop UI exists
+// only in the capture, prefixed with that name.
+func (l *qqLink) SetSelfIdentity(uin int64, nick string) {
+	l.mu.Lock()
+	l.cfgUIN = uin
+	l.cfgNick = nick
+	l.mu.Unlock()
+}
+
+// SetSelfUIN binds the account number this bridge reports sends for.
+func (l *qqLink) SetSelfUIN(uin int64) {
+	l.mu.Lock()
+	l.cfgUIN = uin
+	l.mu.Unlock()
+}
+
+// SetSource supplies the endpoint once the instance has created it.
+//
+// The link is constructed while building the engine, which happens before the
+// instance resolves its transport endpoint; taking the endpoint here keeps a
+// single link object usable both as the Host and as the event source.
+func (l *qqLink) SetSource(src session.Endpoint) {
+	l.mu.Lock()
+	l.src = src
+	l.mu.Unlock()
+}
+
+// Run attaches once, polls the capture stream and emits events until the
+// ctx cancels or the pipe fails.
+func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
+	l.mu.Lock()
+	src := l.src
+	l.mu.Unlock()
+	if src == nil {
+		return fmt.Errorf("qq link: no source configured")
+	}
+	conn, err := src.Accept(ctx)
+	if err != nil {
+		return fmt.Errorf("qq link: %w", err)
+	}
+	defer conn.Close()
+	defer l.SetAttachedPID(0)
+
+	// Record which client the pipe belongs to: the panel shows it, and a scan
+	// uses it to mark a process as already hooked.
+	pid := uint32(0)
+	if qsrc, ok := src.(interface{ PID() uint32 }); ok {
+		pid = qsrc.PID()
+	}
+	l.mu.Lock()
+	l.attachedPID = pid
+	l.mu.Unlock()
+
+	pc := pipeConnAdapter{conn}
+	r := qqsrc.New(pc, 0)
+	// The hello frame is where a transport that cannot be probed for a pid
+	// reports the process it landed in; without it the panel cannot mark
+	// anything as injected, even though the bridge is clearly working.
+	r.OnHello(func(pid uint32, _ int64, _ string) {
+		if pid > 0 {
+			l.SetAttachedPID(pid)
+		}
+	})
+	r.PollDelay(time.Second)
+
+	l.mu.Lock()
+	l.reader = r
+	l.emit = emit
+	// The send path shares this reader rather than dialling: the pipe serves one
+	// client, so a second connection would be refused outright.
+	l.svc = qq.NewService(qq.NewRPCFromRoundTripper(r, 0))
+	l.svc.SetLogger(l.log)
+	l.mu.Unlock()
+
+	// Give the reader a uid-to-number lookup so a private event carries a real
+	// user_id instead of zero. Failures are remembered: a uid the account cannot
+	// map must not be retried on every event.
+	uinCache := make(map[string]int64)
+	r.OnSelfIdentity(l.cfgUIN, l.cfgNick)
+	r.OnRaw(func(line string) {
+		if l.log != nil {
+			l.log.Debugf("raw record: %s", line)
+		}
+	})
+	r.OnResolveUin(func(uid string) int64 {
+		if v, ok := uinCache[uid]; ok {
+			return v
+		}
+		l.mu.Lock()
+		svc := l.svc
+		l.mu.Unlock()
+		if svc == nil {
+			return 0
+		}
+		v, err := svc.ResolveUin(uid)
+		if err != nil {
+			uinCache[uid] = 0
+			return 0
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			uinCache[uid] = 0
+			return 0
+		}
+		uinCache[uid] = n
+		return n
+	})
+
+	l.healthy.Store(true)
+	defer func() {
+		l.healthy.Store(false)
+		l.mu.Lock()
+		l.svc = nil
+		l.reader = nil
+		l.mu.Unlock()
+	}()
+
+	// Events come from QQ's own listener dispatches, drained over the same pipe.
+	// Polling the conversation list is no longer the source: on this build the
+	l.mu.Lock()
+	l.evCh = make(chan qq.RawEvent, 512)
+	ch := l.evCh
+	l.mu.Unlock()
+	if es, err := qq.StartEventServer(func(line []byte) {
+		if ev, ok := qq.ParseInboxLine(line); ok {
+			select {
+			case ch <- ev:
+			default: // full: the tail will pick it up from the file
+			}
+		}
+	}); err == nil {
+		defer es.Close()
+		if l.log != nil {
+			l.log.Infof("events: push listener on %d", qq.EventPort)
+		}
+	} else if l.log != nil {
+		l.log.Warnf("events: push listener failed: %v", err)
+	}
+	// A headless client has no window to screenshot, so the login code is served
+	// as a picture on loopback. This is the only way to log in on Linux.
+	if l.qrPageWanted() {
+		if qs, qErr := startQRServe(l); qErr == nil {
+			defer func() { _ = qs.Close() }()
+			if l.log != nil {
+				l.log.Infof("qr: login picture served on %d", QRPort)
+			}
+		} else if l.log != nil {
+			l.log.Warnf("qr: serve failed: %v", qErr)
+		}
+	}
+	// Files reach a consumer only through a URL, so the cache gets a reader.
+	if l.cache != nil {
+		if ms, mErr := startMediaServer(l.cache); mErr == nil {
+			defer func() { _ = ms.Close() }()
+			if l.log != nil {
+				l.log.Infof("media: cache served on %d", MediaPort)
+			}
+		} else if l.log != nil {
+			l.log.Warnf("media: cache server failed: %v", mErr)
+		}
+	}
+	l.loadGroupNames()
+	go func() {
+		// Peer names for self-sent private lines come from the friend list: QQ's
+		// own-send echo never carries them. Refresh shortly after the bridge is
+		// up and then on a slow beat.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+		}
+		l.refreshFriendNicks(ctx)
+		beat := time.NewTicker(5 * time.Minute)
+		defer beat.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-beat.C:
+				l.refreshFriendNicks(ctx)
+			}
+		}
+	}()
+	go l.watchGroups(ctx, emit)
+	go l.runNickFill(ctx)
+	go l.probeSelfIdentity(ctx)
+	go l.pollConvs(ctx)
+	go l.watchEvents(ctx)
+
+	if l.onIdentity != nil {
+		r.OnIdentity(func(id qqsrc.Identity) {
+			l.mu.Lock()
+			if id.UIN > 0 {
+				l.selfUIN = id.UIN
+			}
+			if id.Nickname != "" {
+				l.nick = id.Nickname
+			}
+			l.mu.Unlock()
+			l.onIdentity(id)
+		})
+	}
+	return r.Run(emit, ctx.Done())
+}
+
+// Send delivers a message through QQ's message service.
+func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {
+	l.mu.Lock()
+	svc := l.svc
+	l.mu.Unlock()
+
+	if svc == nil {
+		return model.SendResult{}, fmt.Errorf("qq link: pipe not attached")
+	}
+	if l.log != nil {
+		l.log.Debugf("send entry group=%d peer=%d", req.GroupID, req.PeerID)
+	}
+
+	out := make([]qq.OutElement, 0, len(req.Elements))
+	for _, el := range req.Elements {
+		switch el.Type {
+		case model.ElemText:
+			out = append(out, qq.OutElement{Type: "text", Text: el.Text})
+		case model.ElemAt:
+			out = append(out, qq.OutElement{Type: "at", UIN: el.UIN, Name: el.Text})
+		case model.ElemFace:
+			out = append(out, qq.OutElement{Type: "face", FaceID: el.FaceID, Text: el.Text})
+		case model.ElemReply:
+			out = append(out, qq.OutElement{Type: "reply", ReplySeq: el.ReplySeq})
+		case model.ElemImage:
+			out = append(out, qq.OutElement{Type: "image",
+				File: el.FileID, URL: el.URL, Summary: el.Summary})
+		case model.ElemRecord:
+			out = append(out, qq.OutElement{Type: "record",
+				File: el.FileID, URL: el.URL})
+		case model.ElemVideo:
+			out = append(out, qq.OutElement{Type: "video",
+				File: el.FileID, URL: el.URL, Thumb: el.Thumb})
+		case model.ElemFile:
+			out = append(out, qq.OutElement{Type: "file",
+				File: el.FileID, URL: el.URL, Name: el.Name})
+		default:
+			return model.SendResult{}, fmt.Errorf("qq link: segment %q is not supported yet", el.Type)
+		}
+	}
+	replyOf := func(seq int64) (qq.ReplyRef, bool) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		r, ok := l.msgRefs[seq]
+		return qq.ReplyRef{MsgID: r.MsgID, SenderUin: r.SenderUin, SenderUID: r.SenderUID,
+			Text: r.Text, Time: r.Time}, ok
+	}
+	// The uid conversion is applied inside the service; the manager only picks the
+	// conversation.
+	var chat int
+	var peer string
+	switch {
+	case req.GroupID > 0:
+		chat = qq.ChatGroup
+		peer = strconv.FormatInt(req.GroupID, 10)
+	case req.PeerID > 0:
+		chat = qq.ChatPrivate
+		peer = strconv.FormatInt(req.PeerID, 10)
+	default:
+		return model.SendResult{}, fmt.Errorf("qq link: no target")
+	}
+	elems, err := svc.BuildElements(out, replyOf)
+	if err != nil {
+		return model.SendResult{}, err
+	}
+
+	// The event for this message is produced by the capture stream, not here: the
+	// message returns through QQ's own notification path prefixed with this
+	// account's display name, exactly like one sent from the phone or the desktop
+	// UI. One source of truth keeps the three cases consistent.
+	// The action context bounds the send: a hung sendMsg must surface as an
+	// error before the bot drops the connection.
+	sent, err := svc.SendElements(ctx, chat, peer, elems)
+	if err != nil {
+		return model.SendResult{}, err
+	}
+	// The event is not synthesised here: the listener does report this account's
+	// own sends, and its record carries the server message id, which the runtime
+	// needs for recall. Synthesising on top of it produced three events per send.
+	//
+	// The pairing key must be what the echo carries in peerUid. For a group that
+	// is the group number itself (sent.PeerUID is empty there); for a private chat
+	// it is the resolved uid. Passing the wrong half made the echo never match the
+	// pending send, so a recall of a just-sent group message failed with "no
+	// server id known".
+	pairUID := sent.PeerUID
+	if chat == qq.ChatGroup {
+		pairUID = peer
+	}
+	pending := pendingSend{seq: sent.MessageID, chat: chat, peerUID: pairUID}
+	// If the echo already arrived, adopt its server id now instead of waiting for
+	// a second pairing that will never come.
+	l.mu.Lock()
+	key := convKey{group: chat, peer: pairUID}
+	if early := l.earlyEcho[key]; len(early) > 0 {
+		l.sentRefs[pending.seq] = early[0]
+		l.earlyEcho[key] = early[1:]
+		l.mu.Unlock()
+		return model.SendResult{MessageID: int32(pending.seq >> 20), Seq: pending.seq}, nil
+	}
+	l.mu.Unlock()
+	l.claimSent(pending)
+	return model.SendResult{
+		MessageID: int32(sent.MessageID >> 20),
+		Seq:       sent.MessageID,
+	}, nil
+}
+
+// Delete withdraws a message.
+//
+// The request names the seq this runtime handed out; the service needs the id
+// the server assigned and the conversation uid, both learned from the listener
+// when the message came back to us.
+func (l *qqLink) Delete(ctx context.Context, req model.DeleteRequest) error {
+	l.mu.Lock()
+	svc := l.svc
+	ref, ok := l.sentRefs[req.Seq]
+	if !ok {
+		// Not one of ours: fall back to the index built from the event stream,
+		// which covers every message this session has seen.
+		if mr, ok2 := l.msgRefs[req.Seq]; ok2 && mr.MsgID != "" {
+			ref = sentRef{MsgID: mr.MsgID, PeerUID: mr.PeerUID, Chat: mr.Chat}
+			ok = true
+		}
+	}
+	l.mu.Unlock()
+	if svc == nil {
+		return fmt.Errorf("qq link: pipe not attached")
+	}
+	if !ok {
+		return fmt.Errorf("qq link: no server id known for seq %d", req.Seq)
+	}
+	peer := qq.Peer{ChatType: ref.Chat, PeerUID: ref.PeerUID}
+	return svc.RecallMsg(peer, ref.MsgID)
+}
+
+// Poke nudges somebody through QQ's message service.
+//
+// A group nudge is addressed by the group number and names the member; a private
+// one uses the person for both, which is why TargetID defaults are resolved by
+// the action layer rather than here.
+func (l *qqLink) Poke(ctx context.Context, req model.PokeRequest) error {
+	l.mu.Lock()
+	svc := l.svc
+	l.mu.Unlock()
+	if svc == nil {
+		return fmt.Errorf("qq link: pipe not attached")
+	}
+	if req.GroupID > 0 {
+		target := req.TargetID
+		if target == 0 {
+			target = req.PeerID
+		}
+		return svc.SendPoke(ctx, qq.ChatGroup, strconv.FormatInt(req.GroupID, 10),
+			strconv.FormatInt(target, 10))
+	}
+	if req.PeerID <= 0 {
+		return fmt.Errorf("qq link: poke needs a target")
+	}
+	target := req.TargetID
+	if target == 0 {
+		target = req.PeerID
+	}
+	return svc.SendPoke(ctx, qq.ChatPrivate, strconv.FormatInt(req.PeerID, 10),
+		strconv.FormatInt(target, 10))
+}
+
+// Like thumbs up one profile.
+func (l *qqLink) Like(ctx context.Context, req model.LikeRequest) (model.LikeResult, error) {
+	l.mu.Lock()
+	svc := l.svc
+	l.mu.Unlock()
+	if svc == nil {
+		return model.LikeResult{}, fmt.Errorf("qq link: pipe not attached")
+	}
+	if req.PeerID <= 0 {
+		return model.LikeResult{}, fmt.Errorf("qq link: like needs a target")
+	}
+	succ, err := svc.SendLike(ctx, strconv.FormatInt(req.PeerID, 10), req.Times)
+	if err != nil {
+		return model.LikeResult{}, err
+	}
+	return model.LikeResult{Succ: succ}, nil
+}
+
+// ReplyTarget maps a runtime message id onto the seq a reply element needs.
+//
+// The id the caller holds was derived from the synthesised seq the send path
+// returned. The listener echo carries the real seq for the same conversation,
+// which is what QQ needs; pending order identifies which send it belongs to.
+func (l *qqLink) ReplyTarget(messageID int32) (int64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seq := range l.sentRefs {
+		if int32(seq>>20) == messageID {
+			return seq, true
+		}
+	}
+	return 0, false
+}
+
+// ReplyTargetBySeq returns the newest real seq recorded for a conversation,
+// used when the caller only knows the synthesised send id.
+func (l *qqLink) ReplyTargetBySeq(chat int, peerUID string) (int64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var best int64
+	for seq, ref := range l.sentRefs {
+		if ref.Chat == chat && ref.PeerUID == peerUID && seq > best {
+			best = seq
+		}
+	}
+	return best, best != 0
+}
+
+// Friends returns the friend list.
+func (l *qqLink) Friends(ctx context.Context) ([]model.Friend, error) {
+	l.mu.Lock()
+	svc := l.svc
+	l.mu.Unlock()
+	if svc == nil {
+		return nil, fmt.Errorf("qq link: pipe not attached")
+	}
+	list, err := svc.Friends(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Friend, 0, len(list))
+	for _, f := range list {
+		out = append(out, model.Friend{UIN: f.UIN, Nickname: f.Nickname, Remark: f.Remark})
+	}
+	return out, nil
+}
+
+// refreshFriendNicks pulls the friend list once and caches uin -> nick, so a
+// self-sent private line can name its peer even when QQ's echo omits it.
+func (l *qqLink) refreshFriendNicks(ctx context.Context) {
+	list, err := l.Friends(ctx)
+	if err != nil {
+		return
+	}
+	for _, f := range list {
+		if f.UIN > 0 && f.Nickname != "" {
+			l.learnFriendNick(strconv.FormatInt(f.UIN, 10), f.Nickname)
+		}
+	}
+}
+
+// msgRefBySeq returns the stored author info of a message by its server seq.
+func (l *qqLink) msgRefBySeq(seq int64) (msgRef, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, ok := l.msgRefs[seq]
+	return r, ok
+}
+
+// learnFriendNick caches a peer title seen on a private record.
+func (l *qqLink) learnFriendNick(uid string, name string) {
+	if uid == "" || name == "" {
+		return
+	}
+	if old, ok := l.friendNicks.Load(uid); ok && old.(string) == name {
+		return
+	}
+	l.friendNicks.Store(uid, name)
+}
+
+// friendNick returns the cached title, or empty when unknown.
+func (l *qqLink) friendNick(uid string) string {
+	if v, ok := l.friendNicks.Load(uid); ok {
+		return v.(string)
+	}
+	return ""
+}
+
+// chatTypeOf maps an event onto QQ's chat type code for polling.
+func chatTypeOf(ev model.Event) int {
+	if ev.GroupID > 0 {
+		return qq.ChatGroup
+	}
+	return qq.ChatPrivate
+}
+
+// peerUIDOf returns the uid anchor of the conversation: groups use the code as
+// their uid slot, private chats need the uid cache.
+func peerUIDOf(ev model.Event) string {
+	if ev.GroupID > 0 {
+		return strconv.FormatInt(ev.GroupID, 10)
+	}
+	return ""
+}
+
+// l_uinCacheLookup reads the persisted uid cache for a private peer.
+
+// learnGroupName caches a group title seen on any record and persists it, so a
+// restarted runtime still names groups on the very first member or gray event.
+func (l *qqLink) learnGroupName(code int64, name string) {
+	if code <= 0 || name == "" || name == "?" {
+		return
+	}
+	if old, ok := l.groupNames.Load(code); ok && old.(string) == name {
+		return
+	}
+	l.groupNames.Store(code, name)
+	l.saveGroupNames()
+}
+
+// loadGroupNames reads the persisted code/title pairs at startup.
+func (l *qqLink) loadGroupNames() {
+	_ = qq.EnsurePaths()
+	_ = qq.EnsurePaths()
+	if qq.GroupNamesPath == "" {
+		return
+	}
+	b, err := os.ReadFile(qq.GroupNamesPath)
+	if err != nil {
+		return
+	}
+	var m map[string]string
+	if json.Unmarshal(b, &m) != nil {
+		return
+	}
+	for k, v := range m {
+		if code, err := strconv.ParseInt(k, 10, 64); err == nil {
+			l.groupNames.Store(code, v)
+		}
+	}
+}
+
+// saveGroupNames writes the cache with a debounce guard.
+func (l *qqLink) saveGroupNames() {
+	if qq.GroupNamesPath == "" {
+		return
+	}
+	m := map[string]string{}
+	l.groupNames.Range(func(k, v any) bool {
+		m[strconv.FormatInt(k.(int64), 10)] = v.(string)
+		return true
+	})
+	b, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	tmp := qq.GroupNamesPath + ".tmp"
+	if os.WriteFile(tmp, b, 0o644) == nil {
+		_ = os.Rename(tmp, qq.GroupNamesPath)
+	}
+}
+
+// groupName returns the cached title, or empty when unknown.
+func (l *qqLink) groupName(code int64) string {
+	if v, ok := l.groupNames.Load(code); ok {
+		return v.(string)
+	}
+	return ""
+}
+
+// Groups returns the group list.
+func (l *qqLink) Groups(ctx context.Context, force bool) ([]model.Group, error) {
+	l.mu.Lock()
+	svc := l.svc
+	l.mu.Unlock()
+	if svc == nil {
+		return nil, fmt.Errorf("qq link: pipe not attached")
+	}
+	list, err := svc.Groups(ctx, force)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Group, 0, len(list))
+	for _, g := range list {
+		out = append(out, model.Group{Code: g.Code, Name: g.Name})
+	}
+	return out, nil
+}
+
+// GroupMembers returns every member of a group.
+func (l *qqLink) GroupMembers(ctx context.Context, groupID int64, force bool) ([]model.GroupMember, error) {
+	l.mu.Lock()
+	svc := l.svc
+	l.mu.Unlock()
+	if svc == nil {
+		return nil, fmt.Errorf("qq link: pipe not attached")
+	}
+	list, err := svc.GroupMembers(ctx, groupID, force)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.GroupMember, 0, len(list))
+	for _, m := range list {
+		out = append(out, l.toMember(svc, m))
+	}
+	return out, nil
+}
+
+// GroupMember returns one member.
+func (l *qqLink) GroupMember(ctx context.Context, groupID, userID int64, force bool) (model.GroupMember, error) {
+	l.mu.Lock()
+	svc := l.svc
+	l.mu.Unlock()
+	if svc == nil {
+		return model.GroupMember{}, fmt.Errorf("qq link: pipe not attached")
+	}
+	m, err := svc.MemberOf(ctx, groupID, userID, force)
+	if err != nil {
+		return model.GroupMember{}, err
+	}
+	return l.toMember(svc, m), nil
+}
+
+// toMember projects QQ's member record into the runtime shape.
+func (l *qqLink) toMember(svc *qq.Service, m qq.GroupMember) model.GroupMember {
+	uin := parseNumericID(m.Uin)
+	if uin == 0 && m.UID != "" {
+		if v, err := svc.ResolveUin(m.UID); err == nil {
+			uin = parseNumericID(v)
+		}
+	}
+	out := model.GroupMember{
+		UIN:            uin,
+		Nickname:       m.Nick,
+		Card:           m.CardName,
+		Sex:            sexName(m.Sex),
+		Age:            m.Age,
+		JoinTime:       m.JoinTime,
+		LastSentTime:   m.LastTime,
+		Level:          strconv.FormatInt(int64(m.Level), 10),
+		Role:           roleName(m.Role),
+		CardChangeable: true,
+	}
+	return out
+}
+
+// sexName maps QQ's numeric sex code onto OneBot's words.
+func sexName(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "male", "1":
+		return "male"
+	case "female", "2":
+		return "female"
+	}
+	return "unknown"
+}
+
+// roleName maps QQ's role code: 4 is owner, 3 admin, everything else member.
+func roleName(code int32) string {
+	switch code {
+	case 4:
+		return "owner"
+	case 3:
+		return "admin"
+	}
+	return "member"
+}
+
+// peerKey names a conversation the way the poller does.
+func peerKey(groupID, peerID int64) string {
+	if groupID > 0 {
+		return "2:" + strconv.FormatInt(groupID, 10)
+	}
+	return "1:" + strconv.FormatInt(peerID, 10)
+}
+
+// SetQRPage decides whether this run serves the loopback login page.
+func (l *qqLink) SetQRPage(on bool) { l.qrPage.Store(on) }
+
+// qrPageWanted reports the operator's choice for this run.
+func (l *qqLink) qrPageWanted() bool { return l.qrPage.Load() }
+
+// SetAttachedPID records the process this bridge lives in. A platform whose
+// transport cannot be probed for a pid learns it from the hello frame instead.
+func (l *qqLink) SetAttachedPID(pid uint32) {
+	if l.log != nil {
+		l.log.Infof("attached pid=%d from hello frame", pid)
+	}
+	l.mu.Lock()
+	l.attachedPID = pid
+	l.mu.Unlock()
+}
+
+// Healthy reports whether the pipe is attached.
+func (l *qqLink) Healthy() bool { return l.healthy.Load() }
+
+// HookedPID reports the process this bridge is attached to, or 0 when detached.
+func (l *qqLink) HookedPID() uint32 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.healthy.Load() {
+		return 0
+	}
+	return l.attachedPID
+}
+
+// Describe names the transport.
+func (l *qqLink) Describe() string {
+	if v, ok := l.desc.Load().(string); ok {
+		return v
+	}
+	return "hook pipe"
+}
+
+// pipeConnAdapter widens session.Conn to qqsrc.PipeConn.
+type pipeConnAdapter struct {
+	session.Conn
+}
+
+func (a pipeConnAdapter) ReadFrame() ([]byte, error) { return a.Conn.ReadFrame() }
+func (a pipeConnAdapter) WriteFrame(b []byte) error  { return a.Conn.WriteFrame(b) }
+func (a pipeConnAdapter) Close() error               { return a.Conn.Close() }
+
+// indexSent is gone: the listener reports this account's own messages, so the
+// server id is learned from the event instead of a poll that guessed by text.

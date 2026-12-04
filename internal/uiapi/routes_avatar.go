@@ -1,0 +1,106 @@
+package uiapi
+
+// routes_avatar.go — profile avatar with a disk cache.
+//
+// The avatar is fetched from QQ's public CDN once and stored under data/avatar,
+// so the panel never reads QQ's folders and the runtime never re-downloads it.
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+)
+
+// avatarURL is QQ's public avatar endpoint; the size suffix keeps files small.
+func avatarURL(uin int64) string {
+	return fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%d&s=100", uin)
+}
+
+// avatarTTL is how long a cached picture is trusted before a re-fetch. Long
+// enough to avoid hammering the CDN, short enough that a changed avatar appears
+// without manual cache clearing.
+const avatarTTL = 30 * time.Minute
+
+// avatarPath resolves the cache file for an account.
+func avatarPath(dataDir string, uin int64) string {
+	return filepath.Join(dataDir, "avatar", fmt.Sprintf("%d.png", uin))
+}
+
+// pathInt reads a positive integer path value.
+func pathInt(r *http.Request, name string) int64 {
+	v, _ := strconv.ParseInt(r.PathValue(name), 10, 64)
+	return v
+}
+
+func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
+	uin := pathInt(r, "uin")
+	if uin <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad uin", "")
+		return
+	}
+	cache := avatarPath(s.dataDir, uin)
+
+	// Refresh on a short TTL instead of caching forever: an account that changes
+	// its picture kept showing the old one until the cache file was deleted by
+	// hand. A same-day window is long enough that ordinary panel loads never hit
+	// the CDN, yet short enough that a new picture shows up on its own.
+	stale := true
+	if st, err := os.Stat(cache); err == nil {
+		stale = time.Since(st.ModTime()) > avatarTTL
+	}
+	// refresh=1 forces a re-fetch regardless of age, for the "I just changed it"
+	// case where waiting out the TTL is pointless.
+	force := r.URL.Query().Get("refresh") != ""
+	if stale || force {
+		if err := downloadAvatar(avatarURL(uin), cache); err != nil {
+			// A stale file is better than a broken image, so serve the old bytes.
+			if _, statErr := os.Stat(cache); statErr != nil {
+				writeErr(w, http.StatusBadGateway, "fetch avatar failed", err.Error())
+				return
+			}
+		}
+	}
+
+	f, err := os.Open(cache)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "open cache failed", err.Error())
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "image/png")
+	// Keep the browser cache well under avatarTTL: the panel may re-ask before the
+	// file is refreshed, and a day-long browser cache would hide a new picture
+	// even after the disk copy updated.
+	w.Header().Set("Cache-Control", "max-age=600")
+	_, _ = io.Copy(w, f)
+}
+
+// downloadAvatar writes the CDN image into the cache, creating the folder first.
+func downloadAvatar(url, target string) error {
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("avatar http %d", resp.StatusCode)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	tmp := target + ".tmp"
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, target)
+}

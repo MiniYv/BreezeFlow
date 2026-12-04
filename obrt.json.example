@@ -1,0 +1,34 @@
+{
+  "version": "0.3.19",
+  "webui": { "enabled": true, "host": "127.0.0.1", "port": 9420, "openBrowser": false, "mcpEnabled": true, "mcpToken": "" },
+  "log": { "level": "info", "ringSize": 2000 },
+  "dataDir": "data",
+  "instances": [
+    {
+      "id": "qq",
+      "enabled": true,
+      "source": {
+        "kind": "qq",
+        "processName": "QQ.exe",
+        "qqPath": "D:\\QQapp\\QQ.exe",
+        "dllPath": "build\\breezeflow_nocrt.dll",
+        "pipeName": "breezeflow24",
+        "pid": 39016,
+
+        "maxFrameBytes": 1048576
+      },
+      "identity": { "uin": 100010, "nickname": "your-nickname" },
+      "onebot": {
+        "http": { "enabled": true, "host": "127.0.0.1", "port": 3000, "path": "/" },
+        "ws": { "enabled": true, "host": "127.0.0.1", "port": 3001, "path": "/", "role": "Universal" },
+        "messageFormat": "array",
+        "reportSelfMessage": false,
+        "commandTimeoutMs": 10000
+      }
+    }
+  ]
+}
+
+
+
+

@@ -1,0 +1,389 @@
+package manager
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"obrt/internal/obs"
+	"obrt/internal/onebot/actions"
+	"obrt/internal/session"
+	"obrt/internal/ui"
+)
+
+type Manager struct {
+	log     *obs.Logger
+	dataDir string
+	version string
+	started time.Time
+
+	mu    sync.RWMutex
+	insts map[string]*instance
+	order []string
+	used  map[int]bool
+}
+
+func New(root *obs.Logger, dataDir, version string) *Manager {
+	return &Manager{
+		log: root, dataDir: dataDir, version: version, started: time.Now(),
+		insts: map[string]*instance{}, used: map[int]bool{},
+	}
+}
+
+func (m *Manager) Load(ctx context.Context, cfgs []Config) []error {
+	var errs []error
+	for _, cfg := range cfgs {
+		if err := m.add(ctx, cfg); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+func (m *Manager) add(ctx context.Context, cfg Config) error {
+	m.mu.Lock()
+	if _, exists := m.insts[cfg.ID]; exists {
+		m.mu.Unlock()
+		return fmt.Errorf("instance %q already exists", cfg.ID)
+	}
+	if cfg.HTTP.Port > 0 {
+		cfg.HTTP.Port = reservePort(cfg.HTTP.Port, m.used)
+	}
+	if cfg.WS.Port > 0 {
+		cfg.WS.Port = reservePort(cfg.WS.Port, m.used)
+	}
+	if cfg.StorePath == "" {
+		cfg.StorePath = filepath.Join(m.dataDir, cfg.ID+".db")
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = m.dataDir
+	}
+	m.mu.Unlock()
+
+	inst, err := newInstance(cfg, m.log)
+	if err != nil {
+		return err
+	}
+	if cfg.Enabled {
+		if err := inst.Start(ctx); err != nil {
+			_ = inst.Stop(ctx)
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.insts[cfg.ID] = inst
+	m.order = append(m.order, cfg.ID)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) StopAll(ctx context.Context) {
+	m.mu.RLock()
+	ids := append([]string(nil), m.order...)
+	m.mu.RUnlock()
+	for _, id := range ids {
+		m.mu.RLock()
+		inst := m.insts[id]
+		m.mu.RUnlock()
+		if inst != nil {
+			_ = inst.Stop(ctx)
+		}
+	}
+}
+
+func (m *Manager) lookup(id string) (*instance, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	inst, ok := m.insts[id]
+	if !ok {
+		return nil, fmt.Errorf("instance %q not found", id)
+	}
+	return inst, nil
+}
+
+func (m *Manager) State() ui.StateView {
+	return ui.StateView{
+		Version: m.version, UptimeSec: m.UptimeSec(),
+		Instances: m.Instances(), LogLevel: m.log.Level().String(),
+	}
+}
+
+func (m *Manager) Instances() []ui.InstanceView {
+	m.mu.RLock()
+	order := append([]string(nil), m.order...)
+	insts := make([]*instance, 0, len(order))
+	for _, id := range order {
+		insts = append(insts, m.insts[id])
+	}
+	m.mu.RUnlock()
+	out := make([]ui.InstanceView, 0, len(insts))
+	for _, inst := range insts {
+		if inst != nil {
+			out = append(out, inst.view())
+		}
+	}
+	return out
+}
+
+func (m *Manager) CreateInstance(spec ui.InstanceSpec) error {
+	cfg := Config{
+		ID: spec.ID, Enabled: spec.Enabled,
+		Source: SourceConfig{Kind: spec.Source, Addr: "127.0.0.1:6700"},
+		UIN:    spec.UIN, MessageFormat: spec.MessageFormat, ReportSelf: spec.ReportSelf,
+		AppVersion: m.version,
+	}
+	if cfg.Source.Kind == "" {
+		cfg.Source.Kind = "tcp"
+	}
+	cfg.HTTP = HTTPConfig{Enabled: true, Host: "127.0.0.1", Port: spec.HTTPPort, Path: "/", MaxBody: 4 << 20}
+	cfg.WS = WSConfig{Enabled: true, Host: "127.0.0.1", Port: spec.WSPort, Path: "/", Role: "Universal"}
+	cfg.StorePath = filepath.Join(m.dataDir, spec.ID+".db")
+	return m.add(context.Background(), cfg)
+}
+
+func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
+	inst, err := m.lookup(id)
+	if err != nil {
+		return err
+	}
+	restart := false
+	cfg := inst.cfg
+	if patch.Enabled != nil && *patch.Enabled != inst.running {
+		restart = true
+	}
+	if patch.HTTPPort != nil && *patch.HTTPPort != cfg.HTTP.Port {
+		cfg.HTTP.Port = *patch.HTTPPort
+		restart = true
+	}
+	if patch.WSPort != nil && *patch.WSPort != cfg.WS.Port {
+		cfg.WS.Port = *patch.WSPort
+		restart = true
+	}
+	if patch.Source != nil {
+		cfg.Source.Kind = *patch.Source
+		restart = true
+	}
+	if patch.MessageFormat != nil {
+		cfg.MessageFormat = *patch.MessageFormat
+		restart = true
+	}
+	if patch.ReportSelf != nil {
+		cfg.ReportSelf = *patch.ReportSelf
+		restart = true
+	}
+	if !restart {
+		return nil
+	}
+	enabled := inst.running
+	if patch.Enabled != nil {
+		enabled = *patch.Enabled
+	}
+	ctx := context.Background()
+	if err := inst.Stop(ctx); err != nil {
+		return err
+	}
+	newInst, err := newInstance(cfg, m.log)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := newInst.Start(ctx); err != nil {
+			_ = newInst.Stop(ctx)
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.insts[id] = newInst
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) DeleteInstance(id string) error {
+	inst, err := m.lookup(id)
+	if err != nil {
+		return err
+	}
+	_ = inst.Stop(context.Background())
+	m.mu.Lock()
+	delete(m.insts, id)
+	out := m.order[:0]
+	for _, cur := range m.order {
+		if cur != id {
+			out = append(out, cur)
+		}
+	}
+	m.order = out
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) RestartInstance(id string) error {
+	inst, err := m.lookup(id)
+	if err != nil {
+		return err
+	}
+	cfg := inst.cfg
+	ctx := context.Background()
+	if err := inst.Stop(ctx); err != nil {
+		return err
+	}
+	newInst, err := newInstance(cfg, m.log)
+	if err != nil {
+		return err
+	}
+	if err := newInst.Start(ctx); err != nil {
+		_ = newInst.Stop(ctx)
+		return err
+	}
+	m.mu.Lock()
+	m.insts[id] = newInst
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) Logs(instanceID, level string, after int64, limit int) ([]ui.LogEntry, error) {
+	if _, err := m.lookup(instanceID); err != nil {
+		return nil, err
+	}
+	min, ok := obs.ParseLevel(level)
+	if !ok {
+		min = obs.Debug
+	}
+	raw := m.log.Recent(after, min, 0)
+	out := make([]ui.LogEntry, 0, len(raw))
+	for _, e := range raw {
+		if e.Fields["instance"] != instanceID && e.Fields["id"] != instanceID {
+			continue
+		}
+		out = append(out, ui.LogEntry{ID: e.ID, Time: e.Time, Level: e.Level.String(),
+			Scope: e.Scope, Msg: e.Msg, Line: e.Line, Fields: e.Fields})
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func (m *Manager) SubscribeLogs(instanceID string) (<-chan ui.LogEntry, func(), error) {
+	if _, err := m.lookup(instanceID); err != nil {
+		return nil, nil, err
+	}
+	src, cancel := m.log.Subscribe(128)
+	dst := make(chan ui.LogEntry, 128)
+	done := make(chan struct{})
+	go func() {
+		defer close(dst)
+		for {
+			select {
+			case <-done:
+				return
+			case e, ok := <-src:
+				if !ok {
+					return
+				}
+				if e.Fields["instance"] != instanceID {
+					continue
+				}
+				select {
+				case dst <- ui.LogEntry{ID: e.ID, Time: e.Time, Level: e.Level.String(),
+					Scope: e.Scope, Msg: e.Msg, Line: e.Line, Fields: e.Fields}:
+				default:
+				}
+			}
+		}
+	}()
+	return dst, func() {
+		close(done)
+		cancel()
+	}, nil
+}
+
+func (m *Manager) Action(instanceID string, raw []byte) (map[string]any, error) {
+	inst, err := m.lookup(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	var probe struct {
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, fmt.Errorf("invalid json: %w", err)
+	}
+	if strings.TrimSpace(probe.Action) == "" {
+		return nil, errors.New("action is required")
+	}
+	return inst.actionRaw(context.Background(), raw), nil
+}
+
+// ExecuteAction runs one raw OneBot action for an outer protocol adapter. It is
+// the same path the panel and the wire adapters use, so an MCP tool behaves
+// exactly like any other client.
+func (m *Manager) ExecuteAction(ctx context.Context, instanceID string, raw []byte) (map[string]any, error) {
+	inst, err := m.lookup(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	return inst.actionRaw(ctx, raw), nil
+}
+
+func (m *Manager) ActionNames(instanceID string) ([]string, error) {
+	inst, err := m.lookup(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	names := inst.eng.ActionNames()
+	sort.Strings(names)
+	return names, nil
+}
+
+// ActionDocs lists every action with the metadata a debugger needs: category,
+// parameter shapes and whether it is OneBot core or a BreezeFlow extension.
+func (m *Manager) ActionDocs(instanceID string) ([]ui.ActionDoc, error) {
+	inst, err := m.lookup(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	src := inst.eng.ActionDocs()
+	out := make([]ui.ActionDoc, 0, len(src))
+	for _, d := range src {
+		v := ui.ActionDoc{
+			Name: d.Name, Category: d.Category, Summary: d.Summary,
+			Aliases: d.Aliases, Type: actions.APIKind(d.Name),
+		}
+		for _, p := range d.Params {
+			v.Params = append(v.Params, ui.ActionParam{
+				Name: p.Name, Type: p.Type, Required: p.Required, Desc: p.Desc,
+			})
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// DebugEndpoint exposes the instance endpoint for tests and local diagnostics.
+func (m *Manager) DebugEndpoint(id string) (session.Endpoint, bool) {
+	inst, err := m.lookup(id)
+	if err != nil || inst.ep == nil {
+		return nil, false
+	}
+	return inst.ep, true
+}
+
+func (m *Manager) Version() string { return m.version }
+
+func (m *Manager) UptimeSec() int64 { return int64(time.Since(m.started).Seconds()) }
+
+func (m *Manager) SetLogLevel(level string) error {
+	lv, ok := obs.ParseLevel(level)
+	if !ok {
+		return fmt.Errorf("unknown log level %q", level)
+	}
+	m.log.SetLevel(lv)
+	return nil
+}

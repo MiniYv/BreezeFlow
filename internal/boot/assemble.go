@@ -1,0 +1,533 @@
+package boot
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	"obrt/internal/host/qq"
+	"obrt/internal/manager"
+	"obrt/internal/obs"
+	"obrt/internal/ui"
+	"obrt/internal/uiapi"
+)
+
+type Options struct {
+	ConfigPath string
+	OpenUI     bool
+	LogLevel   string
+	Version    string
+	// UIN binds an account from the command line and persists it, so a fresh
+	// deployment never needs the config edited by hand.
+	UIN int64
+	// QRPage opens the loopback login page for this run only.
+	QRPage bool
+}
+
+type App struct {
+	// QRPage serves the loopback login page for this run.
+	QRPage  bool
+	Cfg     *FileConfig
+	Log     *obs.Logger
+	Manager *manager.Manager
+	Web     *uiapi.Server
+
+	cfgPath string
+	version string
+}
+
+// resolveConfigPath applies the lookup order: explicit -config flag first, then
+// obrt.json beside the executable, then obrt.json in the working directory.
+func resolveConfigPath(explicit string) (string, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidate := filepath.Join(filepath.Dir(exe), "obrt.json")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	return "obrt.json", nil
+}
+
+func Assemble(opts Options) (*App, error) {
+	cfgPath, err := resolveConfigPath(opts.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	if opts.LogLevel != "" {
+		cfg.Log.Level = opts.LogLevel
+	}
+	// The configuration names the release it belongs to; the binary version is
+	// only a fallback, so a deployed config can be bumped without a rebuild.
+	version := opts.Version
+	if cfg.Version != "" {
+		version = cfg.Version
+	}
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	level, _ := obs.ParseLevel(cfg.Log.Level)
+	// The file sink is opened after the data dir is known: the default log path
+	// lives inside it. Console and panel keep working if the file cannot be opened.
+	logPath := cfg.Log.File
+	if logPath == "" {
+		logPath = filepath.Join(dataDir, "obrtd.log")
+	}
+	log := obs.NewWithFile(level, cfg.Log.RingSize, os.Stdout, logPath)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("boot: create data dir: %w", err)
+	}
+	// Keep the hook module's log inside our own data dir: its default is next to
+	// the client executable, and writing there would modify the client install.
+	// The spawned client inherits this environment.
+	v8Dir, absErr := filepath.Abs(filepath.Join(dataDir, "v8"))
+	if absErr == nil {
+		if err := os.MkdirAll(v8Dir, 0o755); err == nil {
+			_ = os.Setenv("BF_V8_DIR", v8Dir)
+		}
+	}
+	// The QQ host keeps its runtime files under the same data directory; a failure
+	// here is fatal because the bridge cannot be installed without it.
+	if err := qq.InitPaths(dataDir); err != nil {
+		return nil, err
+	}
+
+	mgr := manager.New(log, dataDir, version)
+	// A command-line account has to reach the instance before the manager builds
+	// it, so stamp it onto the loaded config here rather than after startup.
+	if opts.UIN > 0 {
+		for i := range cfg.Instances {
+			if cfg.Instances[i].Source.Kind == "qq" {
+				cfg.Instances[i].Identity.UIN = opts.UIN
+			}
+		}
+	}
+	app := &App{Cfg: cfg, Log: log, Manager: mgr, cfgPath: cfgPath, version: version, QRPage: opts.QRPage}
+
+	// The UI is optional: without it this is a pure OneBot endpoint, which is the
+	// default because the protocol layer is what is being built.
+	if cfg.WebUI.Enabled {
+		token, custom, err := ensureToken(dataDir, cfg.WebUI.Token, cfgPath)
+		if err != nil {
+			return nil, err
+		}
+		cfg.WebUI.Token = token
+		cfg.WebUI.TokenCustom = custom
+		mcpToken := cfg.WebUI.MCPToken
+		if mcpToken != "" && isHexBlock(mcpToken) {
+			mcpToken, err = decryptTokenAny(mcpToken, dataDir)
+			if err != nil {
+				return nil, fmt.Errorf("boot: decrypt MCP token: %w", err)
+			}
+		}
+		// Temporary credentials rotate every boot and are printed once. Permanent
+		// credentials stay encrypted in configuration and are never echoed.
+		if custom {
+			app.Log.Infof("webui token: permanent token active (configured in obrt.json)")
+		} else {
+			app.Log.Infof("webui temporary token: %s", token)
+		}
+		app.Web = uiapi.New(uiapi.Config{
+			Host: cfg.WebUI.Host, Port: cfg.WebUI.Port, Token: token, Version: version,
+			DataDir:    dataDir,
+			ConfigPath: opts.ConfigPath,
+			MCPEnabled: cfg.WebUI.MCPEnabled,
+			MCPToken:   mcpToken,
+			SetMCPToken: func(next string) error {
+				if len(next) > 0 && tokenPolicy(next) != nil {
+					return tokenPolicy(next)
+				}
+				if err := storeConfigMCPToken(cfgPath, dataDir, next); err != nil {
+					return err
+				}
+				return nil
+			},
+			SetMCPEnabled: func(enabled bool) error {
+				if err := storeConfigMCPEnabled(cfgPath, enabled); err != nil {
+					return err
+				}
+				cfg.WebUI.MCPEnabled = enabled
+				return nil
+			},
+			// The settings page may swap the panel secret at runtime. An empty value
+			// clears the stored one so the next start mints a temporary token again.
+			SetToken: func(next string) error {
+				if next == "" {
+					return storeConfigToken(opts.ConfigPath, dataDir, "")
+				}
+				if err := tokenPolicy(next); err != nil {
+					return err
+				}
+				if err := saveToken(dataDir, next); err != nil {
+					return err
+				}
+				if err := storeConfigToken(opts.ConfigPath, dataDir, next); err != nil {
+					return err
+				}
+				app.Web.AdoptToken(next)
+				return nil
+			},
+		}, mgr, log)
+	}
+	return app, nil
+}
+
+func (a *App) Start(ctx context.Context) error {
+	cfgs := make([]manager.Config, 0, len(a.Cfg.Instances))
+	for _, inst := range a.Cfg.Instances {
+		cfgs = append(cfgs, manager.Config{
+			ID:      inst.ID,
+			Enabled: inst.Enabled,
+			Source: manager.SourceConfig{
+				Kind: inst.Source.Kind, Addr: inst.Source.Addr, MaxFrameBytes: inst.Source.MaxFrameBytes,
+				ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
+				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
+				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
+			},
+			UIN:      inst.Identity.UIN,
+			QRPage:   a.QRPage,
+			Nickname: inst.Identity.Nickname,
+			Qzone: manager.QzoneConfig{
+				Enabled:        inst.Qzone.Enabled,
+				RequestTimeout: time.Duration(inst.Qzone.RequestTimeoutMs) * time.Millisecond,
+				CredentialTTL:  time.Duration(inst.Qzone.CredentialTtlSec) * time.Second,
+				PollEnabled:    inst.Qzone.PollEnabled,
+				PollInterval:   time.Duration(inst.Qzone.PollIntervalSec) * time.Second,
+			},
+			HTTP: manager.HTTPConfig{
+				Enabled: inst.OneBot.HTTP.Enabled, Host: inst.OneBot.HTTP.Host,
+				Port: inst.OneBot.HTTP.Port, Path: inst.OneBot.HTTP.Path,
+				AccessToken: inst.OneBot.HTTP.AccessToken, MaxBody: inst.OneBot.HTTP.MaxBody,
+			},
+			WS: manager.WSConfig{
+				Enabled: inst.OneBot.WS.Enabled, Host: inst.OneBot.WS.Host,
+				Port: inst.OneBot.WS.Port, Path: inst.OneBot.WS.Path,
+				AccessToken: inst.OneBot.WS.AccessToken, Role: inst.OneBot.WS.Role,
+				MaxPayload: inst.OneBot.WS.MaxPayload,
+			},
+			Servers:             serversFromBoot(inst.OneBot.Servers),
+			MessageFormat:       inst.OneBot.MessageFormat,
+			ReportSelf:          inst.OneBot.ReportSelfMessage,
+			RouteStatusCommands: inst.OneBot.RouteStatusCommands,
+			CommandTimeout:      time.Duration(inst.OneBot.CommandTimeoutMs) * time.Millisecond,
+			StorePath:           inst.Store.Path,
+			AppVersion:          a.version,
+			MCPEnabled:          a.Cfg.WebUI.Enabled,
+			UISendScript:        inst.Source.UISendScript,
+		})
+	}
+	for _, err := range a.Manager.Load(ctx, cfgs) {
+		a.Log.Warnf("instance load failed: %v", err)
+	}
+	// The UI is optional; when it is disabled nothing listens on its port.
+	if a.Web != nil {
+		if err := a.Web.Start(); err != nil {
+			a.Log.Warnf("webui failed to start: %v", err)
+			return err
+		}
+		// A headless host has no desktop to show this on, so print every address it
+		// can be reached at rather than only the configured one.
+		logPanelAddrs(a.Log, a.Web.BindHost(), a.Web.BindPort())
+	}
+	return nil
+}
+
+func (a *App) managerVersion() string {
+	return a.version
+}
+
+func Run(ctx context.Context, opts Options) error {
+	// Fail fast before touching the bolt store when another instance is alive.
+	if err := acquireSingleInstance(); err != nil {
+		return err
+	}
+	app, err := Assemble(opts)
+	if err != nil {
+		return err
+	}
+	// The banner goes to stdout before the logger takes over, and the first log
+	// line confirms the logger itself came up.
+	if opts.OpenUI {
+		app.Cfg.WebUI.OpenBrowser = true
+	}
+	app.Log.Infof("日志管理初始化成功")
+	if opts.UIN > 0 {
+		app.Log.Infof("binding account %d from the command line", opts.UIN)
+		if err := app.Manager.BindAccount(opts.UIN); err != nil {
+			app.Log.Warnf("bind account: %v", err)
+		}
+	}
+	if err := app.Start(ctx); err != nil {
+		return err
+	}
+	if app.Web == nil {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		app.Manager.StopAll(shutdownCtx)
+		app.Log.Infof("shutdown complete")
+		return nil
+	}
+	if app.Cfg.WebUI.OpenBrowser {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			target := app.Web.URL()
+			if tok := app.Web.Token(); tok != "" {
+				target += "?token=" + url.QueryEscape(tok)
+			}
+			if err := openBrowser(target); err != nil {
+				app.Log.Warnf("open browser failed: %v", err)
+			}
+		}()
+	}
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	app.Manager.StopAll(shutdownCtx)
+	if err := app.Web.Stop(shutdownCtx); err != nil {
+		app.Log.Warnf("webui stop: %v", err)
+	}
+	app.Log.Infof("shutdown complete")
+	return nil
+}
+
+// tokenPolicy checks an operator-chosen token: at least 8 characters mixing
+// upper, lower and a symbol, so a guessable word never guards the panel.
+func tokenPolicy(token string) error {
+	if len(token) < 8 {
+		return fmt.Errorf("boot: webui.token must be at least 8 characters")
+	}
+	var hasUpper, hasLower, hasSpecial bool
+	for _, r := range token {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case (r >= '0' && r <= '9') || r == ' ':
+			// neutral: neither required nor forbidden
+		default:
+			hasSpecial = true
+		}
+	}
+	if !hasUpper || !hasLower || !hasSpecial {
+		return fmt.Errorf("boot: webui.token must mix upper case, lower case and a symbol")
+	}
+	return nil
+}
+
+// ensureToken resolves the panel secret. Configured tokens are permanent and
+// encrypted; an empty setting creates a new temporary plaintext token each boot.
+func ensureToken(dataDir, configured, cfgPath string) (string, bool, error) {
+	if configured != "" {
+		// A hex block is ciphertext: decrypt first and skip the plaintext
+		// strength policy, which a cipher string cannot satisfy.
+		if isHexBlock(configured) {
+			if t, err := decryptTokenAny(configured, dataDir); err == nil && t != "" {
+				// Re-seal under the stable scope so this migration happens once.
+				_ = saveToken(dataDir, t)
+				return t, true, nil
+			}
+			return "", false, fmt.Errorf("boot: webui.token hex block undecryptable on this machine")
+		}
+		if err := tokenPolicy(configured); err != nil {
+			return "", false, err
+		}
+		if err := saveToken(dataDir, configured); err != nil {
+			return "", false, err
+		}
+		// The plaintext leaves the config: the same field is rewritten with the
+		// hex ciphertext, so the file stays self-describing without leaking.
+		if err := storeConfigToken(cfgPath, dataDir, configured); err != nil {
+			return "", false, fmt.Errorf("boot: store webui.token in %s: %w", cfgPath, err)
+		}
+		return configured, true, nil
+	}
+	// An empty configuration means an ephemeral token. Never reuse the previous
+	// token: a restart must invalidate every old panel session.
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", false, fmt.Errorf("boot: generate token: %w", err)
+	}
+	token := hex.EncodeToString(buf)
+	if err := saveTemporaryToken(dataDir, token); err != nil {
+		return "", false, fmt.Errorf("boot: write temporary token: %w", err)
+	}
+	return token, false, nil
+}
+
+func storeConfigMCPToken(path, dataDir, token string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return err
+	}
+	var webui map[string]json.RawMessage
+	if err := json.Unmarshal(top["webui"], &webui); err != nil {
+		return err
+	}
+	if token == "" {
+		webui["mcpToken"] = json.RawMessage(`""`)
+	} else {
+		sealed, err := encryptToken(token, dataDir)
+		if err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(sealed)
+		if err != nil {
+			return err
+		}
+		webui["mcpToken"] = encoded
+	}
+	merged, err := json.Marshal(webui)
+	if err != nil {
+		return err
+	}
+	top["webui"] = merged
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func storeConfigMCPEnabled(path string, enabled bool) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return err
+	}
+	var webui map[string]json.RawMessage
+	if err := json.Unmarshal(top["webui"], &webui); err != nil {
+		return err
+	}
+	value, _ := json.Marshal(enabled)
+	webui["mcpEnabled"] = value
+	merged, err := json.Marshal(webui)
+	if err != nil {
+		return err
+	}
+	top["webui"] = merged
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// clearConfigToken rewrites the config with webui.token emptied; all other
+// fields survive via raw JSON re-encoding, and the write replaces atomically.
+func storeConfigToken(path, dataDir, token string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return err
+	}
+	webuiRaw, ok := top["webui"]
+	if !ok {
+		return nil
+	}
+	var webui map[string]json.RawMessage
+	if err := json.Unmarshal(webuiRaw, &webui); err != nil {
+		return err
+	}
+	if token == "" {
+		webui["token"] = json.RawMessage(`""`)
+	} else {
+		cipher, cerr := encryptToken(token, dataDir)
+		if cerr != nil {
+			return cerr
+		}
+		quoted, merr := json.Marshal(cipher)
+		if merr != nil {
+			return merr
+		}
+		webui["token"] = json.RawMessage(quoted)
+	}
+	merged, err := json.Marshal(webui)
+	if err != nil {
+		return err
+	}
+	top["webui"] = merged
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// isHexBlock reports whether a stored token looks like hex ciphertext (even
+// length, hex charset, at least 32 chars — a real token is never that shape).
+func isHexBlock(s string) bool {
+	if len(s) < 32 || len(s)%2 != 0 {
+		return false
+	}
+	for _, ch := range s {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// serversFromBoot maps the configured extra adapters onto the manager spec.
+func serversFromBoot(in []ServerConfig) []ui.ServerSpec {
+	out := make([]ui.ServerSpec, 0, len(in))
+	for _, s := range in {
+		out = append(out, ui.ServerSpec{
+			ID: s.ID, Kind: s.Kind, Role: s.Role, Name: s.Name,
+			Host: s.Host, Port: s.Port, Path: s.Path, Token: s.Token,
+			Suffix: s.Suffix, Enabled: s.Enabled, Target: s.Target,
+			RetrySecond: s.RetrySecond, MessageFormat: s.MessageFormat,
+			Report: s.Report, ReportURL: s.ReportURL,
+			MaxPayload: s.MaxPayload, MaxBody: s.MaxBody,
+		})
+	}
+	return out
+}

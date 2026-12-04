@@ -1,0 +1,240 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"obrt/internal/model"
+	"obrt/internal/obs"
+)
+
+type WSConfig struct {
+	Host        string
+	Port        int
+	Path        string
+	AccessToken string
+	Role        string // Api | Event | Universal
+	MaxPayload  int64
+	// MessageFormat is this endpoint's render style, since two consumers on the
+	// same runtime may prefer different ones.
+	MessageFormat string
+}
+
+type WSServer struct {
+	cfg    WSConfig
+	be     Backend
+	log    *obs.Logger
+	srv    *http.Server
+	ln     net.Listener
+	mu     sync.RWMutex
+	status string
+	detail string
+	conns  atomic.Int64
+	up     websocket.Upgrader
+}
+
+func NewWS(cfg WSConfig, be Backend, log *obs.Logger) *WSServer {
+	if cfg.Path == "" {
+		cfg.Path = "/"
+	}
+	if cfg.Role == "" {
+		cfg.Role = "Universal"
+	}
+	if cfg.MaxPayload <= 0 {
+		cfg.MaxPayload = 128 << 20
+	}
+	if log != nil {
+		log = log.Scope("onebot.ws")
+	}
+	return &WSServer{
+		cfg: cfg, be: be, log: log, status: StatusDisabled,
+		up: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			CheckOrigin:     func(*http.Request) bool { return true },
+		},
+	}
+}
+
+func (w *WSServer) Addr() string { return net.JoinHostPort(w.cfg.Host, fmt.Sprint(w.cfg.Port)) }
+
+func (w *WSServer) Start() error {
+	ln, err := net.Listen("tcp", w.Addr())
+	if err != nil {
+		w.setStatus(StatusDown, "listen failed: "+err.Error())
+		return fmt.Errorf("transport: ws listen %s: %w", w.Addr(), err)
+	}
+	w.ln = ln
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", w.handle)
+	w.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	w.setStatus(StatusOK, "listening "+ln.Addr().String())
+	if w.log != nil {
+		w.log.Infof("listening %s path=%s role=%s", ln.Addr(), w.cfg.Path, w.cfg.Role)
+	}
+	go func() {
+		if serr := w.srv.Serve(ln); serr != nil && !strings.Contains(serr.Error(), "closed") {
+			w.setStatus(StatusDown, "serve failed: "+serr.Error())
+			if w.log != nil {
+				w.log.Errorf("serve failed: %v", serr)
+			}
+		}
+	}()
+	return nil
+}
+
+func (w *WSServer) Stop(ctx context.Context) error {
+	w.setStatus(StatusDisabled, "stopped")
+	if w.srv == nil {
+		return nil
+	}
+	return w.srv.Shutdown(ctx)
+}
+
+func (w *WSServer) Status() AdapterStatus {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	detail := w.detail
+	if w.status == StatusOK {
+		detail = fmt.Sprintf("%s · %d client(s)", detail, w.conns.Load())
+	}
+	return AdapterStatus{Kind: "ws", Name: "onebot-ws", Status: w.status, Detail: detail}
+}
+
+func (w *WSServer) setStatus(status, detail string) {
+	w.mu.Lock()
+	w.status = status
+	w.detail = detail
+	w.mu.Unlock()
+}
+
+func (w *WSServer) handle(rw http.ResponseWriter, r *http.Request) {
+	role, ok := resolveRole(r.URL.Path, w.cfg)
+	if !ok {
+		http.Error(rw, "Bad path for WebSocket", http.StatusBadRequest)
+		return
+	}
+	if !authorized(r, w.cfg.AccessToken) {
+		http.Error(rw, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	conn, err := w.up.Upgrade(rw, r, nil)
+	if err != nil {
+		if w.log != nil {
+			w.log.Warnf("upgrade failed: %v", err)
+		}
+		return
+	}
+	conn.SetReadLimit(w.cfg.MaxPayload)
+	w.conns.Add(1)
+	defer w.conns.Add(-1)
+	w.serveConn(conn, role)
+}
+
+func resolveRole(path string, cfg WSConfig) (string, bool) {
+	base := strings.TrimSuffix(cfg.Path, "/")
+	if base == "" {
+		base = "/"
+	}
+	clean := strings.TrimSuffix(path, "/")
+	if clean == "" {
+		clean = "/"
+	}
+	if clean == base {
+		return cfg.Role, true
+	}
+	suffix := clean
+	if base != "/" {
+		suffix = strings.TrimPrefix(clean, base)
+	}
+	if !strings.HasPrefix(suffix, "/") {
+		suffix = "/" + suffix
+	}
+	switch suffix {
+	case "/api", "/api/":
+		return "Api", true
+	case "/event", "/event/":
+		return "Event", true
+	case "/universal", "/universal/":
+		return "Universal", true
+	}
+	return "", false
+}
+
+func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
+	defer conn.Close()
+	var writeMu sync.Mutex
+	write := func(raw []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(websocket.TextMessage, raw)
+	}
+
+	if frame := w.be.LifecycleFrame("connect"); frame != nil {
+		if err := write(frame); err != nil {
+			return
+		}
+	}
+
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	stop := func() { closeOnce.Do(func() { close(done) }) }
+
+	if role != "Api" {
+		ch, cancel := w.be.SubscribeFormat(256, w.cfg.MessageFormat)
+		defer cancel()
+		go func() {
+			defer stop()
+			for {
+				select {
+				case <-done:
+					return
+				case frame, ok := <-ch:
+					if !ok {
+						return
+					}
+					if err := write(frame); err != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	})
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+
+	for {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			stop()
+			return
+		}
+		if role == "Event" {
+			w.reply(write, model.Fail(model.RetBadRequest, "action rejected: event-only connection"))
+			continue
+		}
+		res := w.be.ExecuteJSON(context.Background(), raw)
+		w.reply(write, res)
+	}
+}
+
+func (w *WSServer) reply(write func([]byte) error, res model.ActionResult) {
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return
+	}
+	_ = write(raw)
+}

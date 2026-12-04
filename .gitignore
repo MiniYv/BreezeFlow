@@ -1,0 +1,97 @@
+# build outputs
+.build/
+build/*.exe
+build/*.dll
+build/*.lib
+build/*.obj
+build/cap*.json
+build/inj*.txt
+build/*-err.txt
+build/stream*.txt
+build/elevate-run.log
+build/watcher.log
+build/target-pid.txt
+build/hook-diag.txt
+build/open-result.txt
+build/ctest-result.txt
+data/
+*.exe
+*.dll
+node_modules/
+# zig/go caches moved to .build
+.tools/
+docs/INJECT-STATUS.md
+docs/plan.md
+docs/SPEC.md
+docs/adr/
+obrt.json
+build/capture*.jsonl
+build/*.pdb
+build/*~
+build/_bl*.txt
+build/*.def
+build/winmm*.bak.dll
+
+.work/
+
+dist/
+docs/internal/NEXT-PLAN.md
+tools/
+
+# build inputs that must survive a clone (the def lists 180 winmm exports;
+# the bak is the untouched original client winmm.dll, the rollback base)
+build/*
+/docs/SPEC.md
+
+# Internal plans, reports and agent specs never ship.
+docs/internal/
+/internal/group-plan.md
+
+# linux build artifacts
+obrtd-linux
+breeze_linux.so
+
+# 个人说话人设，不进仓库
+AGENTS.local.md
+
+# Build outputs and runtime artifacts (Linux deploy)
+breeze.so
+breeze*.so
+/obrtd
+/obrtd-linux
+machine-info
+obrt.json.bak.*
+
+# agent workspace notes (local only, never committed)
+.agent/
+
+# Local/operator configuration and captured diagnostics must never enter commits.
+/obrt.json
+/obrt.json.bak
+/obrt.json.bak-*
+/-o
+/bin/*~
+
+# Keep maintained native sources and release bridge artifacts; ignore local builds.
+/native/*
+!/native/prebuilt/
+/native/prebuilt/*
+!/native/prebuilt/linux-amd64/
+!/native/prebuilt/linux-amd64/**
+!/native/prebuilt/linux-arm64/
+!/native/prebuilt/linux-arm64/**
+!/native/prebuilt/windows-amd64/
+!/native/prebuilt/windows-amd64/**
+
+# Native source and build inputs stay outside the public repository.
+/native/linux/
+/native/qqhook/
+/build/breeze-winmm.def
+
+# Local native build scripts stay outside the public repository.
+/scripts/build-linux-native.sh
+/scripts/build-winmm.ps1
+/scripts/build-native.ps1
+
+# Obsolete build entry point; use scripts/package.sh or scripts/package.ps1.
+/Makefile

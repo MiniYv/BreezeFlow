@@ -1,0 +1,188 @@
+@import "tailwindcss";
+
+/* Palette taken from the reference dashboard, so components stay colorless. */
+@theme {
+  --color-flow-teal: #4a9d9a;
+  --color-flow-amber: #e8b86d;
+  --color-flow-clay: #c17767;
+  --color-flow-sage: #6b8e8e;
+  --color-flow-sakura: #f094a7;
+  --color-flow-blue: #60a5fa;
+  --color-flow-ink: #2f3437;
+  --color-flow-mute: #8a9199;
+  --color-flow-paper: #fbf9f6;
+  --font-sans: "Inter", "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+}
+
+/* Height is min-height, never a fixed 100%: a fixed height stopped the gradient
+   at the viewport edge, so scrolling revealed a white band and then the gradient
+   again -- the "seam". The gradient also lives on html with a fixed attachment so
+   it always covers the viewport no matter how far the page scrolls. */
+html, body, #root {
+  min-height: 100%;
+}
+
+html {
+  background:
+    radial-gradient(1100px 520px at 12% -8%, #f6e7d6 0%, transparent 62%),
+    radial-gradient(900px 460px at 88% 6%, #dcebe8 0%, transparent 58%),
+    var(--color-flow-paper);
+  background-attachment: fixed;
+}
+
+body {
+  margin: 0;
+  background: transparent;
+  color: var(--color-flow-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Scrolling still works; the bar itself is hidden. A visible bar on this layout
+   reads as a stray gutter against the warm gradient. */
+html, body {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+*::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+/* Settings keeps short cards balanced and lets long cards use the full row. */
+.settings-grid {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.settings-mcp-card,
+.settings-wide-card,
+.settings-about-card {
+  grid-column: 1 / -1;
+}
+
+@media (min-width: 768px) {
+  .settings-compact-card,
+  .settings-log-card { grid-column: auto; }
+}
+
+.settings-about-card {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 767px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-wide-card,
+  .settings-about-card {
+    grid-column: auto;
+  }
+}
+
+/* Mobile navigation remains reachable when the desktop sidebar is hidden. */
+.mobile-appbar {
+  display: none;
+}
+
+.mobile-menu-button {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  border: 1px solid rgb(47 52 55 / 10%);
+  border-radius: 12px;
+  background: rgb(255 255 255 / 74%);
+  color: var(--color-flow-ink);
+  box-shadow: 0 4px 14px rgb(47 52 55 / 7%);
+}
+
+.mobile-menu-button svg {
+  width: 20px;
+  height: 20px;
+}
+
+.mobile-appbar-title {
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-drawer-backdrop {
+  position: fixed;
+  z-index: 50;
+  inset: 0;
+  border: 0;
+  background: rgb(26 31 34 / 48%);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+.mobile-drawer {
+  position: fixed;
+  z-index: 51;
+  inset: 0 auto 0 0;
+  display: flex;
+  width: min(82vw, 340px);
+  max-width: 50vw;
+  flex-direction: column;
+  overflow: auto;
+  padding: max(20px, env(safe-area-inset-top)) 16px max(20px, env(safe-area-inset-bottom));
+  border-right: 1px solid rgb(255 255 255 / 72%);
+  background-color: rgb(251 249 246 / 94%);
+  box-shadow: 18px 0 48px rgb(27 34 37 / 22%);
+  -webkit-backdrop-filter: blur(32px) saturate(175%);
+  backdrop-filter: blur(32px) saturate(175%);
+  isolation: isolate;
+  transform: translateX(-105%);
+  transition: transform 220ms cubic-bezier(0.2, 0.75, 0.25, 1);
+  overscroll-behavior: contain;
+}
+
+.mobile-drawer-open {
+  transform: translateX(0);
+}
+
+@media (max-width: 1023px) {
+  .mobile-appbar {
+    position: sticky;
+    z-index: 20;
+    top: 0;
+    display: flex;
+    min-height: 60px;
+    align-items: center;
+    gap: 12px;
+    padding: max(8px, env(safe-area-inset-top)) 16px 8px;
+    border-bottom: 1px solid rgb(47 52 55 / 7%);
+    background: rgb(251 249 246 / 78%);
+    backdrop-filter: blur(18px) saturate(135%);
+    -webkit-backdrop-filter: blur(18px) saturate(135%);
+  }
+}
+
+@media (min-width: 700px) and (max-width: 1023px) {
+  .mobile-drawer {
+    max-width: 420px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-drawer { transition: none; }
+}
+
+/* Card lift used across the dashboard. */
+@utility flow-lift {
+  transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-lift { transition: none; }
+}
