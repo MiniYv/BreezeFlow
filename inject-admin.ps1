@@ -1,15 +1,27 @@
 param(
-    [switch]$Elevated
+    [switch]$Elevated,
+    [string]$InjectorPath
 )
-Set-Location 'E:\ai智能体\obrt'
+
+$Root = Split-Path -Parent $PSCommandPath
+Set-Location $Root
+if (-not $InjectorPath) {
+    $InjectorPath = Join-Path $Root 'build\qqelevate.exe'
+}
 
 if (-not $Elevated) {
     # Relaunch self elevated via UAC
-    Start-Process pwsh -ArgumentList "-NoProfile", "-File", "$PSCommandPath", "-Elevated" -Verb RunAs
+    $arguments = @(
+        '-NoProfile',
+        '-File', "`"$PSCommandPath`"",
+        '-Elevated',
+        '-InjectorPath', "`"$InjectorPath`""
+    )
+    Start-Process pwsh -ArgumentList $arguments -Verb RunAs
     exit
 }
 
-# Elevated context: enable SeDebugPrivilege, then run the injector.
+# Elevated context: locate the QQ main process, then run the injector.
 $main = (Get-CimInstance Win32_Process -Filter "Name='QQ.exe'" |
     Where-Object { $_.CommandLine -notmatch '--type' } | Select-Object -First 1).ProcessId
 if (-not $main) {
@@ -20,5 +32,10 @@ if (-not $main) {
 Write-Output ("QQ main pid=" + $main)
 Set-Content 'build\target-pid.txt' "$main" -Encoding ASCII
 
-& "$PWD\build\qqelevate.exe" 2>&1 | Tee-Object -FilePath 'build\elevate-run.log'
+if (-not (Test-Path -LiteralPath $InjectorPath -PathType Leaf)) {
+    throw "Injector not found: $InjectorPath"
+}
+
+$LogPath = Join-Path $Root 'build\elevate-run.log'
+& $InjectorPath 2>&1 | Tee-Object -FilePath $LogPath
 Read-Host "Press Enter to exit"
