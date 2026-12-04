@@ -10,7 +10,7 @@ QQ NT 协议端运行时
 
 ## 项目简介
 
-BreezeFlow 使用 QQ NT 客户端自身的本地服务读取消息和事件，再通过 OneBot v11 对外提供 HTTP、WebSocket 和管理面板接口。它还可以把当前注册的 OneBot 动作动态暴露为 MCP 工具，接入 DSH、Claude Desktop、Cursor 等 MCP 客户端。它不模拟 QQ 协议，业务决策、事件归一化、动作执行和数据存储都在独立的 Go daemon 中完成。
+BreezeFlow 使用 QQ NT 客户端提供的本地能力收发消息和调用功能，再通过 OneBot v11 对外提供 HTTP、WebSocket 和管理面板接口。它还可以把当前注册的 OneBot 动作动态暴露为 MCP 工具，接入 DSH、Claude Desktop、Cursor 等 MCP 客户端。BreezeFlow 不实现 QQ 网络协议；Go daemon 负责 BreezeFlow 的业务处理，包括事件归一化、OneBot 动作分发以及运行数据和索引的持久化，native bridge 与进程内 JS bridge 负责连接 QQ 客户端和 Go daemon。
 
 ```text
 QQ NT 客户端
