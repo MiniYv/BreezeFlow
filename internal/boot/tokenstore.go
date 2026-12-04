@@ -8,8 +8,8 @@ package boot
 //     disk;
 //   - on the next boot the hex block is detected by length and charset and
 //     decrypted with the machine fingerprint;
-//   - a generated token is stored the same way and only its first 8 characters
-//     are printed, enough to copy from the console once.
+//   - a generated temporary token is written in plaintext for local recovery and
+//     printed once at startup; a configured permanent token remains encrypted.
 
 import (
 	"crypto/aes"

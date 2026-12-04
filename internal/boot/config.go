@@ -14,7 +14,7 @@ type WebUIConfig struct {
 	// JSON still disables the panel. Load resolves the missing-key case.
 	Enabled bool `json:"enabled"`
 	// Token is a permanent operator-chosen secret (min 8 chars, mixed classes).
-	// Empty means a generated token, stored encrypted in data/webui-token.
+	// Empty means a generated temporary token, stored in data/webui-token.
 	Token           string `json:"token"`
 	TokenCustom     bool
 	TokenPersistent bool   `json:"-"`

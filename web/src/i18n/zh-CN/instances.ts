@@ -21,7 +21,7 @@ export default {
   },
   server: {
     title: "适配器服务",
-    hint: "可添加多个监听或客户端，保存后立即生效",
+    hint: "可配置多个 HTTP、WebSocket 服务端及 WebSocket 客户端；HTTP 客户端当前仅保存配置，状态为待处理",
     kind: "类型",
     kinds: {
       http: "HTTP 服务端",
@@ -62,7 +62,7 @@ export default {
     formTitle: "添加适配器",
     editTitle: "编辑适配器",
     invalidPort: "端口必须在 1 到 65535 之间",
-    kindsClient: "客户端类型的实现尚未完成，先保存配置",
+    kindsClient: "WebSocket 客户端已支持连接；HTTP 客户端目前仅保存配置，状态为待处理",
   },
   ports: {
     http: "HTTP",

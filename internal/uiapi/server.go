@@ -1,7 +1,6 @@
 package uiapi
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -368,18 +367,6 @@ func (s *Server) mcpHandler() http.Handler {
 			token = panelToken
 		}
 		inner := mcp.NewHandler(mcp.New(mcp.NewOneBot(managerExecutor{s.host}, s.mcpInstance()), "breezeflow", s.cfg.Version), token)
-		if r.Method == http.MethodPost {
-			raw, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-			_ = r.Body.Close()
-			r.Body = io.NopCloser(bytes.NewReader(raw))
-			short := raw
-			if len(short) > 200 {
-				short = short[:200]
-			}
-			if s.log != nil {
-				s.log.Infof("mcp request %s", string(short))
-			}
-		}
 		inner.ServeHTTP(w, r)
 	})
 }

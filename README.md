@@ -41,6 +41,8 @@ daemon 源码版本为 0.3.19。各平台 Release 包包含对应的预编译运
 
 ## Linux 一键部署
 
+如果部署本项目之前使用过其他第三方 QQ 协议框架，请确保这些框架处于非启用状态。`start.sh` 会管理自己的 QQ 启动参数；如果外部还有其他程序拉起 QQ，容易导致注入失败。
+
 Linux 用户优先建议使用一键部署脚本。脚本通过 `bf.loyan.me` 的静态资源入口下载发布包，并按机器架构选择对应版本：
 
 ```bash
@@ -62,9 +64,9 @@ ARM64 的部署包和 daemon 支持不等于 Android PRoot 下 QQ 注入支持�
 
 - Linux：`./start.sh`
 - Windows：`start.bat`
-- WebUI：`http://127.0.0.1:9420`
-- OneBot HTTP：`http://127.0.0.1:3000`
-- OneBot WebSocket：`ws://127.0.0.1:3001`
+- WebUI：`http://127.0.0.1:9420`（示例配置启用时）
+- OneBot HTTP：`http://127.0.0.1:3000`（示例配置启用时）
+- OneBot WebSocket：`ws://127.0.0.1:3001`（示例配置启用时）
 
 普通用户使用对应平台的 release 包和上述运行入口。构建/发布脚本不代表所有 native 组合已经完成运行验证。
 

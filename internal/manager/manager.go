@@ -18,10 +18,11 @@ import (
 )
 
 type Manager struct {
-	log     *obs.Logger
-	dataDir string
-	version string
-	started time.Time
+	log        *obs.Logger
+	dataDir    string
+	configPath string
+	version    string
+	started    time.Time
 
 	mu    sync.RWMutex
 	insts map[string]*instance
@@ -31,8 +32,14 @@ type Manager struct {
 
 func New(root *obs.Logger, dataDir, version string) *Manager {
 	return &Manager{
-		log: root, dataDir: dataDir, version: version, started: time.Now(),
+		log: root, dataDir: dataDir, configPath: "obrt.json", version: version, started: time.Now(),
 		insts: map[string]*instance{}, used: map[int]bool{},
+	}
+}
+
+func (m *Manager) SetConfigPath(path string) {
+	if path != "" {
+		m.configPath = path
 	}
 }
 
@@ -63,6 +70,9 @@ func (m *Manager) add(ctx context.Context, cfg Config) error {
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = m.dataDir
+	}
+	if cfg.ConfigPath == "" {
+		cfg.ConfigPath = m.configPath
 	}
 	m.mu.Unlock()
 
@@ -144,7 +154,14 @@ func (m *Manager) CreateInstance(spec ui.InstanceSpec) error {
 	cfg.HTTP = HTTPConfig{Enabled: true, Host: "127.0.0.1", Port: spec.HTTPPort, Path: "/", MaxBody: 4 << 20}
 	cfg.WS = WSConfig{Enabled: true, Host: "127.0.0.1", Port: spec.WSPort, Path: "/", Role: "Universal"}
 	cfg.StorePath = filepath.Join(m.dataDir, spec.ID+".db")
-	return m.add(context.Background(), cfg)
+	if err := m.add(context.Background(), cfg); err != nil {
+		return err
+	}
+	if err := persistInstanceConfig(m.configPath, cfg, false); err != nil {
+		_ = m.DeleteInstance(spec.ID)
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
@@ -184,6 +201,7 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	if patch.Enabled != nil {
 		enabled = *patch.Enabled
 	}
+	cfg.Enabled = enabled
 	ctx := context.Background()
 	if err := inst.Stop(ctx); err != nil {
 		return err
@@ -201,12 +219,29 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	m.mu.Lock()
 	m.insts[id] = newInst
 	m.mu.Unlock()
+	if err := persistInstanceConfig(m.configPath, cfg, false); err != nil {
+		_ = newInst.Stop(context.Background())
+		restored, restoreErr := newInstance(inst.cfg, m.log)
+		if restoreErr == nil && inst.running {
+			restoreErr = restored.Start(ctx)
+		}
+		if restoreErr != nil {
+			return fmt.Errorf("persist instance: %w; restore failed: %v", err, restoreErr)
+		}
+		m.mu.Lock()
+		m.insts[id] = restored
+		m.mu.Unlock()
+		return err
+	}
 	return nil
 }
 
 func (m *Manager) DeleteInstance(id string) error {
 	inst, err := m.lookup(id)
 	if err != nil {
+		return err
+	}
+	if err := persistInstanceConfig(m.configPath, inst.cfg, true); err != nil {
 		return err
 	}
 	_ = inst.Stop(context.Background())

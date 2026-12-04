@@ -9,10 +9,10 @@ POST http://<host>:<webui.port>/mcp
 ```
 
 - 传输：streamable HTTP（JSON-RPC 2.0，单次 POST）
-- `GET /mcp` 返回 `405 Method Not Allowed`（`Allow: POST`）：本服务不提供服务端主动推送流，用 200+空流会让客户端挂起等待
-- 鉴权：`Authorization: Bearer <token>`
-  - 默认复用面板 token
-  - 需要独立令牌时设置环境变量 `OBRT_MCP_TOKEN`（推荐：MCP 令牌与面板令牌分离）
+- MCP 启用时，`GET /mcp` 返回 `405 Method Not Allowed`（`Allow: POST`）；停用时任意 MCP 请求先返回 `503 Service Unavailable`。本服务不提供服务端主动推送流，用 200+空流会让客户端挂起等待
+- 鉴权：优先使用设置页配置的 MCP 专用令牌，其次使用环境变量 `OBRT_MCP_TOKEN`，未设置时回退到面板 token
+  - 支持 `Authorization: Bearer <token>`、`X-OBRT-Token: <token>` 或查询参数 `?token=<token>`
+  - MCP 服务可在设置页启停；停用时 `/mcp` 返回 `503`
 
 ## 协议版本
 
@@ -71,7 +71,7 @@ POST http://<host>:<webui.port>/mcp
 服务端日志（`data/obrtd.log`）：
 
 ```
-[webui] mcp request {"method":"initialize","params":{"protocolVersion":"2025-11-25",...}}
+[webui] mcp request {"method":"initialize","params":{"protocolVersion":"2025-06-18",...}}
 [webui] mcp request {"method":"notifications/initialized","jsonrpc":"2.0"}
 [webui] mcp request {"method":"tools/list","jsonrpc":"2.0","id":1}
 [webui] mcp request {"method":"tools/call","params":{"name":"get_login_info","arguments":{}},...}

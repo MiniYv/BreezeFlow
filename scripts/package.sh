@@ -157,8 +157,8 @@ if [ -f "$ROOT/README.md" ]; then
   cp "$ROOT/README.md" "$OUT/README.md"
 fi
 
-if [ -f "$ROOT/docs/internal/上手指南.md" ]; then
-  cp "$ROOT/docs/internal/上手指南.md" "$OUT/上手指南.md"
+if [ -f "$ROOT/docs/上手指南.md" ]; then
+  cp "$ROOT/docs/上手指南.md" "$OUT/上手指南.md"
   echo "  上手指南.md"
 fi
 
@@ -168,6 +168,6 @@ printf '%s\n' "${VERSION}" > "$OUT/VERSION"
 echo "[4/4] archive"
 ( cd "$DIST_ROOT" && tar czf "$NAME.tar.gz" "$NAME" )
 echo
-echo "  dist/$NAME.tar.gz  $(du -h "$ROOT/dist/$NAME.tar.gz" | cut -f1)"
+echo "  $DIST_ROOT/$NAME.tar.gz  $(du -h "$DIST_ROOT/$NAME.tar.gz" | cut -f1)"
 echo "  contents:"
 ( cd "$OUT" && find . -type f | sed 's|^|    |' )

@@ -70,7 +70,7 @@
 | `group` | `sub_type`(`add`/`invite`),`group_id`,`user_id`,`invited_id`(invite 且已知),`comment`,`flag` |
 
 `flag` 为不透明字符串，必须原样回传给 `set_friend_add_request` /
-`set_group_add_request`（本工程 v1 不实现这两个 action，见 ADR 0006）。
+`set_group_add_request`。当前动作注册表实现了 `set_group_add_request`；好友加好友请求处理动作未注册。
 
 ## 5. meta_event
 

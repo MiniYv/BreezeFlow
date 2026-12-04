@@ -2,66 +2,57 @@
 
 ## 1. 形态
 
-单页 Web 应用，静态资源内嵌。后端只暴露 JSON API + 静态文件。所有页面数据来自
-`GET /api/state` 或各资源端点，不依赖服务端模板。默认只绑定回环地址。
+单页 Web 应用，静态资源内嵌。后端提供 JSON API 与静态文件；客户端路由由 SPA 处理，未知 API 路由返回 404。默认配置监听 `0.0.0.0:9420`，部署者可通过配置改为回环地址。
 
 ## 2. 认证
 
-- 启动时若 `webui.token` 为空，每次生成新的 32 字节随机临时令牌，明文覆盖
-  `<dataDir>/webui-token`，并在控制台完整打印一次；旧临时令牌随重启失效。
-- `webui.token` 填写为永久令牌时，运行时使用加密形式保存，启动时不打印令牌内容。
-- `POST /api/login` body `{"token":"..."}`：成功 `200 {"ok":true}` 并 `Set-Cookie`
-  `obrt_session=<随机>; HttpOnly; SameSite=Strict; Path=/`；失败 `401 {"ok":false,"error":"invalid token"}`。
-- 除 `/api/login`、`/api/health`、静态资源外，所有请求要求有效会话 cookie，
-  否则 `401 {"error":"unauthorized"}`。
-- 写操作（POST/PUT/DELETE）额外要求 `X-OBRT-Token: <session>` 头（CSRF 防护）。
+- 启动时若 `webui.token` 为空，每次生成新的 32 字节随机临时令牌，明文覆盖 `<dataDir>/webui-token`，并在控制台打印；旧临时令牌随重启失效。
+- 设置永久 `webui.token` 时，运行时使用加密形式保存，启动时不打印令牌内容。
+- `POST /api/login` body `{"token":"..."}`：成功返回 `200 {"ok":true,"token":"<session>"}` 并设置 `obrt_session` cookie；失败返回 401。
+- 受保护的请求可用有效 `obrt_session` cookie 或 `Authorization` 头携带会话令牌。会话有效期为 12 小时。
+- 写请求需额外提供 `X-OBRT-Token: <session>` 头；前端使用登录会话作为该值。
+- `/api/health`、静态资源和头像端点不经过会话校验；`/mcp` 使用 MCP 密钥鉴权。
 
 ## 3. 路由
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | `{ok, version, uptimeSec}`，免认证 |
+| GET | `/api/system` | 系统状态快照 |
 | POST | `/api/login` | 换取会话 |
-| POST | `/api/logout` | 清除会话 |
-| GET | `/api/state` | 汇总：实例列表 + 每实例适配器状态 + 会话健康 + 计数 |
-| GET | `/api/instances` | `{instances:[{id, enabled, uin, nickname, online, good, uptimeSec, adapters:[{name,kind,status,detail}]}]}` |
-| POST | `/api/instances` | 新增实例 `{id, source, identity, onebot:{http:{port},ws:{port}}}` |
-| PATCH | `/api/instances/{id}` | 启用/停用、改端口或 token |
-| DELETE | `/api/instances/{id}` | 停止并移除（不删除存储文件） |
-| POST | `/api/instances/{id}/restart` | 重建会话与适配器 |
-| GET | `/api/instances/{id}/logs?level=&limit=&after=` | 历史日志（环形缓冲） |
-| GET | `/api/instances/{id}/logs/stream` | SSE：`data: {"time","level","msg","fields"}` |
-| POST | `/api/instances/{id}/action` | 动作调试器：body 为 OneBot action 请求，原样执行并回显 `{status,retcode,data,wording}` |
-| GET | `/api/instances/{id}/actions` | 可用 action 名称清单（调试器补全用） |
+| POST | `/api/logout` | 清除当前会话 |
+| GET | `/api/state` | 运行状态、实例与日志级别 |
+| GET | `/api/instances` | 实例列表及适配器状态 |
+| POST | `/api/instances` | 新增实例 |
+| PATCH | `/api/instances/{id}` | 更新实例配置 |
+| DELETE | `/api/instances/{id}` | 停止并移除实例 |
+| POST | `/api/instances/{id}/restart` | 重启实例 |
+| GET | `/api/instances/{id}/logs?level=&limit=&after=` | 历史日志 |
+| GET | `/api/instances/{id}/logs/stream` | SSE 日志流，先发送最多 50 条历史日志，再发送订阅日志 |
+| GET | `/api/instances/{id}/actions` | 动作名称和文档清单 |
+| GET | `/api/instances/{id}/screen/qr` | 获取 QQ 登录二维码 |
+| POST | `/api/instances/{id}/screen/click` | 点击 QQ 登录界面坐标 |
+| GET | `/api/instances/{id}/screen/state` | 查询 QQ 登录界面状态 |
+| POST | `/api/instances/{id}/action` | 执行动作请求并回显结果 |
+| GET/POST/PATCH/DELETE | `/api/instances/{id}/servers[/{sid}]` | 查询、创建、更新或删除适配器服务 |
+| GET/POST | `/api/settings/token` | 查询或设置面板密钥模式 |
+| GET/POST | `/api/settings/mcp` | 查询或切换 MCP 服务 |
+| GET/POST | `/api/settings/mcp-token` | 查询或设置 MCP 专用密钥 |
+| GET/POST | `/api/logs/level` | 查询或设置日志级别 |
+| GET | `/api/qq/scan` | 扫描 QQ 进程 |
+| POST | `/api/qq/inject` | 注入指定或自动选择的进程 |
+| GET | `/api/qq/avatar/{uin}` | 获取缓存的 QQ 头像（免管理会话） |
+| POST | `/api/qq/detach` | 解除运行时连接 |
 
-错误统一为 `{"error":"...","detail":"..."}`，HTTP 状态码表达类别
-（400 参数、401 未授权、404 不存在、409 冲突如端口占用、500 内部）。
+受保护路由缺少有效会话时返回 401，写请求 CSRF 令牌无效时返回 403。错误响应形如 `{"error":"...","detail":"..."}`。
 
 ## 4. 面板行为
 
-- **实例管理**：列表展示 `id/uin/nickname/online/端口/状态`；增删改需二次确认弹窗；
-  删除只停止实例，不删数据文件。
-- **状态仪表盘**：每实例卡片显示 `online`、`good`、运行秒数、HTTP/WS 适配器状态、
-  事件/命令计数、最近错误（最多 3 条）。前端 2s 轮询 `/api/state`；页面隐藏时暂停。
-- **分级日志面板**：级别过滤、关键字搜索、自动滚动开关；SSE 断线自动重连
-  （1s 起指数退避，上限 10s），断线期间显示"已断开"标记而不是清空内容。
-- **JSON 动作调试器**：左侧模板下拉（来自 `/actions`），中间请求编辑区，
-  右侧响应区（格式化 JSON + `retcode` 高亮）；发送前做 JSON 语法校验，
-  失败就在输入框下方提示，不发请求。
+- **实例页**：显示实例状态并提供启停、重启；适配器可新增、编辑和删除。保存适配器配置不要求重启 WebUI；新增条目默认停用，须启用后才启动。WS 客户端已实现；HTTP 客户端当前只保存为 pending。
+- **仪表盘**：状态每 2 秒轮询、进程扫描每 4 秒轮询、系统状态每 5 秒轮询；页面隐藏时轮询暂停。显示实例计数、适配器、近期错误和系统状态。
+- **日志页**：SSE 推送日志并每 4 秒补查一次；支持级别筛选、自动滚动开关，最多保留 400 条。SSE 断开时状态提示为重连中。
+- **设置页**：可切换界面语言与日志级别，配置面板密钥和 MCP 服务/密钥。
 
-## 5. headless 契约
+## 5. Headless 验证边界
 
-- UI 后端只依赖 `internal/ui.Host` 接口。CI 用 `stub` 实现驱动全部路由，
-  断言：所有 GET 路由返回合法 JSON 对象；PATCH/DELETE 的幂等性；
-  action 调试器把原样 JSON 透传并回显；日志 SSE 至少推送一条。
-- 图形环境不可用时的验证方式：上述 headless 测试 + 内嵌静态资源存在性检查。
-  见 `docs/adr/0005-ui-embedded-web.md`。
-
-## 6. 边界
-
-1. 未登录访问 `/api/state` → 401。
-2. 缺失 `X-OBRT-Token` 的写请求 → 403。
-3. 不存在的实例 id → 404。
-4. 新增实例 id 重复 → 409。
-5. 停止实例后 `/api/instances` 中 `online=false`、适配器 `disabled`。
-6. action 调试器请求含未知 action → 200 + `retcode=1404`（透传，不 500）。
+UI 后端通过 `internal/ui.Host` 接口与运行时交互。测试使用 stub host 驱动路由，覆盖健康检查、认证、实例管理、动作调试器、日志 SSE 和静态资源存在性。已验证的边界包括：未登录访问受保护 API 返回 401；写请求缺少 CSRF 令牌返回 403；重复实例 ID 返回 409；不存在的实例返回 404；stub 动作请求可回显结果。具体动作注册和可用性以当前实现及运行时返回为准；动作已注册不代表 QQ 侧调用必然成功。

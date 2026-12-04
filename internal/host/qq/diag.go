@@ -23,7 +23,7 @@ import (
 const (
 	ReasonNoClient     = "BF-ATTACH-NOQQ"       // client executable not located
 	ReasonConflict     = "BF-ATTACH-CONFLICT"   // client already running, mode forbids attaching
-	ReasonInjectFail   = "BF-INJECT-FAIL"       // manual map rejected or crashed
+	ReasonInjectFail   = "BF-INJECT-FAIL"       // DLL load rejected or crashed
 	ReasonPipeMissing  = "BF-PIPE-MISSING"      // module mapped but the pipe never answered
 	ReasonBridgeNoPort = "BF-BRIDGE-NOLISTEN"   // script queued, 30011 never listened
 	ReasonBridgeNoAck  = "BF-BRIDGE-NOACK"      // pipe answered, napi run never acknowledged

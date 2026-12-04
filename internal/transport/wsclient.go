@@ -48,11 +48,9 @@ type WSClient struct {
 	detail string
 	conns  atomic.Int64
 	cancel context.CancelFunc
+	connMu sync.Mutex
+	conn   *websocket.Conn
 }
-
-// actionTimeout bounds one inbound action; it must stay below aiocqhttp's
-// patience (about 15s) so the remote never times out first.
-const actionTimeout = 60 * time.Second
 
 func NewWSClient(cfg WSClientConfig, be Backend, log *obs.Logger) *WSClient {
 	if cfg.Role == "" {
@@ -75,7 +73,7 @@ func (w *WSClient) Target() string { return w.cfg.Target }
 func (w *WSClient) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	w.cancel = cancel
-	w.setStatus(StatusOK, "dialing "+w.cfg.Target)
+	w.setStatus("pending", "dialing "+w.cfg.Target)
 	go w.run(ctx)
 	if w.log != nil {
 		w.log.Debugf("client started target=%s role=%s", w.cfg.Target, w.cfg.Role)
@@ -86,6 +84,13 @@ func (w *WSClient) Start() error {
 func (w *WSClient) Stop(_ context.Context) error {
 	if w.cancel != nil {
 		w.cancel()
+	}
+	w.connMu.Lock()
+	conn := w.conn
+	w.conn = nil
+	w.connMu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
 	}
 	w.setStatus(StatusDisabled, "stopped")
 	return nil
@@ -158,6 +163,9 @@ func (w *WSClient) dialOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	w.connMu.Lock()
+	w.conn = conn
+	w.connMu.Unlock()
 	conn.SetReadLimit(w.cfg.MaxPayload)
 	w.conns.Add(1)
 	defer w.conns.Add(-1)
@@ -174,7 +182,14 @@ func (w *WSClient) dialOnce(ctx context.Context) error {
 }
 
 func (w *WSClient) serveConn(ctx context.Context, conn *websocket.Conn) {
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+		w.connMu.Lock()
+		if w.conn == conn {
+			w.conn = nil
+		}
+		w.connMu.Unlock()
+	}()
 	var writeMu sync.Mutex
 	write := func(raw []byte) error {
 		writeMu.Lock()

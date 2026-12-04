@@ -11,29 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-
-	"obrt/internal/ui"
 )
 
 var persistMu sync.Mutex
-
-// configPath is where obrt.json lives, resolved on first use.
-var configPath = "obrt.json"
-
-// SetConfigPath records the configuration file the runtime was started with.
-func SetConfigPath(path string) {
-	if path == "" {
-		return
-	}
-	configPath = path
-}
 
 // persistServers writes the adapter list of one instance into the config file.
 func (m *Manager) persistServers(inst *instance) error {
 	persistMu.Lock()
 	defer persistMu.Unlock()
 
-	raw, err := readConfigMap()
+	raw, err := readConfigMapAt(m.configPath)
 	if err != nil {
 		return err
 	}
@@ -59,8 +46,8 @@ func (m *Manager) persistServers(inst *instance) error {
 			"suffix": entry.spec.Suffix, "enabled": entry.spec.Enabled,
 			"target": entry.spec.Target, "retrySecond": entry.spec.RetrySecond,
 			"messageFormat": entry.spec.MessageFormat,
-			"report": entry.spec.Report,
-			"reportUrl": entry.spec.ReportURL,
+			"report":        entry.spec.Report,
+			"reportUrl":     entry.spec.ReportURL,
 			// These two keys must match ServerConfig's json tags or the values are
 			// written under a name the loader never reads back.
 			"maxPayloadBytes": entry.spec.MaxPayload, "maxBodyBytes": entry.spec.MaxBody,
@@ -94,7 +81,7 @@ func (m *Manager) persistServers(inst *instance) error {
 			onebot["http"] = map[string]any{
 				"enabled": primaryHTTP["enabled"], "host": primaryHTTP["host"],
 				"port": primaryHTTP["port"], "path": primaryHTTP["path"],
-				"accessToken": primaryHTTP["accessToken"],
+				"accessToken":  primaryHTTP["accessToken"],
 				"maxBodyBytes": primaryHTTP["maxBodyBytes"],
 			}
 		}
@@ -108,22 +95,20 @@ func (m *Manager) persistServers(inst *instance) error {
 		}
 	}
 	raw["instances"] = instances
-	return writeConfigMap(raw)
+	return writeConfigMapAt(m.configPath, raw)
 }
 
 // SaveIdentity writes the account number and nickname into the config file, so a
 // later start binds the right instance without the panel being involved.
 func (m *Manager) SaveIdentity(instanceID string, uin int64, nickname string) error {
-	return persistAccount(instanceID, uin, nickname)
+	return persistAccountAt(m.configPath, instanceID, uin, nickname)
 }
 
-// persistAccount is the package-level form: an instance has no manager handle,
-// and a learned identity must reach the file all the same.
-func persistAccount(instanceID string, uin int64, nickname string) error {
+func persistAccountAt(path, instanceID string, uin int64, nickname string) error {
 	persistMu.Lock()
 	defer persistMu.Unlock()
 
-	raw, err := readConfigMap()
+	raw, err := readConfigMapAt(path)
 	if err != nil {
 		return err
 	}
@@ -153,11 +138,11 @@ func persistAccount(instanceID string, uin int64, nickname string) error {
 		}
 	}
 	raw["instances"] = instances
-	return writeConfigMap(raw)
+	return writeConfigMapAt(path, raw)
 }
 
-func readConfigMap() (map[string]any, error) {
-	b, err := os.ReadFile(configPath)
+func readConfigMapAt(path string) (map[string]any, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -170,13 +155,13 @@ func readConfigMap() (map[string]any, error) {
 
 // writeConfigMap replaces the file atomically: a half written config would make
 // the next start fail to parse.
-func writeConfigMap(raw map[string]any) error {
+func writeConfigMapAt(path string, raw map[string]any) error {
 	b, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := configPath + ".tmp"
-	if dir := filepath.Dir(configPath); dir != "" {
+	tmp := path + ".tmp"
+	if dir := filepath.Dir(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -184,11 +169,83 @@ func writeConfigMap(raw map[string]any) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, configPath)
+	return os.Rename(tmp, path)
 }
 
-// serverSpecFromView keeps the compiler honest about the shared shape.
-func serverSpecFromView(view ui.ServerView) ui.ServerSpec { return view.ServerSpec }
+func persistInstanceConfig(path string, cfg Config, remove bool) error {
+	persistMu.Lock()
+	defer persistMu.Unlock()
+	raw, err := readConfigMapAt(path)
+	if err != nil {
+		return err
+	}
+	instances, ok := raw["instances"].([]any)
+	if !ok {
+		return fmt.Errorf("persist instance: config has no instances array")
+	}
+	found := -1
+	var existing map[string]any
+	for i, item := range instances {
+		if obj, ok := item.(map[string]any); ok {
+			if id, _ := obj["id"].(string); id == cfg.ID {
+				found, existing = i, obj
+				break
+			}
+		}
+	}
+	if remove {
+		if found >= 0 {
+			instances = append(instances[:found], instances[found+1:]...)
+		}
+		raw["instances"] = instances
+		return writeConfigMapAt(path, raw)
+	}
+	if found >= 0 {
+		applyInstanceConfig(existing, cfg)
+	} else {
+		instances = append(instances, instanceConfigMap(cfg))
+	}
+	raw["instances"] = instances
+	return writeConfigMapAt(path, raw)
+}
+
+func applyInstanceConfig(obj map[string]any, cfg Config) {
+	obj["id"], obj["enabled"] = cfg.ID, cfg.Enabled
+	identity, _ := obj["identity"].(map[string]any)
+	if identity == nil {
+		identity = map[string]any{}
+		obj["identity"] = identity
+	}
+	identity["uin"], identity["nickname"] = cfg.UIN, cfg.Nickname
+	onebot, _ := obj["onebot"].(map[string]any)
+	if onebot == nil {
+		onebot = map[string]any{}
+		obj["onebot"] = onebot
+	}
+	onebot["messageFormat"], onebot["reportSelfMessage"] = cfg.MessageFormat, cfg.ReportSelf
+	onebot["http"] = map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody}
+	onebot["ws"] = map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload}
+}
+
+func instanceConfigMap(cfg Config) map[string]any {
+	return map[string]any{
+		"id": cfg.ID, "enabled": cfg.Enabled,
+		"identity": map[string]any{"uin": cfg.UIN, "nickname": cfg.Nickname},
+		"source": map[string]any{
+			"kind": cfg.Source.Kind, "addr": cfg.Source.Addr, "maxFrameBytes": cfg.Source.MaxFrameBytes,
+			"processName": cfg.Source.ProcessName, "dllPath": cfg.Source.DLLPath, "pipeName": cfg.Source.PipeName,
+			"qqPath": cfg.Source.QQPath, "pid": cfg.Source.PID, "autoInject": cfg.Source.AutoInject,
+			"injectMode": cfg.Source.InjectMode, "sessionAddr": cfg.Source.SessionAddr,
+			"uiSendScript": cfg.UISendScript,
+		},
+		"onebot": map[string]any{
+			"http":    map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody},
+			"ws":      map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload},
+			"servers": cfg.Servers, "messageFormat": cfg.MessageFormat, "reportSelfMessage": cfg.ReportSelf,
+		},
+		"store": map[string]any{"path": cfg.StorePath},
+	}
+}
 
 // BindAccount pins the QQ account for every qq-kind instance, writing it to the
 // config and to the in-memory config so a command-line start needs no editor.
@@ -207,7 +264,7 @@ func (m *Manager) BindAccount(uin int64) error {
 	if len(ids) == 0 {
 		// Nothing is running yet (a startup-time bind), so write every qq entry
 		// in the file directly; the ids only matter for the in-memory copy.
-		raw, err := readConfigMap()
+		raw, err := readConfigMapAt(m.configPath)
 		if err != nil {
 			return err
 		}
@@ -236,7 +293,7 @@ func (m *Manager) BindAccount(uin int64) error {
 		if touched == 0 {
 			return fmt.Errorf("bind account: no qq instance in config")
 		}
-		return writeConfigMap(raw)
+		return writeConfigMapAt(m.configPath, raw)
 	}
 	for _, id := range ids {
 		if err := m.SaveIdentity(id, uin, ""); err != nil {

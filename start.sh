@@ -15,14 +15,6 @@ set -u
 cd "$(dirname "$0")" || exit 1
 ROOT="$PWD"
 
-case "$(uname -m)" in
-  aarch64|arm64)
-    echo "ARM64 QQ injection is not supported: the Linux native bridge is not validated on ARM64/PRoot." >&2
-    echo "The daemon/WebUI can run, but QQ startup, injection, and QR login are unavailable." >&2
-    exit 2
-    ;;
-esac
-
 # ---- locate the binary -------------------------------------------------
 BIN=""
 for candidate in "$ROOT/bin/obrtd" "$ROOT/obrtd" "$ROOT/build/obrtd" "$ROOT/build/obrtd.exe"; do
@@ -75,8 +67,14 @@ PROFILE="${BF_PROFILE:-$ROOT/.runtime}"
 RPCDIR="$PROFILE/rpc"
 
 kill_daemon() {
-  pkill -x obrtd 2>/dev/null
-  pkill -x obrtd-linux 2>/dev/null
+  local pid args
+  for pid in $(pgrep -x obrtd 2>/dev/null || true) $(pgrep -x obrtd-linux 2>/dev/null || true); do
+    [ -r "/proc/$pid/cmdline" ] || continue
+    args=$(tr '\000' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+    case "$args" in
+      *"-config $CONFIG"*) kill "$pid" 2>/dev/null || true ;;
+    esac
+  done
 }
 
 start_daemon() {

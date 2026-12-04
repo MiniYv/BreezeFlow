@@ -96,7 +96,8 @@ type Config struct {
 	// the two primary slots created from configuration.
 	Servers []ui.ServerSpec
 	// DataDir roots the on-disk state this instance owns, media cache included.
-	DataDir string
+	DataDir    string
+	ConfigPath string
 }
 
 type instance struct {
@@ -391,7 +392,7 @@ func (i *instance) startQQCapture(ctx context.Context) error {
 			return
 		}
 		i.eng.SetLogin(id.UIN, nick)
-		if err := persistAccount(i.cfg.ID, id.UIN, nick); err != nil && i.log != nil {
+		if err := persistAccountAt(i.cfg.ConfigPath, i.cfg.ID, id.UIN, nick); err != nil && i.log != nil {
 			i.log.Warnf("persist identity: %v", err)
 		}
 		if i.log != nil {
@@ -465,7 +466,12 @@ func (i *instance) StopQQCapture(ctx context.Context) error {
 func (i *instance) Stop(ctx context.Context) error {
 	i.mu.Lock()
 	if !i.running {
+		st := i.st
+		i.st = nil
 		i.mu.Unlock()
+		if st != nil {
+			return st.Close()
+		}
 		return nil
 	}
 	i.running = false
@@ -633,7 +639,12 @@ func (i *instance) view() ui.InstanceView {
 	}
 	i.mu.RLock()
 	for _, entry := range i.servers {
-		addAdapter(ui.AdapterView{Kind: entry.spec.Kind, Name: entry.spec.Name, Status: entry.status, Detail: entry.detail})
+		status, detail := entry.status, entry.detail
+		if entry.wsClient != nil {
+			live := entry.wsClient.Status()
+			status, detail = live.Status, live.Detail
+		}
+		addAdapter(ui.AdapterView{Kind: entry.spec.Kind, Name: entry.spec.Name, Status: status, Detail: detail})
 	}
 	errs := append([]string(nil), i.errs...)
 	running := i.running

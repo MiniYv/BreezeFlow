@@ -2,11 +2,9 @@ package boot
 
 // addrs.go -- every address this panel is reachable at.
 //
-// A headless server has no desktop to show a URL on, so the startup log has to
-// say all of them: the loopback one for local use, every LAN interface for the
-// same network, and the public one when the machine actually faces the internet.
-// The public probe is best-effort with a short timeout: on an intranet it simply
-// stays empty.
+// A headless server has no desktop to show a URL on, so the startup log lists
+// loopback and local interface addresses. A public lookup is best-effort and is
+// printed only when the returned address is configured on this host.
 
 import (
 	"context"

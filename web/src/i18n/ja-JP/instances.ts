@@ -21,7 +21,7 @@ export default {
   },
   server: {
     title: "アダプタ一覧",
-    hint: "複数のリスナーやクライアントを追加でき、保存は即時反映されます",
+    hint: "複数の HTTP・WebSocket サーバーと WebSocket クライアントを設定できます。HTTP クライアントは現在保留として保存されます",
     kind: "種類",
     kinds: {
       http: "HTTP サーバー",
@@ -62,7 +62,7 @@ export default {
     formTitle: "アダプタ追加",
     editTitle: "アダプタ編集",
     invalidPort: "ポートは 1 から 65535 の間で指定してください",
-    kindsClient: "送信タイプは記録のみで、未接続です",
+    kindsClient: "WebSocket クライアントは接続します。HTTP クライアントは現在保留として保存されます",
   },
   ports: {
     http: "HTTP",

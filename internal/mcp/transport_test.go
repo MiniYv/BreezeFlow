@@ -82,6 +82,15 @@ func TestTransportNotificationIsAcceptedWithoutBody(t *testing.T) {
 	}
 }
 
+func TestTransportRejectsOversizedBody(t *testing.T) {
+	h := newHandler("")
+	h.maxBody = 32
+	rec := post(t, h, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+strings.Repeat(" ", 32), nil)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status: %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestTransportRejectsEmptyBody(t *testing.T) {
 	t.Parallel()
 	rec := post(t, newHandler(""), "", nil)

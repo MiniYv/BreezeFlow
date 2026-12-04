@@ -48,14 +48,15 @@ type Config struct {
 type Source struct {
 	cfg Config
 
-	mu             sync.Mutex
-	conn           session.Conn
-	pid            uint32
-	busy           bool
-	closed         bool
-	tempCleanup    func() bool
-	tempSidecarDir string
-	sidecarWatch   bool
+	mu               sync.Mutex
+	conn             session.Conn
+	pid              uint32
+	busy             bool
+	closed           bool
+	tempCleanup      func() bool
+	tempSidecarDir   string
+	sidecarWatch     bool
+	earlyInjectedPID uint32
 }
 
 // New returns a source. No injection happens until Accept.
@@ -165,6 +166,10 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 	}
 
 	pid, tr, err := s.selectProcessTraced()
+	s.mu.Lock()
+	earlyInjectedPID := s.earlyInjectedPID
+	s.earlyInjectedPID = 0
+	s.mu.Unlock()
 	tr.Flush(s.cfg.Log)
 	if err != nil {
 		dumpAndLogPID(tr, s.cfg.Log, err.Error(), 0)
@@ -218,7 +223,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 	// a single instruction. A second injection would corrupt it, and a late one
 	// cannot capture the session anyway, so the only correct move is to wait for
 	// the previous client's connection to be released.
-	if strings.EqualFold(s.cfg.InjectMode, "spawn") {
+	if strings.EqualFold(s.cfg.InjectMode, "spawn") || earlyInjectedPID == pid {
 		deadline := time.Now().Add(s.cfg.AttachTimeout)
 		for {
 			conn, derr := DialPipe(pipeName, s.cfg.MaxFrameBytes)
@@ -244,7 +249,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 	}
 
 	// The hook can become live between probeLive and this guard. Reuse it rather
-	// than reporting a conflict: mapping a second copy is unsafe, but attaching to
+	// than reporting a conflict: loading a second copy is unsafe, but attaching to
 	// the pipe that just appeared is the correct recovery path.
 	if s.hookAlreadyLive(pid) {
 		tr.Addf("pid=%d acquired hook pipe while selecting; reconnecting", pid)
@@ -278,12 +283,12 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 	}
 	injectStart := time.Now()
 	if err := Inject(pid, s.cfg.DLLPath); err != nil {
-		tr.Addf("manual map rejected after %s: %v", time.Since(injectStart).Round(time.Millisecond), err)
+		tr.Addf("LoadLibrary injection rejected after %s: %v", time.Since(injectStart).Round(time.Millisecond), err)
 		dumpAndLogPID(tr, s.cfg.Log, ReasonInjectFail, pid)
 		s.recordAttachError(err)
 		return nil, fmt.Errorf("%s: %w", ReasonInjectFail, err)
 	}
-	tr.Addf("manual map ok in %s", time.Since(injectStart).Round(time.Millisecond))
+	tr.Addf("LoadLibrary injection completed in %s", time.Since(injectStart).Round(time.Millisecond))
 
 	deadline := time.Now().Add(s.cfg.AttachTimeout)
 	pipeStart := time.Now()
@@ -550,7 +555,10 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 			t.Addf("spawn+inject failed: %v", err)
 			return 0, t, fmt.Errorf("%s: %w", ReasonInjectFail, err)
 		}
-		t.Addf("spawned pid=%d and mapped the hook", pid)
+		t.Addf("spawned pid=%d and loaded the hook", pid)
+		s.mu.Lock()
+		s.earlyInjectedPID = pid
+		s.mu.Unlock()
 		return pid, t, nil
 	}
 	return 0, t, fmt.Errorf("unknown injectMode %q (expected auto, spawn, attach, proxy, external)", s.cfg.InjectMode)

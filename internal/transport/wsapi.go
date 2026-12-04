@@ -60,7 +60,11 @@ func NewWS(cfg WSConfig, be Backend, log *obs.Logger) *WSServer {
 		up: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
-			CheckOrigin:     func(*http.Request) bool { return true },
+			CheckOrigin: func(r *http.Request) bool {
+				// Token-authenticated deployments may accept non-browser clients;
+				// anonymous browser-origin requests are rejected to prevent CSWSH.
+				return cfg.AccessToken != "" || r.Header.Get("Origin") == ""
+			},
 		},
 	}
 }
@@ -214,7 +218,34 @@ func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	})
+	conn.SetPingHandler(func(payload string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(websocket.PongMessage, []byte(payload))
+	})
 	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	ping := time.NewTicker(30 * time.Second)
+	defer ping.Stop()
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-ping.C:
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				err := conn.WriteMessage(websocket.PingMessage, nil)
+				writeMu.Unlock()
+				if err != nil {
+					stop()
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
 
 	for {
 		_, raw, err := conn.ReadMessage()

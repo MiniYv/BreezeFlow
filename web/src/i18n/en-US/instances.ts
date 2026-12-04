@@ -21,7 +21,7 @@ export default {
   },
   server: {
     title: "Adapter services",
-    hint: "Add several listeners or clients; changes apply at once",
+    hint: "Configure multiple HTTP or WebSocket servers and WebSocket clients; HTTP clients are currently saved as pending",
     kind: "Type",
     kinds: {
       http: "HTTP server",
@@ -62,7 +62,7 @@ export default {
     formTitle: "Add adapter",
     editTitle: "Edit adapter",
     invalidPort: "Port must be between 1 and 65535",
-    kindsClient: "Outbound kinds are recorded but not dialled yet",
+    kindsClient: "WebSocket clients connect; HTTP clients are currently saved as pending",
   },
   ports: {
     http: "HTTP",

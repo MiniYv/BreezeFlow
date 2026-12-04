@@ -767,8 +767,6 @@ func peerUIDOf(ev model.Event) string {
 	return ""
 }
 
-// l_uinCacheLookup reads the persisted uid cache for a private peer.
-
 // learnGroupName caches a group title seen on any record and persists it, so a
 // restarted runtime still names groups on the very first member or gray event.
 func (l *qqLink) learnGroupName(code int64, name string) {
@@ -784,7 +782,6 @@ func (l *qqLink) learnGroupName(code int64, name string) {
 
 // loadGroupNames reads the persisted code/title pairs at startup.
 func (l *qqLink) loadGroupNames() {
-	_ = qq.EnsurePaths()
 	_ = qq.EnsurePaths()
 	if qq.GroupNamesPath == "" {
 		return

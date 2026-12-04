@@ -1,8 +1,7 @@
 @echo off
 setlocal
 title BreezeFlow
-rem Windows 10 legacy cmd: keep console output plain ASCII without ANSI escapes.
-set "OBRT_PLAIN_CONSOLE=1"
+rem obrtd enables VT colors when the console supports them and falls back safely otherwise.
 cd /d "%~dp0"
 
 rem One entry point, same layout as the Linux side: the binary lives in bin\ and

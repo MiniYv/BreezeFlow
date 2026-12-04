@@ -106,6 +106,7 @@ func Assemble(opts Options) (*App, error) {
 	}
 
 	mgr := manager.New(log, dataDir, version)
+	mgr.SetConfigPath(cfgPath)
 	// A command-line account has to reach the instance before the manager builds
 	// it, so stamp it onto the loaded config here rather than after startup.
 	if opts.UIN > 0 {
@@ -143,7 +144,7 @@ func Assemble(opts Options) (*App, error) {
 		app.Web = uiapi.New(uiapi.Config{
 			Host: cfg.WebUI.Host, Port: cfg.WebUI.Port, Token: token, Version: version,
 			DataDir:    dataDir,
-			ConfigPath: opts.ConfigPath,
+			ConfigPath: cfgPath,
 			MCPEnabled: cfg.WebUI.MCPEnabled,
 			MCPToken:   mcpToken,
 			SetMCPToken: func(next string) error {
@@ -166,7 +167,7 @@ func Assemble(opts Options) (*App, error) {
 			// clears the stored one so the next start mints a temporary token again.
 			SetToken: func(next string) error {
 				if next == "" {
-					return storeConfigToken(opts.ConfigPath, dataDir, "")
+					return storeConfigToken(cfgPath, dataDir, "")
 				}
 				if err := tokenPolicy(next); err != nil {
 					return err
@@ -174,7 +175,7 @@ func Assemble(opts Options) (*App, error) {
 				if err := saveToken(dataDir, next); err != nil {
 					return err
 				}
-				if err := storeConfigToken(opts.ConfigPath, dataDir, next); err != nil {
+				if err := storeConfigToken(cfgPath, dataDir, next); err != nil {
 					return err
 				}
 				app.Web.AdoptToken(next)
@@ -225,7 +226,8 @@ func (a *App) Start(ctx context.Context) error {
 			CommandTimeout:      time.Duration(inst.OneBot.CommandTimeoutMs) * time.Millisecond,
 			StorePath:           inst.Store.Path,
 			AppVersion:          a.version,
-			MCPEnabled:          a.Cfg.WebUI.Enabled,
+			ConfigPath:          a.cfgPath,
+			MCPEnabled:          a.Cfg.WebUI.MCPEnabled,
 			UISendScript:        inst.Source.UISendScript,
 		})
 	}
@@ -338,7 +340,9 @@ func ensureToken(dataDir, configured, cfgPath string) (string, bool, error) {
 		if isHexBlock(configured) {
 			if t, err := decryptTokenAny(configured, dataDir); err == nil && t != "" {
 				// Re-seal under the stable scope so this migration happens once.
-				_ = saveToken(dataDir, t)
+				if err := saveToken(dataDir, t); err != nil {
+					return "", false, fmt.Errorf("boot: migrate token: %w", err)
+				}
 				return t, true, nil
 			}
 			return "", false, fmt.Errorf("boot: webui.token hex block undecryptable on this machine")

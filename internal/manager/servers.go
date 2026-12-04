@@ -50,10 +50,6 @@ func (m *Manager) CreateServer(instanceID string, spec ui.ServerSpec) error {
 		return err
 	}
 	normaliseServer(&spec)
-	// A new adapter always lands disabled: enabling something nobody has reviewed
-	// yet would start a listener the operator did not ask for. Enabling is a
-	// separate, deliberate edit.
-	spec.Enabled = false
 	if spec.ID == "" {
 		spec.ID = nextServerID(inst)
 	}
@@ -228,7 +224,7 @@ func startServer(inst *instance, entry *serverEntry) error {
 		srv := transport.NewWS(transport.WSConfig{
 			Host: entry.spec.Host, Port: entry.spec.Port, Path: entry.spec.Path,
 			AccessToken: entry.spec.Token, Role: entry.spec.Role,
-			MaxPayload: entry.spec.MaxPayload,
+			MaxPayload:    entry.spec.MaxPayload,
 			MessageFormat: entry.spec.MessageFormat,
 		}, inst.eng, inst.log)
 		if err := srv.Start(); err != nil {
@@ -243,8 +239,8 @@ func startServer(inst *instance, entry *serverEntry) error {
 		cl := transport.NewWSClient(transport.WSClientConfig{
 			Target: entry.spec.Target, AccessToken: entry.spec.Token,
 			Role: entry.spec.Role, MaxPayload: entry.spec.MaxPayload,
-			SelfID: inst.cfg.UIN,
-			RetrySecond: entry.spec.RetrySecond,
+			SelfID:        inst.cfg.UIN,
+			RetrySecond:   entry.spec.RetrySecond,
 			MessageFormat: entry.spec.MessageFormat,
 		}, inst.eng, inst.log)
 		if err := cl.Start(); err != nil {
@@ -253,8 +249,9 @@ func startServer(inst *instance, entry *serverEntry) error {
 			return err
 		}
 		entry.wsClient = cl
-		entry.status = "ok"
-		entry.detail = "outbound " + cl.Target()
+		status := cl.Status()
+		entry.status = status.Status
+		entry.detail = status.Detail
 	default:
 		// Outbound kinds are recorded but not dialled yet.
 		entry.status = "pending"

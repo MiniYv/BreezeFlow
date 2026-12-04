@@ -202,6 +202,22 @@ func waitListening(t *testing.T, port int) {
 	t.Fatalf("port %d never listened", port)
 }
 
+func TestWSServerRejectsBrowserOriginWithoutToken(t *testing.T) {
+	eng := newEngine()
+	defer eng.Stop()
+	port := freePort(t)
+	srv := NewWS(WSConfig{Host: "127.0.0.1", Port: port, Path: "/", Role: "Universal"}, eng, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop(context.Background())
+	waitListening(t, port)
+	header := http.Header{"Origin": []string{"https://evil.example"}}
+	if _, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("ws://127.0.0.1:%d/", port), header); err == nil {
+		t.Fatal("browser origin without token must fail")
+	}
+}
+
 func TestWSServerContract(t *testing.T) {
 	eng := newEngine()
 	defer eng.Stop()

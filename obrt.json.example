@@ -9,21 +9,20 @@
       "enabled": true,
       "source": {
         "kind": "qq",
+        "autoInject": false,
+        "injectMode": "auto",
         "processName": "QQ.exe",
-        "qqPath": "D:\\QQapp\\QQ.exe",
-        "dllPath": "build\\breezeflow_nocrt.dll",
+        "dllPath": "bin\\winmm.dll",
         "pipeName": "breezeflow24",
-        "pid": 39016,
-
         "maxFrameBytes": 1048576
       },
-      "identity": { "uin": 100010, "nickname": "your-nickname" },
+      "identity": { "uin": 0, "nickname": "" },
       "onebot": {
         "http": { "enabled": true, "host": "127.0.0.1", "port": 3000, "path": "/" },
         "ws": { "enabled": true, "host": "127.0.0.1", "port": 3001, "path": "/", "role": "Universal" },
         "messageFormat": "array",
-        "reportSelfMessage": false,
-        "commandTimeoutMs": 10000
+        "reportSelfMessage": true,
+        "commandTimeoutMs": 90000
       }
     }
   ]
