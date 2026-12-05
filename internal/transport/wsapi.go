@@ -27,19 +27,21 @@ type WSConfig struct {
 	// MessageFormat is this endpoint's render style, since two consumers on the
 	// same runtime may prefer different ones.
 	MessageFormat string
+	ReadTimeout   time.Duration
 }
 
 type WSServer struct {
-	cfg    WSConfig
-	be     Backend
-	log    *obs.Logger
-	srv    *http.Server
-	ln     net.Listener
-	mu     sync.RWMutex
-	status string
-	detail string
-	conns  atomic.Int64
-	up     websocket.Upgrader
+	cfg         WSConfig
+	readTimeout time.Duration
+	be          Backend
+	log         *obs.Logger
+	srv         *http.Server
+	ln          net.Listener
+	mu          sync.RWMutex
+	status      string
+	detail      string
+	conns       atomic.Int64
+	up          websocket.Upgrader
 }
 
 func NewWS(cfg WSConfig, be Backend, log *obs.Logger) *WSServer {
@@ -52,11 +54,14 @@ func NewWS(cfg WSConfig, be Backend, log *obs.Logger) *WSServer {
 	if cfg.MaxPayload <= 0 {
 		cfg.MaxPayload = 128 << 20
 	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = 90 * time.Second
+	}
 	if log != nil {
 		log = log.Scope("onebot.ws")
 	}
 	return &WSServer{
-		cfg: cfg, be: be, log: log, status: StatusDisabled,
+		cfg: cfg, readTimeout: cfg.ReadTimeout, be: be, log: log, status: StatusDisabled,
 		up: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -215,17 +220,19 @@ func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
 		}()
 	}
 
+	refreshReadDeadline := func() { _ = conn.SetReadDeadline(time.Now().Add(w.readTimeout)) }
 	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		refreshReadDeadline()
+		return nil
 	})
 	conn.SetPingHandler(func(payload string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		refreshReadDeadline()
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteMessage(websocket.PongMessage, []byte(payload))
 	})
-	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	refreshReadDeadline()
 	ping := time.NewTicker(30 * time.Second)
 	defer ping.Stop()
 	go func() {
@@ -253,6 +260,7 @@ func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
 			stop()
 			return
 		}
+		refreshReadDeadline()
 		if role == "Event" {
 			w.reply(write, model.Fail(model.RetBadRequest, "action rejected: event-only connection"))
 			continue

@@ -37,19 +37,21 @@ type WSClientConfig struct {
 	RetrySecond int
 	// MessageFormat is the render style this outbound peer expects.
 	MessageFormat string
+	ReadTimeout   time.Duration
 }
 
 type WSClient struct {
-	cfg    WSClientConfig
-	be     Backend
-	log    *obs.Logger
-	mu     sync.RWMutex
-	status string
-	detail string
-	conns  atomic.Int64
-	cancel context.CancelFunc
-	connMu sync.Mutex
-	conn   *websocket.Conn
+	cfg         WSClientConfig
+	readTimeout time.Duration
+	be          Backend
+	log         *obs.Logger
+	mu          sync.RWMutex
+	status      string
+	detail      string
+	conns       atomic.Int64
+	cancel      context.CancelFunc
+	connMu      sync.Mutex
+	conn        *websocket.Conn
 }
 
 func NewWSClient(cfg WSClientConfig, be Backend, log *obs.Logger) *WSClient {
@@ -59,13 +61,16 @@ func NewWSClient(cfg WSClientConfig, be Backend, log *obs.Logger) *WSClient {
 	if cfg.MaxPayload <= 0 {
 		cfg.MaxPayload = 128 << 20
 	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = 90 * time.Second
+	}
 	if !strings.Contains(cfg.Target, "://") {
 		cfg.Target = "ws://" + cfg.Target
 	}
 	if log != nil {
 		log = log.Scope("onebot.ws-client")
 	}
-	return &WSClient{cfg: cfg, be: be, log: log, status: StatusDisabled}
+	return &WSClient{cfg: cfg, readTimeout: cfg.ReadTimeout, be: be, log: log, status: StatusDisabled}
 }
 
 func (w *WSClient) Target() string { return w.cfg.Target }
@@ -231,20 +236,19 @@ func (w *WSClient) serveConn(ctx context.Context, conn *websocket.Conn) {
 		}()
 	}
 
+	refreshReadDeadline := func() { _ = conn.SetReadDeadline(time.Now().Add(w.readTimeout)) }
 	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-	})
-	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		refreshReadDeadline()
+		return nil
 	})
 	conn.SetPingHandler(func(payload string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		refreshReadDeadline()
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteMessage(websocket.PongMessage, []byte(payload))
 	})
-	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	refreshReadDeadline()
 	// Outbound ping keepalive: the reverse server closes idle connections.
 	ticker := time.NewTicker(30 * time.Second)
 	go func() {
@@ -283,7 +287,7 @@ func (w *WSClient) serveConn(ctx context.Context, conn *websocket.Conn) {
 		}
 		// Any frame proves the peer is alive; the deadline set at connect time
 		// would otherwise fire during a long or quiet period and kill an action.
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		refreshReadDeadline()
 		if w.cfg.Role == "Event" {
 			_ = write(mustJSON(model.Fail(model.RetBadRequest, "action rejected: event-only connection")))
 			continue
