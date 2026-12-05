@@ -17,7 +17,13 @@ type statusData struct {
 type sentMemo struct {
 	group int64
 	peer  int64
+	text  string
 	ts    int64
+}
+
+type pendingEchoRef struct {
+	seq  int64
+	text string
 }
 
 // convKey identifies a conversation for echo pairing.
@@ -80,18 +86,30 @@ func (e *Engine) rememberSent(req model.SendRequest, res model.SendResult, paylo
 	}
 	// Remember the placeholder so the echo can rewrite it with QQ's real seq.
 	e.mu.Lock()
-	e.syntheticSends[res.MessageID] = sentMemo{group: req.GroupID, peer: req.PeerID, ts: nowUnix()}
+	e.syntheticSends[res.MessageID] = sentMemo{group: req.GroupID, peer: req.PeerID, text: plainOf(req.Elements), ts: nowUnix()}
 	if len(e.syntheticSends) > 128 {
 		e.syntheticSends = map[int32]sentMemo{}
 	}
 	// The echo often arrives before this point, so a seq waiting unclaimed in
 	// this conversation is taken now instead of never.
 	key := convKey{group: req.GroupID, peer: req.PeerID}
-	if waiting := e.pendingEcho[key]; len(waiting) > 0 {
-		seq := waiting[0]
-		e.pendingEcho[key] = waiting[1:]
-		rec.Seq = seq
+	match := -1
+	for i, echo := range e.pendingEcho[key] {
+		if echo.text != plainOf(req.Elements) {
+			continue
+		}
+		if match != -1 {
+			match = -2
+			break
+		}
+		match = i
+	}
+	if match >= 0 {
+		echo := e.pendingEcho[key][match]
+		e.pendingEcho[key] = append(e.pendingEcho[key][:match], e.pendingEcho[key][match+1:]...)
+		rec.Seq = echo.seq
 		if err := e.st.PutMessage(rec); err == nil {
+			e.seqIDs[echo.seq] = res.MessageID
 			delete(e.syntheticSends, res.MessageID)
 		}
 	}
@@ -106,19 +124,23 @@ func (e *Engine) updateSentSeq(ev model.Event) {
 		return
 	}
 	key := convKey{group: ev.GroupID, peer: ev.PeerID}
+	text := plainOf(ev.Elements)
 	e.mu.Lock()
 	var id int32
 	for cand, memo := range e.syntheticSends {
-		if memo.group == key.group && memo.peer == key.peer {
-			id = cand
+		if memo.group != key.group || memo.peer != key.peer || memo.text != text {
+			continue
+		}
+		if id != 0 {
+			id = -1
 			break
 		}
+		id = cand
 	}
-	if id == 0 {
-		// No send is registered yet; keep the seq for the reply that is about to
-		// arrive instead of dropping it.
-		e.pendingEcho[key] = append(e.pendingEcho[key], ev.Seq)
-		if len(e.pendingEcho[key]) > 8 {
+	if id <= 0 {
+		// No unique send is registered yet; defer instead of pairing another message.
+		e.pendingEcho[key] = append(e.pendingEcho[key], pendingEchoRef{seq: ev.Seq, text: text})
+		if len(e.pendingEcho[key]) > 32 {
 			e.pendingEcho[key] = e.pendingEcho[key][1:]
 		}
 		e.mu.Unlock()
@@ -133,8 +155,11 @@ func (e *Engine) updateSentSeq(ev model.Event) {
 	}
 	rec.Seq = ev.Seq
 	if err := e.st.PutMessage(rec); err != nil && e.log != nil {
-		e.log.Warnf("update sent seq %d: %v", id, err)
+		e.log.Warnf("update sent seq %d: %v", ev.Seq, err)
 	}
+	e.mu.Lock()
+	e.seqIDs[ev.Seq] = id
+	e.mu.Unlock()
 }
 
 // recentSynthetic lists candidate ids of sends in a conversation whose stored

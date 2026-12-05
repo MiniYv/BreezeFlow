@@ -127,7 +127,8 @@ type qqLink struct {
 	groupSnaps map[int64]*groupSnap
 	// msgRefs maps the server seq of every message seen this session to its id
 	// and sender, which is what a reply element needs.
-	msgRefs map[int64]msgRef
+	msgRefs     map[int64]msgRef
+	msgRefsByID map[string]int64
 	// cache holds originals by content hash, so a consumer never depends on the
 	// client having finished its own download.
 	cache *mediaCache
@@ -165,6 +166,7 @@ type qqLink struct {
 // somebody else's message needs the same three fields a send reply never
 // provides.
 type msgRef struct {
+	Seq        int64
 	MsgID      string
 	SenderNick string
 	SenderUin  string
@@ -185,11 +187,16 @@ func (l *qqLink) rememberMsgRef(seq int64, msgID, senderNick, senderUin, senderU
 	if l.msgRefs == nil {
 		l.msgRefs = make(map[int64]msgRef)
 	}
+	if l.msgRefsByID == nil {
+		l.msgRefsByID = make(map[string]int64)
+	}
 	if len(l.msgRefs) > 8192 {
 		l.msgRefs = make(map[int64]msgRef)
+		l.msgRefsByID = make(map[string]int64)
 	}
-	l.msgRefs[seq] = msgRef{MsgID: msgID, SenderNick: senderNick, SenderUin: senderUin, SenderUID: senderUID,
-		Text: text, Time: unix, PeerUID: peerUID, Chat: chat}
+	ref := msgRef{Seq: seq, MsgID: msgID, SenderNick: senderNick, SenderUin: senderUin, SenderUID: senderUID, Text: text, Time: unix, PeerUID: peerUID, Chat: chat}
+	l.msgRefs[seq] = ref
+	l.msgRefsByID[msgID] = seq
 }
 
 // newQQLink wires a hook-pipe source to the capture bridge.
@@ -213,6 +220,7 @@ type sentRef struct {
 	MsgID   string
 	PeerUID string
 	Chat    int
+	Text    string
 }
 
 // pendingSend is a send whose server id is not known yet. The listener reports
@@ -232,18 +240,35 @@ func (l *qqLink) rememberSent(seq int64, msgID, peerUID string, chat int, text s
 	if msgID == "" {
 		return
 	}
-	ref := sentRef{MsgID: msgID, PeerUID: peerUID, Chat: chat}
+	ref := sentRef{MsgID: msgID, PeerUID: peerUID, Chat: chat, Text: text}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if seq != 0 {
 		l.sentRefs[seq] = ref
 	}
+	match := -1
 	for i, p := range l.pending {
-		if p.chat == chat && p.peerUID == peerUID {
-			l.sentRefs[p.seq] = ref
-			l.pending = append(l.pending[:i], l.pending[i+1:]...)
-			return
+		if p.chat != chat || p.peerUID != peerUID || p.text != text {
+			continue
 		}
+		if match != -1 {
+			match = -2
+			break
+		}
+		match = i
+	}
+	if match >= 0 {
+		p := l.pending[match]
+		l.sentRefs[p.seq] = ref
+		l.pending = append(l.pending[:match], l.pending[match+1:]...)
+		return
+	}
+	if match == -2 {
+		// Equal-text sends are ambiguous; retain the echo for explicit recovery
+		// instead of assigning its server id to the wrong local message.
+		key := convKey{group: chat, peer: peerUID}
+		l.earlyEcho[key] = append(l.earlyEcho[key], ref)
+		return
 	}
 	// The echo can beat the send reply (observed: ~0.7s earlier on this build).
 	// Nothing to pair against yet, so keep the real server id by conversation;
@@ -476,6 +501,16 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 }
 
 // Send delivers a message through QQ's message service.
+func reqText(els []model.Element) string {
+	var b strings.Builder
+	for _, el := range els {
+		if el.Type == model.ElemText {
+			b.WriteString(el.Text)
+		}
+	}
+	return b.String()
+}
+
 func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {
 	l.mu.Lock()
 	svc := l.svc
@@ -564,16 +599,29 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 	if chat == qq.ChatGroup {
 		pairUID = peer
 	}
-	pending := pendingSend{seq: sent.MessageID, chat: chat, peerUID: pairUID}
+	pending := pendingSend{seq: sent.MessageID, chat: chat, peerUID: pairUID, text: reqText(req.Elements)}
 	// If the echo already arrived, adopt its server id now instead of waiting for
 	// a second pairing that will never come.
 	l.mu.Lock()
 	key := convKey{group: chat, peer: pairUID}
 	if early := l.earlyEcho[key]; len(early) > 0 {
-		l.sentRefs[pending.seq] = early[0]
-		l.earlyEcho[key] = early[1:]
-		l.mu.Unlock()
-		return model.SendResult{MessageID: int32(pending.seq >> 20), Seq: pending.seq}, nil
+		match := -1
+		for i, ref := range early {
+			if ref.Text != pending.text {
+				continue
+			}
+			if match != -1 {
+				match = -2
+				break
+			}
+			match = i
+		}
+		if match >= 0 {
+			l.sentRefs[pending.seq] = early[match]
+			l.earlyEcho[key] = append(early[:match], early[match+1:]...)
+			l.mu.Unlock()
+			return model.SendResult{MessageID: int32(pending.seq >> 20), Seq: pending.seq}, nil
+		}
 	}
 	l.mu.Unlock()
 	l.claimSent(pending)
@@ -596,7 +644,7 @@ func (l *qqLink) Delete(ctx context.Context, req model.DeleteRequest) error {
 		// Not one of ours: fall back to the index built from the event stream,
 		// which covers every message this session has seen.
 		if mr, ok2 := l.msgRefs[req.Seq]; ok2 && mr.MsgID != "" {
-			ref = sentRef{MsgID: mr.MsgID, PeerUID: mr.PeerUID, Chat: mr.Chat}
+			ref = sentRef{MsgID: mr.MsgID, PeerUID: mr.PeerUID, Chat: mr.Chat, Text: mr.Text}
 			ok = true
 		}
 	}
@@ -727,6 +775,17 @@ func (l *qqLink) refreshFriendNicks(ctx context.Context) {
 func (l *qqLink) msgRefBySeq(seq int64) (msgRef, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	r, ok := l.msgRefs[seq]
+	return r, ok
+}
+
+func (l *qqLink) msgRefByServerID(id string) (msgRef, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	seq, ok := l.msgRefsByID[id]
+	if !ok {
+		return msgRef{}, false
+	}
 	r, ok := l.msgRefs[seq]
 	return r, ok
 }

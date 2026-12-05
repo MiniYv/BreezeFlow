@@ -60,6 +60,14 @@ func (p *Projector) message(ev model.Event) (map[string]any, error) {
 	}
 	segs := msgparse.ToSegments(elems)
 	raw := msgparse.RenderCQ(elems)
+	for i, el := range elems {
+		if el.Type != model.ElemAt || el.AtName == "" || i >= len(segs) {
+			continue
+		}
+		if data, ok := segs[i]["data"].(map[string]any); ok {
+			data["name"] = el.AtName
+		}
+	}
 
 	var messageField any = segs
 	if p.format == "string" {
@@ -67,12 +75,12 @@ func (p *Projector) message(ev model.Event) (map[string]any, error) {
 	}
 
 	fields := map[string]any{
-		"message_id":   ev.MessageID(),
-		"message_seq":  ev.Seq,
-		"message":      messageField,
-		"raw_message":  raw,
-		"font":         0,
-		"user_id":      ev.UserID,
+		"message_id":  ev.MessageID(),
+		"message_seq": ev.Seq,
+		"message":     messageField,
+		"raw_message": raw,
+		"font":        0,
+		"user_id":     ev.UserID,
 	}
 
 	if ev.Kind == model.KindGroupMessage {

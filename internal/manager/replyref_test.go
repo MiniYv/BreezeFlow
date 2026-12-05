@@ -4,15 +4,16 @@ import "testing"
 
 // The reply element must keep the quoted seq and QQ's quote summary text; the
 // text is the consumer's fallback when the runtime id cannot be resolved.
-func TestElementOfReplyProjection(t *testing.T) {
+func TestElementOfReplyKeepsServerIDSeparateFromSeq(t *testing.T) {
 	el := ntElement{Reply: &struct {
 		ReplayMsgSeq        string `json:"replayMsgSeq"`
 		SourceMsgIDInRecord string `json:"sourceMsgIdInRecords"`
 		SourceMsgText       string `json:"sourceMsgText"`
 		SenderUID           string `json:"senderUidStr"`
 	}{
-		ReplayMsgSeq:  "14439",
-		SourceMsgText: "quoted line",
+		ReplayMsgSeq:        "14439",
+		SourceMsgIDInRecord: "7711187471225306807",
+		SourceMsgText:       "quoted line",
 	}}
 	got, ok := elementOf(el)
 	if !ok || got.Type != "reply" {
@@ -21,8 +22,8 @@ func TestElementOfReplyProjection(t *testing.T) {
 	if got.ReplySeq != 14439 {
 		t.Fatalf("reply seq: %d", got.ReplySeq)
 	}
-	if got.Text != "quoted line" {
-		t.Fatalf("summary text lost: %q", got.Text)
+	if got.Text != "quoted line" || got.ReplyServerID != "7711187471225306807" {
+		t.Fatalf("reply fields lost: %+v", got)
 	}
 }
 

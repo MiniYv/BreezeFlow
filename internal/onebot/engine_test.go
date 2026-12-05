@@ -1,6 +1,7 @@
 package onebot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"obrt/internal/model"
+	"obrt/internal/store"
 )
 
 type fakeHost struct {
@@ -28,7 +30,7 @@ func (f *fakeHost) Send(ctx context.Context, req model.SendRequest) (model.SendR
 		}
 	}
 	f.sent = append(f.sent, req)
-	return model.SendResult{MessageID: 11, Seq: 3}, nil
+	return model.SendResult{MessageID: 10 + int32(len(f.sent)), Seq: int64(len(f.sent))}, nil
 }
 
 func (f *fakeHost) Delete(_ context.Context, req model.DeleteRequest) error {
@@ -174,6 +176,85 @@ func TestExecuteSendAndRemember(t *testing.T) {
 	}
 	if id := res.Data.(map[string]any)["message_id"]; id != int32(11) {
 		t.Fatalf("message id: %+v", id)
+	}
+}
+
+func TestInjectMessageIsQueryableThroughEngineStore(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "\\inject.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e := newTestEngine(&fakeHost{healthy: true})
+	e.st = st
+	e.SetOnline(true)
+	// The action layer normally calls InjectEvent; exercise the same event path.
+	ev := model.Event{Kind: model.KindGroupMessage, Time: time.Unix(1700000000, 0), GroupID: 20001, UserID: 10002, Seq: 123, Elements: []model.Element{{Type: model.ElemAt, UIN: 10001, AtName: "bot", Summary: "@bot"}, {Type: model.ElemText, Text: "hi"}}}
+	e.Event(ev)
+	id := ev.MessageID()
+	rec, ok := e.Lookup(id)
+	if !ok {
+		t.Fatalf("injected id %d not stored", id)
+	}
+	if !bytes.Contains(rec.Payload, []byte(`"name":"bot"`)) || !bytes.Contains(rec.Payload, []byte(`"qq":"10001"`)) {
+		t.Fatalf("stored payload lost structured at data: %s", rec.Payload)
+	}
+}
+
+func TestOutOfOrderEchoUpdatesMatchingSentMessage(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "\\echo.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e := newTestEngine(&fakeHost{healthy: true})
+	e.st = st
+	e.SetOnline(true)
+	first, err := e.Send(context.Background(), model.SendRequest{GroupID: 20001, Elements: []model.Element{{Type: model.ElemText, Text: "first"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.Send(context.Background(), model.SendRequest{GroupID: 20001, Elements: []model.Element{{Type: model.ElemText, Text: "second"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.updateSentSeq(model.Event{Kind: model.KindGroupMessage, GroupID: 20001, UserID: 10001, SelfUIN: 10001, Seq: 200, Elements: []model.Element{{Type: model.ElemText, Text: "second"}}})
+	r1, ok1 := e.Lookup(first.MessageID)
+	r2, ok2 := e.Lookup(second.MessageID)
+	if !ok1 || !ok2 {
+		t.Fatal("sent messages must remain indexed")
+	}
+	if r1.Seq == 200 || r2.Seq != 200 {
+		t.Fatalf("wrong echo pairing first=%d second=%d", r1.Seq, r2.Seq)
+	}
+}
+
+func TestDeleteRemovesStableMessageIndexAfterEchoSeqUpdate(t *testing.T) {
+	path := t.TempDir() + "\\messages.db"
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	host := &fakeHost{healthy: true}
+	e := New(Config{InstanceID: "t", MessageFormat: "array", CommandTimeout: time.Second}, host, st, nil)
+	e.SetLogin(10001, "tester")
+	e.SetOnline(true)
+	res, err := e.Send(context.Background(), model.SendRequest{GroupID: 20001, Elements: []model.Element{{Type: model.ElemText, Text: "x"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.MessageID
+	// Echo updates the authoritative seq while the DB primary key remains id.
+	e.updateSentSeq(model.Event{Kind: model.KindGroupMessage, GroupID: 20001, UserID: 10001, SelfUIN: 10001, Seq: 777, Elements: []model.Element{{Type: model.ElemText, Text: "x"}}})
+	if _, ok := e.Lookup(id); !ok {
+		t.Fatal("message must be indexed before delete")
+	}
+	if err := e.Delete(context.Background(), model.DeleteRequest{GroupID: 20001, Seq: 777}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.Lookup(id); ok {
+		t.Fatal("recalled message remained queryable")
 	}
 }
 

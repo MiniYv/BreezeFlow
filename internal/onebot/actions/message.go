@@ -2,9 +2,9 @@ package actions
 
 import (
 	"context"
-	"fmt"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -118,7 +118,7 @@ func messageActions(deps Deps) []def {
 		{
 			doc: Doc{
 				Name: "get_msg", Category: "消息", Summary: "获取消息",
-				Params: []ParamDoc{{Name: "message_id", Type: "integer", Required: true, Desc: "消息 ID"}},
+				Params:  []ParamDoc{{Name: "message_id", Type: "integer", Required: true, Desc: "消息 ID"}},
 				Returns: "消息事件（去 post_type/self_id，附 real_id）",
 			},
 			run: func(_ context.Context, p map[string]json.RawMessage) model.ActionResult {
@@ -173,7 +173,7 @@ func messageActions(deps Deps) []def {
 		{
 			doc: Doc{
 				Name: "delete_msg", Category: "消息", Summary: "撤回消息",
-				Params: []ParamDoc{{Name: "message_id", Type: "integer", Required: true, Desc: "消息 ID"}},
+				Params:  []ParamDoc{{Name: "message_id", Type: "integer", Required: true, Desc: "消息 ID"}},
 				Returns: "null",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
@@ -320,11 +320,7 @@ func runGetMsg(deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	}
 	rec, ok := deps.Lookup(int32(id))
 	if !ok {
-		// A quote can point at a message this runtime never saw (it started
-		// later, or the target sits in another conversation). Failing makes
-		// every consumer log an error it cannot fix, so answer with a minimal
-		// record: the quote segment stays usable and the log stays clean.
-		return model.OK(minimalMsgPayload(model.MessageRecord{MessageID: int32(id)}))
+		return model.Fail(model.RetFailed, "message not found: %d", int32(id))
 	}
 	var payload map[string]any
 	if len(rec.Payload) > 0 {
@@ -373,12 +369,12 @@ func runFileURL(deps Deps, p map[string]json.RawMessage) model.ActionResult {
 func minimalMsgPayload(rec model.MessageRecord) map[string]any {
 	segments := []map[string]any{{"type": "text", "data": map[string]any{"text": ""}}}
 	out := map[string]any{
-		"message_id": rec.MessageID,
-		"message":    segments,
+		"message_id":  rec.MessageID,
+		"message":     segments,
 		"raw_message": "",
-		"font":       0,
-		"user_id":    rec.UserID,
-		"time":       rec.Time,
+		"font":        0,
+		"user_id":     rec.UserID,
+		"time":        rec.Time,
 	}
 	if rec.GroupID > 0 {
 		out["message_type"] = "group"
@@ -402,7 +398,7 @@ func runDeleteMsg(ctx context.Context, deps Deps, p map[string]json.RawMessage) 
 	if !ok {
 		return model.Fail(model.RetFailed, "message not found or not retractable")
 	}
-	if err := deps.Delete(ctx, model.DeleteRequest{GroupID: rec.GroupID, PeerID: rec.PeerID, Seq: rec.Seq}); err != nil {
+	if err := deps.Delete(ctx, model.DeleteRequest{GroupID: rec.GroupID, PeerID: rec.PeerID, Seq: rec.Seq, MessageID: rec.MessageID}); err != nil {
 		if errors.Is(err, model.ErrOffline) {
 			return model.Fail(model.RetFailed, "session offline")
 		}
@@ -520,7 +516,10 @@ func runInjectMessage(ctx context.Context, deps Deps, p map[string]json.RawMessa
 		ev.UserID = userID
 	}
 	deps.InjectEvent(ev)
-	return model.OK(map[string]any{"injected": true, "message_id": msgID})
+	// The public id is the same deterministic id emitted by Event and persisted
+	// by the engine, not the caller's synthetic seq placeholder.
+	publicID := model.MessageID(ev.CanonicalSeq(), model.SessionKey(ev.GroupID, ev.PeerID), ev.MessageNamespace())
+	return model.OK(map[string]any{"injected": true, "message_id": publicID})
 }
 
 // jinText flattens text elements for the event's plain-text field.

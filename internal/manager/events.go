@@ -667,6 +667,15 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 			ev.Elements[i].UIN = l.uinOf(svc, ev.Elements[i].UID, selfUIN)
 		}
 	}
+	for i := range ev.Elements {
+		if ev.Elements[i].Type == model.ElemReply && ev.Elements[i].ReplyServerID != "" {
+			if ref, ok := l.msgRefByServerID(ev.Elements[i].ReplyServerID); ok {
+				// The server message id identifies the quoted record; prefer its
+				// indexed seq over a stale or cross-record replayMsgSeq.
+				ev.Elements[i].ReplySeq = ref.Seq
+			}
+		}
+	}
 	if len(ev.Elements) == 0 {
 		return model.Event{}, false
 	}
@@ -772,21 +781,17 @@ func elementOf(el ntElement) (model.Element, bool) {
 			if uin == 0 && (uid == "" || uid == "all") {
 				return model.Element{Type: model.ElemAt, UIN: 0, Summary: el.Text.Content}, true
 			}
-			return model.Element{Type: model.ElemAt, UIN: uin, UID: uid, Summary: el.Text.Content}, true
+			name := strings.TrimPrefix(strings.TrimSpace(el.Text.Content), "@")
+			return model.Element{Type: model.ElemAt, UIN: uin, UID: uid, AtName: name, Summary: el.Text.Content}, true
 		}
 		if el.Text.Content == "" {
 			return model.Element{}, false
 		}
 		return model.Element{Type: model.ElemText, Text: el.Text.Content}, true
 	case el.Reply != nil:
-		// The quote's own seq is often 0 on this account's own sends; the id of
-		// the message it points at is always present, so that is the fallback.
-		seq := parseNumericID(el.Reply.ReplayMsgSeq)
-		if seq == 0 {
-			seq = parseNumericID(el.Reply.SourceMsgIDInRecord)
-		}
-		return model.Element{Type: model.ElemReply, ReplySeq: seq,
-			Text: el.Reply.SourceMsgText}, true
+		// QQ exposes seq and server msgId as separate fields; keep both intact.
+		return model.Element{Type: model.ElemReply, ReplySeq: parseNumericID(el.Reply.ReplayMsgSeq),
+			ReplyServerID: el.Reply.SourceMsgIDInRecord, Text: el.Reply.SourceMsgText}, true
 	case el.Face != nil:
 		return model.Element{Type: model.ElemFace, FaceID: int64(el.Face.FaceIndex), Text: el.Face.FaceText}, true
 	case el.Pic != nil:

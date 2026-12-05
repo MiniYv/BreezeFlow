@@ -10,15 +10,16 @@ import (
 )
 
 type fakeDeps struct {
-	sent    []model.SendRequest
-	deleted []model.DeleteRequest
-	poked   []model.PokeRequest
-	liked   []model.LikeRequest
-	records map[int32]model.MessageRecord
-	online  bool
-	sendErr error
-	format  string
-	admin   []groupCall
+	sent     []model.SendRequest
+	deleted  []model.DeleteRequest
+	poked    []model.PokeRequest
+	liked    []model.LikeRequest
+	records  map[int32]model.MessageRecord
+	online   bool
+	sendErr  error
+	format   string
+	admin    []groupCall
+	injected []model.Event
 }
 
 // groupCall records one group-admin call with every interface argument resolved,
@@ -151,9 +152,9 @@ func (f *fakeDeps) MessageFormat() string {
 	return f.format
 }
 
-func (f *fakeDeps) AppVersion() string      { return "test" }
-func (f *fakeDeps) InjectEvent(model.Event) {}
-func (f *fakeDeps) HasAction(string) bool   { return true }
+func (f *fakeDeps) AppVersion() string         { return "test" }
+func (f *fakeDeps) InjectEvent(ev model.Event) { f.injected = append(f.injected, ev) }
+func (f *fakeDeps) HasAction(string) bool      { return true }
 
 func newRegistry(deps *fakeDeps) *Registry { return Build(deps) }
 
@@ -307,19 +308,13 @@ func TestGetAndDeleteMessage(t *testing.T) {
 		t.Fatal("post_type must be stripped")
 	}
 
-	// A missing target degrades to a minimal record: a consumer that quotes a
-	// message the runtime never saw must not get an error it cannot fix.
 	miss := call(t, r, "get_msg", map[string]any{"message_id": 6})
-	if miss.Status != "ok" {
-		t.Fatalf("missing message must degrade, got %+v", miss)
-	}
-	missBody := miss.Data.(map[string]any)
-	if missBody["message_id"].(int32) != 6 {
-		t.Fatalf("degraded record must keep the id: %+v", missBody)
+	if miss.Status == "ok" || miss.Retcode != model.RetFailed {
+		t.Fatalf("missing message must fail instead of returning blank payload: %+v", miss)
 	}
 
 	del := call(t, r, "delete_msg", map[string]any{"message_id": 5})
-	if del.Status != "ok" || len(deps.deleted) != 1 || deps.deleted[0].Seq != 9 {
+	if del.Status != "ok" || len(deps.deleted) != 1 || deps.deleted[0].Seq != 9 || deps.deleted[0].MessageID != 5 {
 		t.Fatalf("delete: %+v deleted=%+v", del, deps.deleted)
 	}
 
@@ -331,6 +326,30 @@ func TestGetAndDeleteMessage(t *testing.T) {
 
 // A sent message is indexed before its echo fills the payload: get_msg must
 // still answer with a minimal event so a quote lookup succeeds.
+func TestInjectMessageUsesQueryableMessageID(t *testing.T) {
+	deps := &fakeDeps{online: true}
+	r := newRegistry(deps)
+	res := call(t, r, "inject_message", map[string]any{
+		"user_id": 10002, "group_id": 20001,
+		"message": "[CQ:at,qq=10001] hello",
+	})
+	if res.Retcode != 0 {
+		t.Fatalf("inject: %+v", res)
+	}
+	if len(deps.injected) != 1 {
+		t.Fatalf("inject event count: %d", len(deps.injected))
+	}
+	ev := deps.injected[0]
+	want := model.MessageID(ev.CanonicalSeq(), model.SessionKey(ev.GroupID, ev.PeerID), ev.MessageNamespace())
+	got := res.Data.(map[string]any)["message_id"]
+	if got != want {
+		t.Fatalf("inject id=%v want queryable id=%d", got, want)
+	}
+	if len(ev.Elements) != 2 || ev.Elements[0].Type != model.ElemAt || ev.Elements[0].UIN != 10001 {
+		t.Fatalf("CQ @ parsed incorrectly: %+v", ev.Elements)
+	}
+}
+
 func TestGetMsgWithoutPayload(t *testing.T) {
 	deps := &fakeDeps{online: true, records: map[int32]model.MessageRecord{
 		7: {MessageID: 7, GroupID: 20001, PeerID: 0, UserID: 10002, Seq: 9, Time: 1700000000},

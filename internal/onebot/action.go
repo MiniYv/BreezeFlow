@@ -131,9 +131,22 @@ func (e *Engine) Delete(ctx context.Context, req model.DeleteRequest) error {
 		return err
 	}
 	if e.st != nil {
-		if rec, ok := e.findBySeq(req); ok {
-			if err := e.st.DeleteMessage(rec.MessageID); err != nil && e.log != nil {
-				e.log.Debugf("delete index %d: %v", rec.MessageID, err)
+		id := req.MessageID
+		if id == 0 {
+			e.mu.RLock()
+			if mapped, exists := e.seqIDs[req.Seq]; exists {
+				id = mapped
+			}
+			e.mu.RUnlock()
+		}
+		if id == 0 {
+			if rec, ok := e.findBySeq(req); ok {
+				id = rec.MessageID
+			}
+		}
+		if id != 0 {
+			if err := e.st.DeleteMessage(id); err != nil && e.log != nil {
+				e.log.Debugf("delete index %d: %v", id, err)
 			}
 		}
 	}

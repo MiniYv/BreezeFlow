@@ -64,6 +64,25 @@ func TestReplyUnresolvedKeepsSummary(t *testing.T) {
 
 // A group reply must resolve to the stored group record even when the lookup
 // is wired; the group namespace is unambiguous.
+func TestAtCarriesNameAndNumericQQ(t *testing.T) {
+	ev := baseEvent(model.KindGroupMessage)
+	ev.GroupID, ev.UserID, ev.Seq = 20001, 10002, 5
+	ev.Elements = []model.Element{{Type: model.ElemAt, UIN: 10003, AtName: "Alice", Summary: "@Alice"}}
+	p := newProjector("array", false)
+	out, err := p.Event(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg := out["message"].([]map[string]any)[0]
+	data := seg["data"].(map[string]any)
+	if seg["type"] != "at" || data["qq"] != "10003" || data["name"] != "Alice" {
+		t.Fatalf("at projection: %+v", seg)
+	}
+	if out["raw_message"] != "[CQ:at,qq=10003]" {
+		t.Fatalf("CQ at output changed: %v", out["raw_message"])
+	}
+}
+
 func TestReplyGroupResolution(t *testing.T) {
 	ev := baseEvent(model.KindGroupMessage)
 	ev.GroupID, ev.UserID, ev.Seq = 20001, 10002, 5

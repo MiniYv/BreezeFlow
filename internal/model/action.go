@@ -7,7 +7,7 @@ import (
 )
 
 var (
-	ErrOffline = errors.New("session offline")
+	ErrOffline     = errors.New("session offline")
 	ErrHostTimeout = errors.New("host command timeout")
 )
 
@@ -59,8 +59,8 @@ func (r ActionResult) WithEcho(echo json.RawMessage) ActionResult {
 }
 
 type SendRequest struct {
-	GroupID int64
-	PeerID  int64
+	GroupID     int64
+	PeerID      int64
 	TempGroupID int64
 	Elements    []Element
 	AutoEscape  bool
@@ -74,9 +74,10 @@ type SendResult struct {
 }
 
 type DeleteRequest struct {
-	GroupID int64
-	PeerID  int64
-	Seq     int64
+	GroupID   int64
+	PeerID    int64
+	Seq       int64
+	MessageID int32
 }
 
 // PokeRequest asks QQ to nudge somebody. A group nudge names the group as peer
@@ -131,12 +132,12 @@ type Group struct {
 }
 
 type MessageRecord struct {
-	MessageID int32  `json:"message_id"`
-	Namespace string `json:"namespace"`
-	GroupID   int64  `json:"group_id"`
-	PeerID    int64  `json:"peer_id"`
-	UserID    int64  `json:"user_id"`
-	Seq       int64  `json:"seq"`
-	Time      int64  `json:"time"`
-	Payload json.RawMessage `json:"payload"`
+	MessageID int32           `json:"message_id"`
+	Namespace string          `json:"namespace"`
+	GroupID   int64           `json:"group_id"`
+	PeerID    int64           `json:"peer_id"`
+	UserID    int64           `json:"user_id"`
+	Seq       int64           `json:"seq"`
+	Time      int64           `json:"time"`
+	Payload   json.RawMessage `json:"payload"`
 }

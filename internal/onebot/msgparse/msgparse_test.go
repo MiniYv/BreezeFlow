@@ -134,6 +134,20 @@ func TestRenderRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCQToSegmentsPreservesExtendedQuerySegments(t *testing.T) {
+	cq := "[CQ:forward,id=f1][CQ:json,data={\"x\":1}][CQ:xml,data=<x/>][CQ:markdown,content=hello][CQ:mface,emoji_id=e1][CQ:poke]"
+	got := CQToSegments(cq)
+	want := []string{"forward", "json", "xml", "markdown", "mface", "poke"}
+	if len(got) != len(want) {
+		t.Fatalf("segments=%+v", got)
+	}
+	for i, typ := range want {
+		if got[i]["type"] != typ {
+			t.Fatalf("segment %d=%+v want %s", i, got[i], typ)
+		}
+	}
+}
+
 func TestToSegmentsSkipsUnknown(t *testing.T) {
 	segs := ToSegments([]model.Element{
 		{Type: model.ElemText, Text: "x"},

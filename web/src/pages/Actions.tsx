@@ -15,8 +15,14 @@ const TEMPLATES: Record<string, Record<string, unknown>> = {
   get_friend_list: { action: "get_friend_list" },
   get_group_list: { action: "get_group_list" },
   get_version_info: { action: "get_version_info" },
-  send_private_msg: { action: "send_private_msg", params: { user_id: 0, message: "" } },
-  send_group_msg: { action: "send_group_msg", params: { group_id: 0, message: "" } },
+  send_private_msg: {
+    action: "send_private_msg",
+    params: { user_id: 0, message: [{ type: "text", data: { text: "" } }] },
+  },
+  send_group_msg: {
+    action: "send_group_msg",
+    params: { group_id: 0, message: [{ type: "text", data: { text: "" } }] },
+  },
   send_like: { action: "send_like", params: { user_id: 0, times: 1 } },
   send_poke: { action: "send_poke", params: { user_id: 0 } },
 };
@@ -27,6 +33,9 @@ function placeholderFor(p: ActionParam): unknown {
   if (t.includes("int") || t === "number") return 0;
   if (t.includes("bool")) return false;
   if (t.includes("array")) return [];
+  if (t.includes("string|array") || t.includes("array|string")) {
+    return [{ type: "text", data: { text: "" } }];
+  }
   if (t.includes("object")) return {};
   return "";
 }

@@ -26,7 +26,8 @@ type Element struct {
 
 	UIN int64
 	// UID keeps the uid form when a record carries no numeric id.
-	UID string
+	UID    string
+	AtName string
 
 	FaceID int64
 
@@ -44,9 +45,10 @@ type Element struct {
 
 	EmojiID string
 
-	ReplySeq    int64
-	ReplyMsgID  int32
-	ReplySender int64
+	ReplySeq      int64
+	ReplyMsgID    int32
+	ReplyServerID string
+	ReplySender   int64
 }
 
 func ElementTypeOf(raw string) (ElementType, bool) {

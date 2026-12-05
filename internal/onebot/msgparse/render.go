@@ -107,9 +107,7 @@ func toSegment(el model.Element) (map[string]any, bool) {
 		// Prefer the served http URL: it stays valid as the cache rotates and
 		// AstrBot reads it only when it needs the pixels.
 		data["file"] = firstNonEmpty(el.URL, el.FileID)
-		if el.URL != "" {
-			data["url"] = el.URL
-		}
+		data["url"] = el.URL
 		if el.Summary != "" {
 			data["summary"] = el.Summary
 		}
@@ -119,15 +117,11 @@ func toSegment(el model.Element) (map[string]any, bool) {
 	case model.ElemRecord:
 		typ = "record"
 		data["file"] = firstNonEmpty(el.FileID, el.URL)
-		if el.URL != "" {
-			data["url"] = el.URL
-		}
+		data["url"] = el.URL
 	case model.ElemVideo:
 		typ = "video"
 		data["file"] = firstNonEmpty(el.FileID, el.URL)
-		if el.URL != "" {
-			data["url"] = el.URL
-		}
+		data["url"] = el.URL
 	case model.ElemFile:
 		typ = "file"
 		data["file"] = firstNonEmpty(el.FileID, el.URL)

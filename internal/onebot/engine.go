@@ -123,8 +123,10 @@ type Engine struct {
 	// syntheticSends holds the placeholder records awaiting their real seq from
 	// the listener echo; the key is the id handed to the client.
 	syntheticSends map[int32]sentMemo
+	// seqIDs keeps the stable OneBot message id for each authoritative seq.
+	seqIDs map[int64]int32
 	// pendingEcho holds seqs whose echo arrived before the send was registered.
-	pendingEcho map[convKey][]int64
+	pendingEcho map[convKey][]pendingEchoRef
 	qzoneMu     sync.RWMutex
 	qzone       qzone.Provider
 }
@@ -147,7 +149,8 @@ func New(cfg Config, host Host, st store.Store, log *obs.Logger) *Engine {
 		started:        time.Now(),
 		subs:           make(map[int64]*subscriber),
 		syntheticSends: make(map[int32]sentMemo),
-		pendingEcho:    make(map[convKey][]int64),
+		seqIDs:         make(map[int64]int32),
+		pendingEcho:    make(map[convKey][]pendingEchoRef),
 	}
 	e.registerActions()
 	return e

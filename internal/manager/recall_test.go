@@ -33,13 +33,29 @@ func TestEarlyEchoRecall(t *testing.T) {
 	}
 }
 
+func TestOutOfOrderEchoPairsByText(t *testing.T) {
+	l := &qqLink{sentRefs: make(map[int64]sentRef), earlyEcho: make(map[convKey][]sentRef)}
+	l.pending = []pendingSend{{seq: 1, chat: 2, peerUID: "10003", text: "first"}, {seq: 2, chat: 2, peerUID: "10003", text: "second"}}
+	l.rememberSent(16620, "server-second", "10003", 2, "second")
+	if got := l.sentRefs[2].MsgID; got != "server-second" {
+		t.Fatalf("second paired to %q", got)
+	}
+	if _, ok := l.sentRefs[1]; ok {
+		t.Fatal("out-of-order echo was paired to the other pending send")
+	}
+	l.rememberSent(16619, "server-first", "10003", 2, "first")
+	if got := l.sentRefs[1].MsgID; got != "server-first" {
+		t.Fatalf("first paired to %q", got)
+	}
+}
+
 func TestNormalOrderRecall(t *testing.T) {
 	l := &qqLink{
 		sentRefs:  make(map[int64]sentRef),
 		earlyEcho: make(map[convKey][]sentRef),
 	}
 	// Send registered first, then the echo matches the pending entry.
-	l.pending = append(l.pending, pendingSend{seq: 999, chat: 2, peerUID: "10003"})
+	l.pending = append(l.pending, pendingSend{seq: 999, chat: 2, peerUID: "10003", text: "hello"})
 	l.rememberSent(16618, "srv-msg-id", "10003", 2, "hello")
 	ref, ok := l.sentRefs[999]
 	if !ok {
