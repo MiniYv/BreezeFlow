@@ -38,6 +38,13 @@ func (s *qzoneQQSource) ClientKey(ctx context.Context) (string, error) {
 	}
 	return svc.QzoneClientKey(ctx)
 }
+func (s *qzoneQQSource) SKey(ctx context.Context, clientKey, uin string) (string, error) {
+	svc, err := s.service()
+	if err != nil {
+		return "", err
+	}
+	return svc.QzoneSKey(ctx, clientKey, uin)
+}
 func (s *qzoneQQSource) PSKey(ctx context.Context, domain string) (string, error) {
 	svc, err := s.service()
 	if err != nil {

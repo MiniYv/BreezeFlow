@@ -15,6 +15,7 @@
   var __rq = globalThis.__bf_rq || function (m) { return process.mainModule.require(m); };
   var fs = __rq('fs');
   var http = __rq('http');
+  var https = __rq('https');
 
   // The hook's bootstrap installs its own grab that calls getNTWrapperSession()
   // with no argument and on the wrong object, so a logged-in client still yields
@@ -782,16 +783,43 @@ function ser(v) {
       var rq = __rq;
       var electron = null;
       try { electron = rq('electron'); } catch (e) {}
-      var ses = electron && electron.session && electron.session.defaultSession;
-      if (!ses || !ses.cookies || typeof ses.cookies.get !== 'function') throw new Error('electron cookie store unavailable');
+      var base = electron && electron.session;
+      if (!base || !base.defaultSession) throw new Error('electron cookie store unavailable');
       var urls = ['https://qzone.qq.com', 'https://user.qzone.qq.com', 'https://h5.qzone.qq.com', 'https://ssl.ptlogin2.qq.com'];
-      var jobs = urls.map(function (url) { return ses.cookies.get({ url: url }); });
+      var stores = [base.defaultSession];
+      // QQ NT commonly keeps login cookies in a persistent partition instead
+      // of Electron defaultSession. Probe known partition names and merge only
+      // the small credential allowlist needed by Qzone.
+      if (typeof base.fromPartition === 'function') {
+        ['persist:qq', 'persist:QQ', 'persist:default', 'persist:main', 'persist:login', 'persist:render'].forEach(function (name) {
+          try { var store = base.fromPartition(name); if (store && stores.indexOf(store) < 0) stores.push(store); } catch (e) {}
+        });
+      }
+      var jobs = [];
+      stores.forEach(function (ses) { if (ses.cookies && typeof ses.cookies.get === 'function') urls.forEach(function (url) { jobs.push(ses.cookies.get({ url: url })); }); });
       return Promise.all(jobs).then(function (lists) {
         var out = {};
         lists.forEach(function (list) { (list || []).forEach(function (c) {
-          if (/^(p_uin|uin|skey|p_skey|pt4_token|pt_local_token)$/.test(c.name)) out[c.name] = String(c.value || '');
+          if (/^(p_uin|uin|skey|p_skey|pt4_token|pt_local_token)$/.test(c.name) && c.value) out[c.name] = String(c.value);
         }); });
         return out;
+      });
+    },
+    qzoneSKey: function (clientKey, uin) {
+      var target = String(uin || globalThis.__bf_selfUin || '');
+      var key = String(clientKey || '');
+      if (!target || !key) throw new Error('qzone jump requires uin and client key');
+      var path = '/jump?ptlang=1033&clientuin=' + encodeURIComponent(target) + '&clientkey=' + encodeURIComponent(key) + '&u1=' + encodeURIComponent('https://qzone.qq.com/' + target + '/infocenter') + '&keyindex=19';
+      return new Promise(function (resolve, reject) {
+        var req = https.get({ hostname: 'ssl.ptlogin2.qq.com', path: path, headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://qzone.qq.com/' + target + '/infocenter' } }, function (res) {
+          var list = res.headers && res.headers['set-cookie'] || [];
+          for (var i = 0; i < list.length; i++) {
+            var m = /^skey=([^;]+)/.exec(String(list[i]));
+            if (m) { res.resume(); resolve(m[1]); return; }
+          }
+          res.resume(); reject(new Error('qzone jump response has no skey status=' + res.statusCode + ' headers=' + Object.keys(res.headers || {}).join(',') + ' cookies=' + list.length + ' hasSetCookie=' + String(!!(res.headers && res.headers['set-cookie']))));
+        });
+        req.on('error', reject);
       });
     },
     qzonePSkey: function () {

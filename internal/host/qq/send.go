@@ -155,6 +155,18 @@ func (s *Service) QzoneClientKey(ctx context.Context) (string, error) {
 	return out, nil
 }
 
+// QzoneSKey obtains the jump cookie inside QQ's Node network stack.
+func (s *Service) QzoneSKey(ctx context.Context, clientKey, uin string) (string, error) {
+	var out string
+	if err := s.Call("qzoneSKey", clientKey, uin).Do(ctx, &out); err != nil {
+		return "", err
+	}
+	if out == "" {
+		return "", fmt.Errorf("qq: empty qzone skey")
+	}
+	return out, nil
+}
+
 // QzonePSKey returns the domain-scoped pskey from QQ's tip-off service.
 func (s *Service) QzonePSKey(ctx context.Context, domain string) (string, error) {
 	if domain == "" {

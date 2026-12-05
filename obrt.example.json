@@ -1,5 +1,5 @@
 {
-  "version": "0.3.19",
+  "version": "0.3.25",
   "dataDir": "data",
   "webui": {
     "enabled": true,
@@ -21,6 +21,13 @@
       "identity": {
         "uin": 0,
         "nickname": ""
+      },
+      "qzone": {
+        "enabled": true,
+        "requestTimeoutMs": 15000,
+        "credentialTtlSec": 300,
+        "pollEnabled": false,
+        "pollIntervalSec": 60
       },
       "source": {
         "kind": "qq",

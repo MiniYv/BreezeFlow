@@ -2,7 +2,7 @@
 <img src="assets/duo_cut.png" alt="BreezeFlow character artwork" width="360" />
 <h1>BreezeFlow</h1>
 
-[![版本](https://img.shields.io/badge/版本-0.3.19-2563eb.svg)](VERSION) [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/) [![平台](https://img.shields.io/badge/平台-Windows%20x64%20%7C%20Linux%20amd64%20%7C%20Linux%20arm64-16a34a.svg)](#平台状态) [![OneBot](https://img.shields.io/badge/OneBot-v11-0ea5e9.svg)](docs/contract/onebot-api.md) [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial%201.0.0-f59e0b.svg)](LICENSE)
+[![版本](https://img.shields.io/badge/版本-0.3.25-2563eb.svg)](VERSION) [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/) [![平台](https://img.shields.io/badge/平台-Windows%20x64%20%7C%20Linux%20amd64%20%7C%20Linux%20arm64-16a34a.svg)](#平台状态) [![OneBot](https://img.shields.io/badge/OneBot-v11-0ea5e9.svg)](docs/contract/onebot-api.md) [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial%201.0.0-f59e0b.svg)](LICENSE)
 
 QQ NT 协议端运行时
 
@@ -37,7 +37,7 @@ obrtd（Go）→ 事件归一化、动作、OneBot v11、HTTP、WebSocket、WebU
 | Linux amd64 | 支持 | 随 Linux amd64 Release 提供预编译组件 | 受 QQ 版本和运行环境影响，部分版本/环境已验证 |
 | Linux arm64 | daemon/WebUI 可运行 | 随 Linux arm64 Release 提供预编译组件 | Android PRoot 下 QQ 注入和二维码登录暂不支持 |
 
-daemon 源码版本为 0.3.19。各平台 Release 包包含对应的预编译运行组件；组件存在只表示对应架构产物存在，不表示所有 QQ 客户端版本和系统环境都能注入。ARM64 PRoot 当前已知 QQ Chromium 地址空间初始化失败，因此不提供 QQ 注入和扫码登录能力。
+daemon 源码版本为 0.3.25。各平台 Release 包包含对应的预编译运行组件；组件存在只表示对应架构产物存在，不表示所有 QQ 客户端版本和系统环境都能注入。ARM64 PRoot 当前已知 QQ Chromium 地址空间初始化失败，因此不提供 QQ 注入和扫码登录能力。
 
 ## Linux 一键部署
 
@@ -90,7 +90,7 @@ POST http://<主机>:9420/mcp
 
 ### QQ 空间扩展动作状态
 
-QQ 空间动作已经注册，不代表全部可用。当前已确认可用的能力包括资料读取、文字说说发布（含可见范围）、点赞/取消点赞和删除说说。图片上传与带图发布当前不可用；`get_qzone_msg_list`（说说列表）与 `get_qzone_msg_detail`（说说详情）目前仍有 CGI 参数问题，属于已知不可用项；评论、回复评论和权限修改等动作虽已注册，尚未全部完成实测，使用时应检查实际返回的 `retcode` 和 `wording`，不能按“接口存在”推断功能可用。
+QQ 空间能力已在 Linux amd64 上通过 OneBot API 实测：资料读取、说说列表与详情、私密/公开文字发布、可见范围修改、点赞/取消点赞、评论/回复、图片上传和仅自己可见的带图说说均成功；测试内容已清理。Windows QQ 空间功能尚未完成实测，不能据 Linux 结果视为 Windows 已验证。
 
 对外契约见：
 

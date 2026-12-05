@@ -412,7 +412,7 @@ bf_arch() {
 resolve_latest_version() {
   [ -n "$PKG_VER" ] && return 0
   PKG_VER=$(curl -fsSL --retry 3 --retry-all-errors "${BASE}/releases/latest/version" | tr -d '[:space:]') \
-    || die "无法解析最新版，请设置 PKG_VER=0.3.19 后重试"
+    || die "无法解析最新版，请设置 PKG_VER=0.3.25 后重试"
   [ -n "$PKG_VER" ] || die "服务器返回空版本号"
 }
 

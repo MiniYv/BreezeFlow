@@ -29,8 +29,8 @@ $full = (Resolve-Path $Archive).Path
 $zip = [System.IO.Compression.ZipFile]::OpenRead($full)
 try {
     $names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
-    $configEntry = ($names | Where-Object { $_ -match '^breezeflow-0\.3\.19-windows-amd64(?:-[^/]+)?/obrt\.json$' } | Select-Object -First 1)
-    if (-not $configEntry) { throw "release archive has no 0.3.19 Windows config" }
+    $configEntry = ($names | Where-Object { $_ -match '^breezeflow-0\.3\.25-windows-amd64(?:-[^/]+)?/obrt\.json$' } | Select-Object -First 1)
+    if (-not $configEntry) { throw "release archive has no 0.3.25 Windows config" }
     $rootName = $configEntry.Substring(0, $configEntry.Length - '/obrt.json'.Length)
     foreach ($required in @("$rootName/bin/tools/ffmpeg.exe", "$rootName/bin/tools/ffprobe.exe")) {
         if ($names -notcontains $required) { throw "release archive missing $required" }

@@ -20,20 +20,21 @@ import (
 )
 
 const (
-	defaultBaseURL = "https://h5.qzone.qq.com"
+	defaultBaseURL   = "https://h5.qzone.qq.com"
+	defaultUploadURL = "https://up.qzone.qq.com"
 )
 
 const (
-	pathList    = "/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_msglist_v6"
-	pathDetail  = "/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_msgdetail_v6"
-	pathPublish = "/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_publish_v6"
+	pathList    = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_msglist_v6"
+	pathDetail  = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_msgdetail_v6"
+	pathPublish = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_publish_v6"
 	pathUpload  = "/cgi-bin/upload/cgi_upload_image"
 	pathLike    = "/proxy/domain/w.qzone.qq.com/cgi-bin/likes/internal_dolike_app"
 	pathUnlike  = "/proxy/domain/w.qzone.qq.com/cgi-bin/likes/internal_unlike_app"
-	pathComment = "/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_re_feeds"
-	pathReply   = "/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_re_comment"
-	pathDelete  = "/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_delete_v6"
-	pathRights  = "/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_setright_v6"
+	pathComment = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_re_feeds"
+	pathReply   = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_addreply_ugc"
+	pathDelete  = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_delete_v6"
+	pathRights  = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_update"
 )
 
 // Credential is the short-lived Qzone login state. UIN is the decimal QQ ID.
@@ -76,7 +77,7 @@ type Client struct {
 
 // New creates a client with the default Qzone host and http.DefaultClient.
 func New(credential Credential) *Client {
-	return &Client{HTTPClient: http.DefaultClient, BaseURL: defaultBaseURL, UploadBaseURL: defaultBaseURL, Credential: credential}
+	return &Client{HTTPClient: http.DefaultClient, BaseURL: defaultBaseURL, UploadBaseURL: defaultUploadURL, Credential: credential}
 }
 
 // NewClient creates a client with injectable transport and base URL.
@@ -87,10 +88,15 @@ func NewClient(credential Credential, httpClient *http.Client, baseURL string) *
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
-	return &Client{HTTPClient: httpClient, BaseURL: strings.TrimRight(baseURL, "/"), UploadBaseURL: strings.TrimRight(baseURL, "/"), Credential: credential}
+	baseURL = strings.TrimRight(baseURL, "/")
+	return &Client{HTTPClient: httpClient, BaseURL: baseURL, UploadBaseURL: baseURL, Credential: credential}
 }
 
 func (c *Client) endpoint(path string) string { return strings.TrimRight(c.BaseURL, "/") + path }
+
+func (c *Client) uploadEndpoint(path string) string {
+	return strings.TrimRight(c.UploadBaseURL, "/") + path
+}
 
 // DecodeJSONP accepts JSON and common Qzone callback wrappers.
 func DecodeJSONP(body []byte) ([]byte, error) {
@@ -157,6 +163,10 @@ func decodeResponse(body []byte) (Response, error) {
 }
 
 func (c *Client) do(method, path string, form url.Values, query url.Values) (Response, error) {
+	return c.doAt(c.BaseURL, method, path, form, query)
+}
+
+func (c *Client) doAt(baseURL, method, path string, form url.Values, query url.Values) (Response, error) {
 	if form == nil {
 		form = url.Values{}
 	}
@@ -168,7 +178,7 @@ func (c *Client) do(method, path string, form url.Values, query url.Values) (Res
 	if method == http.MethodPost {
 		body = strings.NewReader(form.Encode())
 	}
-	u, err := url.Parse(c.endpoint(path))
+	u, err := url.Parse(strings.TrimRight(baseURL, "/") + path)
 	if err != nil {
 		return Response{}, err
 	}
@@ -213,8 +223,8 @@ func (c *Client) List(uin string, pos, num int) (Response, error) {
 
 // Detail fetches one feed.
 func (c *Client) Detail(uin, tid string, num int) (Response, error) {
-	f := url.Values{"uin": {uin}, "tid": {tid}, "num": {strconv.Itoa(num)}, "format": {"json"}}
-	return c.do(http.MethodPost, pathDetail, f, nil)
+	q := url.Values{"uin": {uin}, "tid": {tid}, "t1_source": {"1"}, "not_trunc_con": {"1"}, "need_right": {"1"}, "not_adapt_outpic": {"1"}, "num": {strconv.Itoa(num)}, "format": {"json"}}
+	return c.do(http.MethodGet, pathDetail, nil, q)
 }
 
 // Profile fetches profile data using the Qzone profile CGI.
@@ -223,22 +233,65 @@ func (c *Client) Profile(uin string) (Response, error) {
 	return c.do(http.MethodPost, "/proxy/domain/base.qzone.qq.com/cgi-bin/user/cgi_userinfo_get_all", f, nil)
 }
 
-// PublishText publishes plain text. ugcRight follows the values in qznone-plan.md.
-func (c *Client) PublishText(content string, ugcRight int, targetUins []string) (Response, error) {
-	f := url.Values{"con": {content}, "hostuin": {c.Credential.UIN}, "ugc_right": {strconv.Itoa(ugcRight)}, "format": {"json"}, "qzreferrer": {"qzone"}}
-	if len(targetUins) > 0 {
+const privateQzoneRight = 64
+
+func safeQzoneRight(right int, targetUins []string) (int, []string) {
+	switch right {
+	case 1, 4, 64:
+		return right, nil
+	case 16, 128:
+		if len(targetUins) > 0 {
+			return right, targetUins
+		}
+	}
+	return privateQzoneRight, nil
+}
+
+func publishForm(credential Credential, content string, right int, targetUins, richvals []string) (url.Values, error) {
+	if credential.UIN == "" {
+		return nil, errors.New("qzone: publishing requires the account uin")
+	}
+	if content == "" {
+		return nil, errors.New("qzone: content is required")
+	}
+	right, targetUins = safeQzoneRight(right, targetUins)
+	richType, richval := "", ""
+	if len(richvals) > 0 {
+		richType = "1"
+		richval = strings.Join(richvals, "\t")
+	}
+	f := url.Values{
+		"syn_tweet_verson": {"1"}, "paramstr": {"1"}, "pic_template": {""},
+		"richtype": {richType}, "richval": {richval}, "special_url": {""},
+		"subrichtype": {""}, "con": {content}, "feedversion": {"1"}, "ver": {"1"},
+		"ugc_right": {strconv.Itoa(right)}, "to_sign": {"0"}, "who": {"1"},
+		"hostuin": {credential.UIN}, "code_version": {"1"}, "format": {"json"},
+		"qzreferrer": {"https://user.qzone.qq.com/" + credential.UIN},
+	}
+	if right == 16 || right == 128 {
 		f.Set("allow_uins", strings.Join(targetUins, "|"))
 	}
-	return c.do(http.MethodPost, pathPublish, f, nil)
+	return f, nil
+}
+
+// PublishText publishes a text-only feed. Unsafe visibility values fail closed to private.
+func (c *Client) PublishText(content string, ugcRight int, targetUins []string) (Response, error) {
+	f, err := publishForm(c.Credential, content, ugcRight, targetUins, nil)
+	if err != nil {
+		return Response{}, err
+	}
+	q := url.Values{"uin": {c.Credential.UIN}}
+	return c.do(http.MethodPost, pathPublish, f, q)
 }
 
 // PublishFull publishes text with tab-separated richval values.
 func (c *Client) PublishFull(content string, ugcRight int, targetUins, richvals []string) (Response, error) {
-	f := url.Values{"con": {content}, "hostuin": {c.Credential.UIN}, "ugc_right": {strconv.Itoa(ugcRight)}, "format": {"json"}, "qzreferrer": {"qzone"}, "richtype": {"1"}, "richval": {strings.Join(richvals, "\t")}}
-	if len(targetUins) > 0 {
-		f.Set("allow_uins", strings.Join(targetUins, "|"))
+	f, err := publishForm(c.Credential, content, ugcRight, targetUins, richvals)
+	if err != nil {
+		return Response{}, err
 	}
-	return c.do(http.MethodPost, pathPublish, f, nil)
+	q := url.Values{"uin": {c.Credential.UIN}}
+	return c.do(http.MethodPost, pathPublish, f, q)
 }
 
 // UploadImageBytes uploads an image as base64.
@@ -249,7 +302,7 @@ func (c *Client) UploadImageBytes(data []byte) (Response, error) {
 // UploadImageBase64 uploads an already encoded image.
 func (c *Client) UploadImageBase64(encoded string) (Response, error) {
 	f := url.Values{"picfile": {encoded}, "uploadtype": {"1"}, "albumtype": {"7"}, "refer": {"shuoshuo"}, "output_type": {"jsonhtml"}, "base64": {"1"}}
-	return c.do(http.MethodPost, pathUpload, f, nil)
+	return c.doAt(c.UploadBaseURL, http.MethodPost, pathUpload, f, nil)
 }
 
 func (c *Client) like(targetUin, tid string, abstime int64, unlike bool) (Response, error) {
@@ -273,7 +326,7 @@ func (c *Client) Unlike(targetUin, tid string, abstime int64) (Response, error) 
 
 // Comment adds a comment. richval is optional and follows the CGI's current field.
 func (c *Client) Comment(hostUin, tid, content, richval string) (Response, error) {
-	f := url.Values{"hostUin": {hostUin}, "topicId": {hostUin + "_" + tid + "__1"}, "content": {content}, "uin": {c.Credential.UIN}, "feedsType": {"100"}, "plat": {"qzone"}, "platformid": {"52"}}
+	f := url.Values{"qzreferrer": {"https://user.qzone.qq.com/" + c.Credential.UIN}, "inCharset": {"utf-8"}, "outCharset": {"utf-8"}, "hostUin": {hostUin}, "format": {"json"}, "ref": {"feeds"}, "topicId": {hostUin + "_" + tid + "__1"}, "content": {content}, "uin": {c.Credential.UIN}, "feedsType": {"100"}, "plat": {"qzone"}, "source": {"ic"}, "platformid": {"52"}}
 	if richval != "" {
 		f.Set("richval", richval)
 	}
@@ -285,7 +338,7 @@ func (c *Client) Reply(hostUin, tid, content, commentID, commentUin, replyToName
 	if replyToName != "" {
 		content = "@{uin:" + commentUin + ",nick:" + replyToName + ",auto:1} " + content
 	}
-	f := url.Values{"hostUin": {hostUin}, "topicId": {hostUin + "_" + tid}, "content": {content}, "commentId": {commentID}, "commentUin": {commentUin}, "uin": {c.Credential.UIN}, "format": {"json"}}
+	f := url.Values{"uin": {c.Credential.UIN}, "hostUin": {hostUin}, "hostuin": {c.Credential.UIN}, "topicId": {hostUin + "_" + tid}, "content": {content}, "commentId": {commentID}, "commentUin": {commentUin}, "inCharset": {"utf-8"}, "outCharset": {"utf-8"}, "ref": {""}, "code_version": {"1"}, "format": {"fs"}, "qzreferrer": {"https://user.qzone.qq.com/" + hostUin}}
 	return c.do(http.MethodPost, pathReply, f, nil)
 }
 
@@ -295,10 +348,106 @@ func (c *Client) Delete(tid string) (Response, error) {
 	return c.do(http.MethodPost, pathDelete, f, nil)
 }
 
-// Rights changes feed visibility. targetUins are joined with '|'.
+func rawString(raw map[string]any, key, fallback string) string {
+	if value, ok := raw[key].(string); ok && value != "" {
+		return value
+	}
+	if value, ok := raw[key].(float64); ok {
+		return strconv.FormatInt(int64(value), 10)
+	}
+	return fallback
+}
+
+func updateRichval(raw map[string]any) (string, string, error) {
+	pics, _ := raw["pic"].([]any)
+	var richvals, bos []string
+	for _, item := range pics {
+		pic, ok := item.(map[string]any)
+		if !ok {
+			return "", "", errors.New("qzone: malformed pic detail; refusing rights update")
+		}
+		id := rawString(pic, "pic_id", "")
+		parts := strings.Split(id, ",")
+		if len(parts) < 3 || parts[1] == "" || parts[2] == "" {
+			return "", "", errors.New("qzone: incomplete pic_id; refusing rights update")
+		}
+		picType := rawString(pic, "pictype", rawString(pic, "type", "22"))
+		height := rawString(pic, "height", rawString(pic, "b_height", "0"))
+		width := rawString(pic, "width", rawString(pic, "b_width", "0"))
+		richvals = append(richvals, ","+parts[1]+","+parts[2]+","+parts[2]+","+picType+","+height+","+width+",,0,0")
+		for _, key := range []string{"smallurl", "url1", "url2", "url3"} {
+			if u := rawString(pic, key, ""); u != "" {
+				if parsed, err := url.Parse(u); err == nil && parsed.Query().Get("bo") != "" {
+					bos = append(bos, parsed.Query().Get("bo"))
+					break
+				}
+			}
+		}
+	}
+	if len(richvals) == 0 {
+		if rawString(raw, "richtype", "") == "1" {
+			return "", "", errors.New("qzone: image detail is missing usable pic metadata; refusing rights update")
+		}
+		return "", "", nil
+	}
+	bo := strings.Join(bos, ",")
+	if bo != "" {
+		bo += "\t" + bo
+	}
+	return strings.Join(richvals, "\t"), bo, nil
+}
+
+// Rights changes visibility using a two-step detail/read and full update request.
 func (c *Client) Rights(tid string, ugcRight int, targetUins []string) (Response, error) {
-	f := url.Values{"hostuin": {c.Credential.UIN}, "tid": {tid}, "ugc_right": {strconv.Itoa(ugcRight)}, "format": {"json"}}
-	if len(targetUins) > 0 {
+	if tid == "" {
+		return Response{}, errors.New("qzone: tid is required")
+	}
+	if c.Credential.UIN == "" {
+		return Response{}, errors.New("qzone: account uin is required")
+	}
+	right, targetUins := safeQzoneRight(ugcRight, targetUins)
+	detail, err := c.Detail(c.Credential.UIN, tid, 20)
+	if err != nil {
+		return detail, err
+	}
+	if rawString(detail.Raw, "tid", "") != tid {
+		return detail, errors.New("qzone: detail response tid mismatch; refusing rights update")
+	}
+	content := rawString(detail.Raw, "content", "")
+	if list, ok := detail.Raw["conlist"].([]any); ok && len(list) > 0 {
+		var b strings.Builder
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				b.WriteString(rawString(m, "con", ""))
+			}
+		}
+		content = strings.TrimSpace(b.String())
+	}
+	if content == "" {
+		return detail, errors.New("qzone: detail response has no content; refusing rights update")
+	}
+	richval, picBo, err := updateRichval(detail.Raw)
+	if err != nil {
+		return detail, err
+	}
+	rightID := rawString(detail.Raw, "ugcright_id", tid)
+	f := url.Values{
+		"syn_tweet_verson": {"1"}, "tid": {tid}, "paramstr": {"1"},
+		"pic_template": {rawString(detail.Raw, "pic_template", "")}, "richtype": {rawString(detail.Raw, "richtype", "")},
+		"richval": {func() string {
+			if richval != "" {
+				return richval
+			}
+			return rawString(detail.Raw, "richval", "")
+		}()},
+		"special_url": {rawString(detail.Raw, "special_url", "")}, "subrichtype": {rawString(detail.Raw, "t1_subtype", rawString(detail.Raw, "subrichtype", ""))},
+		"pic_bo": {picBo}, "con": {content}, "feedversion": {rawString(detail.Raw, "feedversion", "1")},
+		"ver": {rawString(detail.Raw, "ver", "1")}, "ugc_right": {strconv.Itoa(right)},
+		"to_sign": {rawString(detail.Raw, "to_sign", "0")}, "ugcright_id": {rightID},
+		"hostuin": {c.Credential.UIN}, "code_version": {rawString(detail.Raw, "code_version", "1")},
+		"format": {"fs"}, "qzreferrer": {"https://user.qzone.qq.com/" + c.Credential.UIN},
+	}
+	if right == 16 || right == 128 {
 		f.Set("allow_uins", strings.Join(targetUins, "|"))
 	}
 	return c.do(http.MethodPost, pathRights, f, nil)

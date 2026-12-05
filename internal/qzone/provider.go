@@ -7,6 +7,7 @@ type CredentialSource interface {
 	UIN() string
 	Cookies(context.Context) (map[string]string, error)
 	ClientKey(context.Context) (string, error)
+	SKey(context.Context, string, string) (string, error)
 	PSKey(context.Context, string) (string, error)
 }
 

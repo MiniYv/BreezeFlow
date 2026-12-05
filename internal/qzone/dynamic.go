@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"strings"
@@ -34,10 +35,85 @@ func NewDynamic(source CredentialSource, httpClient *http.Client, baseURL string
 	return &DynamicClient{source: source, httpClient: httpClient, baseURL: baseURL, ttl: ttl}
 }
 
+func readSKey(resp *http.Response) string {
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name == "skey" && cookie.Value != "" {
+			return cookie.Value
+		}
+	}
+	for _, line := range resp.Header.Values("Set-Cookie") {
+		// A proxy may fold multiple cookies or expose attributes before the
+		// target pair. Search cookie boundaries instead of requiring line start.
+		for _, part := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ';' }) {
+			part = strings.TrimSpace(part)
+			if !strings.HasPrefix(part, "skey=") {
+				continue
+			}
+			value := strings.TrimPrefix(part, "skey=")
+			if value != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+func fetchJumpSKey(ctx context.Context, base *http.Client, uin, clientKey string) (string, error) {
+	u1 := "https://qzone.qq.com/" + uin + "/infocenter"
+	endpoint := "https://ssl.ptlogin2.qq.com/jump?" + url.Values{"ptlang": {"1033"}, "clientuin": {uin}, "clientkey": {clientKey}, "u1": {u1}, "keyindex": {"19"}}.Encode()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return "", err
+	}
+	client := *base
+	client.Jar = jar
+	client.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
+		if len(via) > 10 {
+			return fmt.Errorf("qzone: too many authentication redirects")
+		}
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+	req.Header.Set("Referer", u1)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name == "skey" {
+			return cookie.Value, nil
+		}
+	}
+	for _, raw := range resp.Header.Values("Set-Cookie") {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' }) {
+			if strings.HasPrefix(strings.TrimSpace(part), "skey=") {
+				return strings.TrimPrefix(strings.TrimSpace(part), "skey="), nil
+			}
+		}
+	}
+	for _, cookieURL := range []string{u1, "https://ptlogin2.qzone.qq.com/", "https://qzone.qq.com/", "https://ssl.ptlogin2.qq.com/"} {
+		if target, parseErr := url.Parse(cookieURL); parseErr == nil {
+			for _, cookie := range jar.Cookies(target) {
+				if cookie.Name == "skey" {
+					return cookie.Value, nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("qzone: jump auth finished without skey (status=%s)", resp.Status)
+}
+
 func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 	d.mu.Lock()
 	if d.cred.SKey != "" && d.cred.PSKey != "" && time.Now().Before(d.expires) {
 		c := NewClient(d.cred, d.httpClient, d.baseURL)
+		c.UploadBaseURL = defaultUploadURL
 		d.mu.Unlock()
 		return c, nil
 	}
@@ -46,16 +122,27 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 		return nil, fmt.Errorf("qzone: credential source unavailable")
 	}
 	cookies, cookieErr := d.source.Cookies(ctx)
-	if cookieErr == nil && cookies["skey"] != "" {
-		cred := Credential{UIN: d.source.UIN(), SKey: cookies["skey"], PSKey: cookies["p_skey"]}
-		if cred.PSKey == "" {
-			cred.PSKey = cred.SKey
+	if cookieErr == nil {
+		// QQ may expose only p_skey in the Electron cookie store. p_skey is
+		// sufficient for g_tk; keep the session usable without a browser skey.
+		skey := cookies["skey"]
+		pskey := cookies["p_skey"]
+		if skey != "" || pskey != "" {
+			if skey == "" {
+				skey = pskey
+			}
+			if pskey == "" {
+				pskey = skey
+			}
+			cred := Credential{UIN: d.source.UIN(), SKey: skey, PSKey: pskey}
+			d.mu.Lock()
+			d.cred = cred
+			d.expires = time.Now().Add(d.ttl)
+			d.mu.Unlock()
+			c := NewClient(cred, d.httpClient, d.baseURL)
+			c.UploadBaseURL = defaultUploadURL
+			return c, nil
 		}
-		d.mu.Lock()
-		d.cred = cred
-		d.expires = time.Now().Add(d.ttl)
-		d.mu.Unlock()
-		return NewClient(cred, d.httpClient, d.baseURL), nil
 	}
 	key, err := d.source.ClientKey(ctx)
 	if err != nil {
@@ -68,35 +155,18 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Read the first redirect response because the login cookie is set there.
-	u1 := "https://qzone.qq.com/" + d.source.UIN() + "/infocenter"
-	u := "https://ssl.ptlogin2.qq.com/jump?ptlang=1033&clientuin=" + url.QueryEscape(d.source.UIN()) + "&clientkey=" + url.QueryEscape(key) + "&u1=" + url.QueryEscape(u1) + "&keyindex=19"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	skey, err := fetchJumpSKey(ctx, d.httpClient, d.source.UIN(), key)
 	if err != nil {
 		return nil, err
-	}
-	client := *d.httpClient
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	resp.Body.Close()
-	var skey string
-	for _, cookie := range resp.Cookies() {
-		if cookie.Name == "skey" {
-			skey = cookie.Value
-		}
-	}
-	if skey == "" {
-		return nil, fmt.Errorf("qzone: jump response did not set skey")
 	}
 	cred := Credential{UIN: d.source.UIN(), SKey: skey, PSKey: ps}
 	d.mu.Lock()
 	d.cred = cred
 	d.expires = time.Now().Add(d.ttl)
 	d.mu.Unlock()
-	return NewClient(cred, d.httpClient, d.baseURL), nil
+	c := NewClient(cred, d.httpClient, d.baseURL)
+	c.UploadBaseURL = defaultUploadURL
+	return c, nil
 }
 
 func (d *DynamicClient) call(ctx context.Context, fn func(*Client) (Response, error)) (Response, error) {

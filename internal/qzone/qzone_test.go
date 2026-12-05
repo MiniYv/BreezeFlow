@@ -71,12 +71,21 @@ func TestListFormAndJSONP(t *testing.T) {
 
 func TestMethodsEncodeArguments(t *testing.T) {
 	var paths []string
+	var hosts []string
 	var forms []url.Values
 	c, s := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
+		hosts = append(hosts, r.Host)
 		b, _ := io.ReadAll(r.Body)
 		f, _ := url.ParseQuery(string(b))
 		forms = append(forms, f)
+		if r.URL.Path == pathDetail {
+			if r.Method != http.MethodGet || r.URL.Query().Get("uin") != "123" || r.URL.Query().Get("need_right") != "1" {
+				t.Errorf("detail request method/query: %s %v", r.Method, r.URL.Query())
+			}
+			io.WriteString(w, `{"code":0,"tid":"t","uin":"123","content":"old"}`)
+			return
+		}
 		io.WriteString(w, `{"code":0}`)
 	})
 	defer s.Close()
@@ -107,8 +116,8 @@ func TestMethodsEncodeArguments(t *testing.T) {
 	if _, e := c.Rights("t", 128, []string{"7", "8"}); e != nil {
 		t.Fatal(e)
 	}
-	if len(paths) != 9 || forms[0].Get("con") != "a&b" || forms[1].Get("richval") != "r1\tr2" || forms[2].Get("base64") != "1" || forms[3].Get("opuin") != "9" || forms[5].Get("topicId") != "9_t__1" || !strings.Contains(forms[6].Get("content"), "@{uin:8,nick:N,auto:1}") || forms[8].Get("allow_uins") != "7|8" {
-		t.Fatalf("paths=%v forms=%v", paths, forms)
+	if len(paths) != 10 || paths[0] != pathPublish || paths[2] != pathUpload || paths[9] != pathRights || forms[0].Get("con") != "a&b" || forms[0].Get("syn_tweet_verson") != "1" || forms[0].Get("ugc_right") != "16" || forms[1].Get("richval") != "r1\tr2" || forms[2].Get("base64") != "1" || forms[3].Get("opuin") != "9" || forms[5].Get("topicId") != "9_t__1" || forms[5].Get("format") != "json" || !strings.Contains(forms[6].Get("content"), "@{uin:8,nick:N,auto:1}") || forms[9].Get("allow_uins") != "7|8" || forms[9].Get("pic_bo") != "" || hosts[2] == "" {
+		t.Fatalf("paths=%v hosts=%v forms=%v", paths, hosts, forms)
 	}
 }
 
