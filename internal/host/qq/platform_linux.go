@@ -84,6 +84,11 @@ func DialPipe(string, int) (session.Conn, error) {
 	return nil, fmt.Errorf("qq: the hook dials in over tcp on linux")
 }
 
+// DialTrustedPipe mirrors the Windows helper so shared code compiles.
+func DialTrustedPipe(string, int) (session.Conn, error) {
+	return DialPipe("", 0)
+}
+
 // ResolveQQPath is not needed: the launcher path comes from the deploy script.
 func ResolveQQPath(...string) (string, error) {
 	return "", fmt.Errorf("qq: launch path is configured on linux")

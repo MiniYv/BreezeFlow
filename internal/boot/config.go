@@ -25,6 +25,13 @@ type WebUIConfig struct {
 	MCPToken        string `json:"mcpToken,omitempty"`
 }
 
+type HookGuardConfig struct {
+	AllowPredictablePipe bool   `json:"allowPredictablePipe,omitempty"`
+	PipeNamePattern      string `json:"pipeNamePattern,omitempty"`
+	AllowNJS             bool   `json:"allowNJS,omitempty"`
+	SharedSecretPath     string `json:"sharedSecretPath,omitempty"`
+}
+
 type LogConfig struct {
 	Level    string `json:"level"`
 	RingSize int    `json:"ringSize"`
@@ -48,8 +55,9 @@ type SourceConfig struct {
 	InjectMode string `json:"injectMode,omitempty"`
 	// SessionAddr is the TCP listener an external injector (Linux LD_PRELOAD
 	// bridge) connects to; used with injectMode "external".
-	SessionAddr  string `json:"sessionAddr,omitempty"`
-	UISendScript string `json:"uiSendScript,omitempty"`
+	SessionAddr  string          `json:"sessionAddr,omitempty"`
+	UISendScript string          `json:"uiSendScript,omitempty"`
+	HookGuard    HookGuardConfig `json:"hookGuard,omitempty"`
 }
 
 type IdentityConfig struct {

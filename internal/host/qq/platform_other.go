@@ -3,7 +3,7 @@
 package qq
 
 import (
-	"fmt"
+	"errors"
 	"time"
 
 	"obrt/internal/session"
@@ -16,32 +16,47 @@ type Process struct {
 	Exe       string
 }
 
+var errUnsupported = errors.New("qq: host injection is only implemented on windows")
+
+// ProcessName is unsupported on this platform.
+func ProcessName() string { return "qq" }
+
+// SpawnAndInject is unsupported on this platform.
+func SpawnAndInject(string, string) (uint32, error) {
+	return 0, errUnsupported
+}
+
 // FindProcesses is unsupported on this platform.
 func FindProcesses(string) ([]Process, error) {
-	return nil, fmt.Errorf("qq: host injection is only implemented on windows")
+	return nil, errUnsupported
 }
 
 // Inject is unsupported on this platform.
 func Inject(uint32, string) error {
-	return fmt.Errorf("qq: host injection is only implemented on windows")
+	return errUnsupported
 }
 
 // DialPipe is unsupported on this platform.
 func DialPipe(string, int) (session.Conn, error) {
-	return nil, fmt.Errorf("qq: named pipes are only implemented on windows")
+	return nil, errUnsupported
+}
+
+// DialTrustedPipe mirrors the Windows function so shared Go code compiles.
+func DialTrustedPipe(string, int) (session.Conn, error) {
+	return DialPipe("", 0)
 }
 
 // ResolveQQPath is unsupported on this platform.
 func ResolveQQPath(...string) (string, error) {
-	return "", fmt.Errorf("qq: host injection is only implemented on windows")
+	return "", errUnsupported
 }
 
 // MainProcess is unsupported on this platform.
 func MainProcess(string) (Process, error) {
-	return Process{}, fmt.Errorf("qq: host injection is only implemented on windows")
+	return Process{}, errUnsupported
 }
 
 // EnsureRunning is unsupported on this platform.
 func EnsureRunning(string, time.Duration) (Process, error) {
-	return Process{}, fmt.Errorf("qq: host injection is only implemented on windows")
+	return Process{}, errUnsupported
 }

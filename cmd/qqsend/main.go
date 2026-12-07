@@ -24,6 +24,7 @@ func main() {
 	pid := flag.Int("pid", 0, "QQ pid (0 = auto-detect)")
 	self := flag.String("self", "0", "this account number, for self_id")
 	timeout := flag.Duration("timeout", 25*time.Second, "how long to wait for QQ")
+	trustPipe := flag.Bool("trust-pipe", false, "explicitly allow the predictable breezeflow24 pipe")
 	flag.Parse()
 
 	if *chat != qq.ChatPrivate && *chat != qq.ChatGroup {
@@ -31,9 +32,14 @@ func main() {
 		os.Exit(2)
 	}
 	if *peer == "" || *text == "" {
-		fmt.Fprintln(os.Stderr, `usage: qqsend -chat 2 -peer 10003 -text "hello"`)
+		fmt.Fprintln(os.Stderr, `usage: qqsend -trust-pipe -chat 2 -peer 10003 -text "hello"`)
 		os.Exit(2)
 	}
+	if !*trustPipe {
+		fmt.Fprintln(os.Stderr, "qqsend: -trust-pipe is required to allow the predictable local hook pipe")
+		os.Exit(2)
+	}
+	qq.ConfigureHookGuard(qq.HookGuardConfig{AllowPredictablePipe: true, PipeNamePattern: "breezeflow24"})
 
 	selfID, _ := strconv.ParseInt(*self, 10, 64)
 

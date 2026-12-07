@@ -36,6 +36,12 @@
         "processName": "QQ.exe",
         "dllPath": "bin\\winmm.dll",
         "pipeName": "breezeflow24",
+        "hookGuard": {
+          "allowPredictablePipe": true,
+          "pipeNamePattern": "breezeflow24",
+          "allowNJS": true,
+          "sharedSecretPath": ""
+        },
         "maxFrameBytes": 1048576
       },
       "onebot": {

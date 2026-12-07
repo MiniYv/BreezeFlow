@@ -16,6 +16,7 @@ func main() {
 		DLLPath:     `build\breezeflow_nocrt.dll`,
 		PipeName:    "breezeflow24",
 		PID:         36472,
+		HookGuard:   &qq.HookGuardConfig{AllowPredictablePipe: true, PipeNamePattern: "breezeflow24"},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
