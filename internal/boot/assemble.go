@@ -189,6 +189,14 @@ func Assemble(opts Options) (*App, error) {
 func (a *App) Start(ctx context.Context) error {
 	cfgs := make([]manager.Config, 0, len(a.Cfg.Instances))
 	for _, inst := range a.Cfg.Instances {
+		if inst.Source.Kind == "qq" {
+			qq.ConfigureHookGuard(qq.HookGuardConfig{
+				AllowPredictablePipe: inst.Source.HookGuard.AllowPredictablePipe,
+				PipeNamePattern:      inst.Source.HookGuard.PipeNamePattern,
+				AllowNJS:             inst.Source.HookGuard.AllowNJS,
+				SharedSecretPath:     inst.Source.HookGuard.SharedSecretPath,
+			})
+		}
 		cfgs = append(cfgs, manager.Config{
 			ID:      inst.ID,
 			Enabled: inst.Enabled,
@@ -197,6 +205,12 @@ func (a *App) Start(ctx context.Context) error {
 				ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
 				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
 				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
+				HookGuard: manager.HookGuardConfig{
+					AllowPredictablePipe: inst.Source.HookGuard.AllowPredictablePipe,
+					PipeNamePattern:      inst.Source.HookGuard.PipeNamePattern,
+					AllowNJS:             inst.Source.HookGuard.AllowNJS,
+					SharedSecretPath:     inst.Source.HookGuard.SharedSecretPath,
+				},
 			},
 			UIN:      inst.Identity.UIN,
 			QRPage:   a.QRPage,

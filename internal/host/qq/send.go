@@ -191,6 +191,9 @@ func ConnectService(pid uint32) (*Service, error) {
 	return NewService(rpc), nil
 }
 
+// RPC exposes the channel so the manager can attach a njs audit logger.
+func (s *Service) RPC() *RPC { return s.rpc }
+
 // Close detaches.
 func (s *Service) Close() error { return s.rpc.Close() }
 

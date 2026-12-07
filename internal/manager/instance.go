@@ -44,6 +44,14 @@ type SourceConfig struct {
 	InjectMode  string
 	SessionAddr string
 	PID         uint32
+	HookGuard   HookGuardConfig
+}
+
+type HookGuardConfig struct {
+	AllowPredictablePipe bool
+	PipeNamePattern      string
+	AllowNJS             bool
+	SharedSecretPath     string
 }
 
 type HTTPConfig struct {

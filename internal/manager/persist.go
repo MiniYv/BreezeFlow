@@ -225,6 +225,17 @@ func applyInstanceConfig(obj map[string]any, cfg Config) {
 	onebot["messageFormat"], onebot["reportSelfMessage"] = cfg.MessageFormat, cfg.ReportSelf
 	onebot["http"] = map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody}
 	onebot["ws"] = map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload}
+	source, _ := obj["source"].(map[string]any)
+	if source == nil {
+		source = map[string]any{}
+		obj["source"] = source
+	}
+	source["hookGuard"] = map[string]any{
+		"allowPredictablePipe": cfg.HookGuard.AllowPredictablePipe,
+		"pipeNamePattern":      cfg.HookGuard.PipeNamePattern,
+		"allowNJS":             cfg.HookGuard.AllowNJS,
+		"sharedSecretPath":     cfg.HookGuard.SharedSecretPath,
+	}
 }
 
 func instanceConfigMap(cfg Config) map[string]any {
@@ -237,6 +248,12 @@ func instanceConfigMap(cfg Config) map[string]any {
 			"qqPath": cfg.Source.QQPath, "pid": cfg.Source.PID, "autoInject": cfg.Source.AutoInject,
 			"injectMode": cfg.Source.InjectMode, "sessionAddr": cfg.Source.SessionAddr,
 			"uiSendScript": cfg.UISendScript,
+			"hookGuard": map[string]any{
+				"allowPredictablePipe": cfg.HookGuard.AllowPredictablePipe,
+				"pipeNamePattern":      cfg.HookGuard.PipeNamePattern,
+				"allowNJS":             cfg.HookGuard.AllowNJS,
+				"sharedSecretPath":     cfg.HookGuard.SharedSecretPath,
+			},
 		},
 		"onebot": map[string]any{
 			"http":    map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody},

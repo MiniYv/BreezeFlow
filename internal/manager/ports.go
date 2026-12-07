@@ -51,6 +51,12 @@ func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
 			ProcessName: cfg.ProcessName, DLLPath: cfg.DLLPath, PipeName: cfg.PipeName,
 			QQPath: cfg.QQPath, PID: cfg.PID, MaxFrameBytes: max, Log: log,
 			InjectMode: cfg.InjectMode, SessionAddr: cfg.SessionAddr,
+			HookGuard: &qq.HookGuardConfig{
+				AllowPredictablePipe: cfg.HookGuard.AllowPredictablePipe,
+				PipeNamePattern:      cfg.HookGuard.PipeNamePattern,
+				AllowNJS:             cfg.HookGuard.AllowNJS,
+				SharedSecretPath:     cfg.HookGuard.SharedSecretPath,
+			},
 		}), nil
 	case "fake":
 		return session.NewFake(), nil
@@ -342,6 +348,9 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 	// client, so a second connection would be refused outright.
 	l.svc = qq.NewService(qq.NewRPCFromRoundTripper(r, 0))
 	l.svc.SetLogger(l.log)
+	if audit := l.svc.RPC(); audit != nil {
+		audit.SetAuditLogger(l.log)
+	}
 	l.mu.Unlock()
 
 	// Give the reader a uid-to-number lookup so a private event carries a real

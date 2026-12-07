@@ -10,6 +10,12 @@ hook DLL 在 QQ 主进程内捕获内部消息/事件，通过 Windows named pip
 
 - 帧头：4 字节大端长度，后接 UTF-8 JSON。
 - 连接后服务端先发 `hello`；客户端发 `command`，服务端回 `ack`。
+hook 管道名固定为 `breezeflow24.<QQ pid>`，因此 Go 端必须显式配置
+`source.hookGuard.allowPredictablePipe` 才会连接，并在连接前校验管道服务端
+的 owner 为当前用户或 SYSTEM。默认拒绝 `njs`；只有配置
+`source.hookGuard.allowNJS=true` 后，网桥安装与登录探测才能向 QQ 进程内发送
+JavaScript。共用的 `sharedSecretPath` 目前仅做文件权限检查，尚未在预编译 DLL
+中实现握手，不能当成对端认证。
 
 ### hello
 

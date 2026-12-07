@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"obrt/internal/obs"
 	"obrt/internal/session"
 )
 
@@ -30,6 +31,10 @@ type RPC struct {
 	rt  RoundTripper
 	pid uint32
 	seq int64
+	// guard carries the explicit authorization for pipe access and njs.
+	guard *HookGuardConfig
+	// log receives an audit line for every authorized njs dispatch.
+	log *obs.Logger
 }
 
 // RPCResult is what a snippet reports back.
@@ -44,7 +49,12 @@ func ConnectRPC(pid uint32) (*RPC, error) {
 	if err := EnsurePaths(); err != nil {
 		return nil, err
 	}
-	conn, err := DialPipe(fmt.Sprintf("breezeflow24.%d", pid), 1<<20)
+	pipeName := fmt.Sprintf("%s.%d", DefaultPipeName, pid)
+	guard := currentHookGuard()
+	if err := guard.AuthorizePipe(pipeName); err != nil {
+		return nil, err
+	}
+	conn, err := DialTrustedPipe(pipeName, 1<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +62,7 @@ func ConnectRPC(pid uint32) (*RPC, error) {
 		conn.Close()
 		return nil, fmt.Errorf("hello: %w", err)
 	}
-	return &RPC{rt: connRT{conn}, pid: pid}, nil
+	return &RPC{rt: connRT{conn}, pid: pid, guard: guard}, nil
 }
 
 // connRT adapts a plain connection to RoundTripper.
@@ -72,13 +82,13 @@ func ConnRoundTripper(conn session.Conn) RoundTripper { return connRT{conn} }
 // NewRPCFromRoundTripper shares a pipe the caller is already using.
 func NewRPCFromRoundTripper(rt RoundTripper, pid uint32) *RPC {
 	_ = EnsurePaths()
-	return &RPC{rt: rt, pid: pid}
+	return &RPC{rt: rt, pid: pid, guard: currentHookGuard()}
 }
 
 // NewRPCFromConn wraps a connection the caller already owns.
 //
 func NewRPCFromConn(conn session.Conn, pid uint32) *RPC {
-	return &RPC{rt: connRT{conn}, pid: pid}
+	return &RPC{rt: connRT{conn}, pid: pid, guard: currentHookGuard()}
 }
 
 // Close detaches. A shared RoundTripper is owned by its caller, so this only
@@ -99,8 +109,13 @@ func (r *RPC) PID() uint32 { return r.pid }
 // result file on this client (no microtask checkpoint inside run_script), so
 // waiting for a result would only time out while the queue itself is fine.
 func (r *RPC) SendRaw(code string) error {
+	if err := r.guard.AuthorizeNJS(); err != nil {
+		r.auditNJSDenied("njs", err)
+		return err
+	}
 	r.seq++
 	id := fmt.Sprintf("%d-%d", time.Now().UnixNano(), r.seq)
+	r.auditNJS("njs", id, len(code))
 	frame, err := json.Marshal(map[string]any{
 		"v": 1, "t": "command", "id": "e" + id,
 		"body": map[string]any{"op": "njs", "hex": hex.EncodeToString([]byte(code))},
@@ -121,8 +136,13 @@ func (r *RPC) SendRaw(code string) error {
 // EvalQueued runs a snippet through the DLL's own queue and waits for its
 // result file.
 func (r *RPC) EvalQueued(body string, timeout time.Duration) (json.RawMessage, error) {
+	if err := r.guard.AuthorizeNJS(); err != nil {
+		r.auditNJSDenied("eval", err)
+		return nil, err
+	}
 	r.seq++
 	id := fmt.Sprintf("%d-%d", time.Now().UnixNano(), r.seq)
+	r.auditNJS("eval", id, len(body))
 	// Synchronous wrapper on purpose. napi_run_script runs the source without a
 	// microtask checkpoint, so an async IIFE returns a Promise and everything
 	// after the first await never runs -- including the result write below. That
