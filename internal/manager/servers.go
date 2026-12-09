@@ -36,9 +36,18 @@ func (m *Manager) Servers(instanceID string) ([]ui.ServerView, error) {
 	defer inst.mu.RUnlock()
 	out := make([]ui.ServerView, 0, len(inst.servers))
 	for _, entry := range inst.servers {
-		out = append(out, ui.ServerView{
-			ServerSpec: entry.spec, Status: entry.status, Detail: entry.detail,
-		})
+		status, detail := entry.status, entry.detail
+		if entry.wsClient != nil {
+			live := entry.wsClient.Status()
+			status, detail = live.Status, live.Detail
+		} else if entry.http != nil {
+			live := entry.http.Status()
+			status, detail = live.Status, live.Detail
+		} else if entry.ws != nil {
+			live := entry.ws.Status()
+			status, detail = live.Status, live.Detail
+		}
+		out = append(out, ui.ServerView{ServerSpec: entry.spec, Status: status, Detail: detail})
 	}
 	return out, nil
 }

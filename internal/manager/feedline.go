@@ -68,6 +68,12 @@ func textOf(ev model.Event) string {
 			parts = append(parts, fmt.Sprintf("[视频 %ds]", el.Duration))
 		case model.ElemFace:
 			parts = append(parts, fmt.Sprintf("[表情 %d]", el.FaceID))
+		case model.ElemForward:
+			label := el.Summary
+			if label == "" {
+				label = "[聊天记录]"
+			}
+			parts = append(parts, label)
 		case model.ElemJSON, model.ElemXML, model.ElemMarkdown:
 			// Cards show their extracted label; no CQ codes, no raw JSON.
 			label := el.Text
@@ -284,7 +290,6 @@ func stamp(level string) string {
 }
 
 var _ = time.Now
-
 
 // peerNickFor returns the cached nickname of a self-send peer, or the bare
 // number when the nickfill worker has not resolved it yet.

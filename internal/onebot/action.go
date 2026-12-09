@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,6 +95,16 @@ func (e *Engine) Lookup(messageID int32) (model.MessageRecord, bool) {
 	return e.lookupMessage(messageID)
 }
 
+func (e *Engine) FetchForward(ctx context.Context, rec model.MessageRecord) ([]map[string]any, error) {
+	h, ok := e.host.(interface {
+		FetchForward(context.Context, model.MessageRecord) ([]map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("forward fetch unsupported by source")
+	}
+	return h.FetchForward(ctx, rec)
+}
+
 // SetMediaURL installs the resolver used by the file-url actions.
 func (e *Engine) SetMediaURL(fn func(path string) (string, bool)) { e.mediaURL = fn }
 
@@ -110,9 +121,81 @@ func (e *Engine) StatusTuple() (online, good bool, uptimeSec int64) {
 	return st.Online, st.Good, st.Time
 }
 
+func (e *Engine) SendForward(ctx context.Context, req model.ForwardRequest) (model.SendResult, error) {
+	if !e.online.Load() {
+		return model.SendResult{}, fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	for i := range req.Nodes {
+		if req.Nodes[i].Custom != nil {
+			continue
+		}
+		id, err := strconv.ParseInt(req.Nodes[i].ID, 10, 32)
+		if err != nil {
+			return model.SendResult{}, fmt.Errorf("forward node %d: invalid runtime message id", i)
+		}
+		rec, ok := e.lookupMessage(int32(id))
+		if !ok || rec.ServerMsgID == "" {
+			return model.SendResult{}, fmt.Errorf("forward node %d: server message id unavailable", i)
+		}
+		req.Nodes[i].ServerMsgID = rec.ServerMsgID
+		var payload map[string]any
+		if len(rec.Payload) > 0 {
+			_ = json.Unmarshal(rec.Payload, &payload)
+		}
+		if sender, ok := payload["sender"].(map[string]any); ok {
+			req.Nodes[i].SenderShowName, _ = sender["nickname"].(string)
+		}
+		if req.Nodes[i].SenderShowName == "" {
+			req.Nodes[i].SenderShowName = strconv.FormatInt(rec.UserID, 10)
+		}
+		req.Nodes[i].SourceMeta = map[string]any{"msgId": rec.ServerMsgID, "msgSeq": rec.Seq, "msgTime": rec.Time, "senderUin": rec.UserID, "senderShowName": req.Nodes[i].SenderShowName}
+		if m, ok := payload["message"]; ok {
+			req.Nodes[i].SourceMeta["message"] = m
+		}
+		if rec.GroupID > 0 {
+			req.Nodes[i].SourceChatType = 2
+			req.Nodes[i].SourcePeer = strconv.FormatInt(rec.GroupID, 10)
+		} else {
+			req.Nodes[i].SourceChatType = 1
+			req.Nodes[i].SourcePeer = strconv.FormatInt(rec.PeerID, 10)
+		}
+	}
+	host, ok := e.host.(interface {
+		SendForward(context.Context, model.ForwardRequest) (model.SendResult, error)
+	})
+	if !ok {
+		return model.SendResult{}, fmt.Errorf("forward nodes are unsupported by this source")
+	}
+	res, err := host.SendForward(ctx, req)
+	if err != nil {
+		return model.SendResult{}, err
+	}
+	if res.ServerMsgID != "" && res.Seq > 0 {
+		e.rememberForward(req, res)
+	}
+	return res, nil
+}
+
 func (e *Engine) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {
 	if !e.online.Load() {
 		return model.SendResult{}, fmt.Errorf("%w: %v", model.ErrOffline, "no active session")
+	}
+	for _, el := range req.Elements {
+		if el.Type != model.ElemForward {
+			continue
+		}
+		if len(req.Elements) != 1 || req.TempGroupID != 0 {
+			return model.SendResult{}, fmt.Errorf("a forward segment must be sent alone to a group or friend conversation")
+		}
+		rec, ok := e.LookupForward(el.FileID)
+		if !ok {
+			return model.SendResult{}, fmt.Errorf("forward source not found: %s", el.FileID)
+		}
+		if rec.GroupID <= 0 && rec.PeerID <= 0 {
+			return model.SendResult{}, fmt.Errorf("forward source conversation unavailable")
+		}
+		return e.SendForward(ctx, model.ForwardRequest{GroupID: req.GroupID, PeerID: req.PeerID,
+			Nodes: []model.ForwardNode{{ID: strconv.FormatInt(int64(rec.MessageID), 10)}}})
 	}
 	res, err := e.host.Send(ctx, req)
 	if err != nil {
@@ -271,8 +354,8 @@ func (e *Engine) History(ctx context.Context, groupID int64, count int) ([]map[s
 	}
 	out := make([]map[string]any, 0, len(evs))
 	for _, ev := range evs {
-		payload, perr := e.project(ev)
-		if perr != nil {
+		payload, perr := e.projectWithSelf(ev, e.cfg.MessageFormat, true)
+		if perr != nil || payload == nil {
 			continue
 		}
 		e.rememberMessage(ev, payload)
@@ -299,10 +382,15 @@ func (e *Engine) project(ev model.Event) (map[string]any, error) {
 
 // projectWith renders one event for a specific consumer style.
 func (e *Engine) projectWith(ev model.Event, format string) (map[string]any, error) {
+	return e.projectWithSelf(ev, format, e.cfg.ReportSelfMessage)
+}
+
+// History includes both directions without changing live self-message reporting.
+func (e *Engine) projectWithSelf(ev model.Event, format string, reportSelf bool) (map[string]any, error) {
 	if format != "string" {
 		format = "array"
 	}
-	p := convert.New(e.SelfID(), format, e.cfg.ReportSelfMessage)
+	p := convert.New(e.SelfID(), format, reportSelf)
 	// Reply ids must match the stored record; the store decides the namespace.
 	p.SetReplyLookup(func(id int32) bool {
 		_, ok := e.lookupMessage(id)
@@ -367,8 +455,8 @@ func (e *Engine) PrivateHistory(ctx context.Context, userID int64, count int) ([
 	}
 	out := make([]map[string]any, 0, len(evs))
 	for _, ev := range evs {
-		payload, perr := e.project(ev)
-		if perr != nil {
+		payload, perr := e.projectWithSelf(ev, e.cfg.MessageFormat, true)
+		if perr != nil || payload == nil {
 			continue
 		}
 		e.rememberMessage(ev, payload)

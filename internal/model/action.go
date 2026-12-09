@@ -69,8 +69,10 @@ type SendRequest struct {
 func (s SendRequest) IsGroup() bool { return s.GroupID > 0 }
 
 type SendResult struct {
-	MessageID int32
-	Seq       int64
+	MessageID    int32
+	Seq          int64
+	ServerMsgID  string
+	ForwardResid string
 }
 
 type DeleteRequest struct {
@@ -132,12 +134,13 @@ type Group struct {
 }
 
 type MessageRecord struct {
-	MessageID int32           `json:"message_id"`
-	Namespace string          `json:"namespace"`
-	GroupID   int64           `json:"group_id"`
-	PeerID    int64           `json:"peer_id"`
-	UserID    int64           `json:"user_id"`
-	Seq       int64           `json:"seq"`
-	Time      int64           `json:"time"`
-	Payload   json.RawMessage `json:"payload"`
+	MessageID   int32           `json:"message_id"`
+	Namespace   string          `json:"namespace"`
+	GroupID     int64           `json:"group_id"`
+	PeerID      int64           `json:"peer_id"`
+	UserID      int64           `json:"user_id"`
+	Seq         int64           `json:"seq"`
+	ServerMsgID string          `json:"server_msg_id,omitempty"`
+	Time        int64           `json:"time"`
+	Payload     json.RawMessage `json:"payload"`
 }

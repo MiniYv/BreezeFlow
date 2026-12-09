@@ -41,8 +41,10 @@ func Open(path string) (*Bolt, error) {
 		if _, e := tx.CreateBucketIfNotExists(bucketMessages); e != nil {
 			return e
 		}
-		_, e := tx.CreateBucketIfNotExists(bucketMeta)
-		return e
+		if _, e := tx.CreateBucketIfNotExists(bucketMeta); e != nil {
+			return e
+		}
+		return initForwardIndex(tx)
 	})
 	if err != nil {
 		_ = db.Close()
@@ -68,7 +70,19 @@ func (b *Bolt) PutMessage(rec model.MessageRecord) error {
 		return fmt.Errorf("store: marshal record: %w", err)
 	}
 	return b.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucketMessages).Put(keyOf(rec.MessageID), raw)
+		messages := tx.Bucket(bucketMessages)
+		if previous := messages.Get(keyOf(rec.MessageID)); previous != nil {
+			var old model.MessageRecord
+			if json.Unmarshal(previous, &old) == nil {
+				if err := removeForwardIndex(tx, old); err != nil {
+					return err
+				}
+			}
+		}
+		if err := messages.Put(keyOf(rec.MessageID), raw); err != nil {
+			return err
+		}
+		return addForwardIndex(tx, rec)
 	})
 }
 
@@ -91,8 +105,15 @@ func (b *Bolt) DeleteMessage(id int32) error {
 	return b.db.Update(func(tx *bolt.Tx) error {
 		bk := tx.Bucket(bucketMessages)
 		k := keyOf(id)
-		if bk.Get(k) == nil {
+		raw := bk.Get(k)
+		if raw == nil {
 			return ErrNotFound
+		}
+		var rec model.MessageRecord
+		if json.Unmarshal(raw, &rec) == nil {
+			if err := removeForwardIndex(tx, rec); err != nil {
+				return err
+			}
 		}
 		return bk.Delete(k)
 	})

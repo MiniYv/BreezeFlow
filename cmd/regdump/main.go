@@ -23,6 +23,9 @@ func (stub) HasAction(string) bool          { return true }
 func (stub) Send(context.Context, model.SendRequest) (model.SendResult, error) {
 	return model.SendResult{}, nil
 }
+func (stub) SendForward(context.Context, model.ForwardRequest) (model.SendResult, error) {
+	return model.SendResult{}, fmt.Errorf("forward nodes unsupported in regdump")
+}
 func (stub) Delete(context.Context, model.DeleteRequest) error { return nil }
 func (stub) Poke(context.Context, model.PokeRequest) error     { return nil }
 func (stub) Like(context.Context, model.LikeRequest) (model.LikeResult, error) {
@@ -48,7 +51,10 @@ func (stub) SetGroupAdmin(context.Context, int64, int64, bool) error        { re
 func (stub) LeaveGroup(context.Context, int64, bool) error                  { return nil }
 func (stub) HandleGroupRequest(context.Context, string, bool, string) error { return nil }
 
-func (stub) Lookup(int32) (model.MessageRecord, bool)                  { return model.MessageRecord{}, false }
+func (stub) Lookup(int32) (model.MessageRecord, bool) { return model.MessageRecord{}, false }
+func (stub) FetchForward(context.Context, model.MessageRecord) ([]map[string]any, error) {
+	return nil, nil
+}
 func (stub) SetMemberCard(context.Context, int64, int64, string) error { return nil }
 func (stub) History(context.Context, int64, int) ([]map[string]any, error) {
 	return nil, nil

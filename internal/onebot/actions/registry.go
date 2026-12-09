@@ -15,6 +15,7 @@ type Deps interface {
 	Identity() (uin int64, nickname string)
 	Runtime() (online, good bool, uptimeSec int64)
 	Send(ctx context.Context, req model.SendRequest) (model.SendResult, error)
+	SendForward(ctx context.Context, req model.ForwardRequest) (model.SendResult, error)
 	Delete(ctx context.Context, req model.DeleteRequest) error
 	Poke(ctx context.Context, req model.PokeRequest) error
 	Like(ctx context.Context, req model.LikeRequest) (model.LikeResult, error)
@@ -37,6 +38,7 @@ type Deps interface {
 	// PrivateHistory reads one private conversation's recent messages.
 	PrivateHistory(ctx context.Context, userID int64, count int) ([]map[string]any, error)
 	Lookup(messageID int32) (model.MessageRecord, bool)
+	FetchForward(ctx context.Context, rec model.MessageRecord) ([]map[string]any, error)
 	// MediaURL turns a file reference into an http address a consumer fetches.
 	MediaURL(path string) (string, bool)
 	MessageFormat() string
@@ -80,6 +82,7 @@ func Build(deps Deps) *Registry {
 	r := &Registry{byName: make(map[string]Entry), deps: deps}
 	r.addAll(infoActions(deps))
 	r.addAll(messageActions(deps))
+	r.addAll(forwardActions(deps))
 	r.addAll(userActions(deps))
 	r.addAll(contactActions(deps))
 	r.addAll(groupActions(deps))
@@ -149,6 +152,7 @@ func (r *Registry) Docs() []Doc { return r.docs }
 var standardOneBot = map[string]bool{
 	"send_private_msg": true, "send_group_msg": true, "send_msg": true,
 	"delete_msg": true, "get_msg": true, "get_forward_msg": true,
+	"send_group_forward_msg": true, "send_private_forward_msg": true,
 	"send_like":               true,
 	"set_group_kick":          true,
 	"set_group_ban":           true,

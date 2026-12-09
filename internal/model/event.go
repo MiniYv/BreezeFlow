@@ -70,6 +70,7 @@ type Event struct {
 	Role string
 
 	Seq              int64
+	ServerMsgID      string
 	NTSeq            int64
 	ClientSeq        int64
 	SeqAuthoritative bool

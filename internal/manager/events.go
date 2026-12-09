@@ -27,8 +27,8 @@ type ntElement struct {
 	ElementID   string `json:"elementId"`
 	Text        *struct {
 		Content string `json:"content"`
-		// QQ encodes an @ inside a text element: atType 1 is a person, 2 is
-		// everyone, and the target id rides in atUid (uin) and atNtUid (uid).
+		// QQ encodes an @ inside a text element: atType 1 is everyone, 2 is a
+		// person, and the target id rides in atUid (uin) and atNtUid (uid).
 		// Without these the mention collapses to its "@name" caption.
 		AtType  int    `json:"atType"`
 		AtUid   string `json:"atUid"`
@@ -69,6 +69,12 @@ type ntElement struct {
 	Ark  *struct {
 		BytesData string `json:"bytesData"`
 	} `json:"arkElement"`
+	MultiForward *struct {
+		XMLContent string `json:"xmlContent"`
+		ResID      string `json:"resId"`
+		FileName   string `json:"fileName"`
+	} `json:"multiForwardMsgElement"`
+	StructLongMsg json.RawMessage `json:"structLongMsgElement"`
 	// Reply carries the quoted message; QQ uses elementType 7 for it.
 	Reply *struct {
 		ReplayMsgSeq        string `json:"replayMsgSeq"`
@@ -114,12 +120,19 @@ type ntGray struct {
 }
 
 // ntMsg is the part of a message record this runtime uses.
+type ntRecord struct {
+	MsgID    string      `json:"msgId"`
+	Elements []ntElement `json:"elements"`
+}
+
 type ntMsg struct {
-	MsgID    string `json:"msgId"`
-	MsgSeq   string `json:"msgSeq"`
-	MsgTime  string `json:"msgTime"`
-	ChatType int    `json:"chatType"`
-	MsgType  int    `json:"msgType"`
+	MsgID      string `json:"msgId"`
+	MsgSeq     string `json:"msgSeq"`
+	MsgTime    string `json:"msgTime"`
+	ChatType   int    `json:"chatType"`
+	MsgType    int    `json:"msgType"`
+	SendType   int    `json:"sendType"`
+	SubMsgType int    `json:"subMsgType"`
 
 	PeerUID   string `json:"peerUid"`
 	PeerUin   string `json:"peerUin"`
@@ -131,6 +144,9 @@ type ntMsg struct {
 	SendMemberName string `json:"sendMemberName"`
 
 	Elements []ntElement `json:"elements"`
+	// Records carries the quoted messages a reply element points at; QQ keeps
+	// their full element payload here, so a quoted forward's resid is recoverable.
+	Records []ntRecord `json:"records"`
 }
 
 func bridgeRetryDelay(failures int) time.Duration {
@@ -489,12 +505,20 @@ func (l *qqLink) project(raw qq.RawEvent, svc *qq.Service, selfUIN int64) []mode
 				break
 			}
 		}
+		ev, ok := l.msgEvent(m, svc, selfUIN)
+		if !ok {
+			continue
+		}
+		for _, el := range ev.Elements {
+			if el.Type == model.ElemForward {
+				seenKey += "|forward:" + el.FileID
+				break
+			}
+		}
 		if !l.firstSeenMsg(seenKey) {
 			continue
 		}
-		if ev, ok := l.msgEvent(m, svc, selfUIN); ok {
-			out = append(out, ev)
-		}
+		out = append(out, ev)
 	}
 	return out
 }
@@ -570,11 +594,12 @@ func collectMessages(v []json.RawMessage, depth int) []ntMsg {
 // msgEvent projects one message record, or the system record attached to it.
 func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event, bool) {
 	ev := model.Event{
-		Time:    qq.MessageTime(parseNumericID(m.MsgTime)),
-		SelfUIN: selfUIN,
-		Seq:     parseNumericID(m.MsgSeq),
-		Nick:    firstNonEmpty(m.SendNickName, m.SendMemberName),
-		Card:    m.SendMemberName,
+		Time:        qq.MessageTime(parseNumericID(m.MsgTime)),
+		SelfUIN:     selfUIN,
+		ServerMsgID: m.MsgID,
+		Seq:         parseNumericID(m.MsgSeq),
+		Nick:        firstNonEmpty(m.SendNickName, m.SendMemberName),
+		Card:        m.SendMemberName,
 	}
 	l.learnConv(m.ChatType, m.PeerUID)
 	// A self-sent echo carries the account's own nickname, and that is the only
@@ -674,6 +699,11 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 				// indexed seq over a stale or cross-record replayMsgSeq.
 				ev.Elements[i].ReplySeq = ref.Seq
 			}
+			// A reply may quote a merged forward: surface the quoted card's resid
+			// so the consumer can expand it instead of seeing a dead id.
+			if resid := forwardResidFromRecords(m.Records, ev.Elements[i].ReplyServerID); resid != "" {
+				ev.Elements = append(ev.Elements, model.Element{Type: model.ElemForward, FileID: resid, Name: "MultiMsg"})
+			}
 		}
 	}
 	if len(ev.Elements) == 0 {
@@ -761,11 +791,27 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 	// The server id of this account's own message is what a recall needs, and
 	// this is the only place that id exists. Every message is indexed the same
 	// way, because a reply may point at anybody's message.
-	l.rememberMsgRef(ev.Seq, m.MsgID, ev.Nick, m.SenderUin, m.SenderUID, ev.Text, ev.Time.Unix(), m.PeerUID, m.ChatType)
+	l.rememberMsgRef(int32(ev.MessageID()), ev.Seq, m.MsgID, ev.Nick, m.SenderUin, m.SenderUID, ev.Text, ev.Time.Unix(), m.PeerUID, m.ChatType)
 	if ev.UserID == selfUIN {
 		l.rememberSent(ev.Seq, m.MsgID, m.PeerUID, m.ChatType, ev.Text)
 	}
 	return ev, true
+}
+
+// forwardResidFromRecords returns the resid of a merged forward quoted by a
+// reply element, read from QQ's per-message records list.
+func forwardResidFromRecords(records []ntRecord, replyServerID string) string {
+	for _, rec := range records {
+		if rec.MsgID != replyServerID {
+			continue
+		}
+		for _, el := range rec.Elements {
+			if e, ok := elementOf(el); ok && e.Type == model.ElemForward && e.FileID != "" {
+				return e.FileID
+			}
+		}
+	}
+	return ""
 }
 
 // elementOf converts one element, keeping anything with recognisable content.
@@ -827,6 +873,34 @@ func elementOf(el ntElement) (model.Element, bool) {
 			FileID: vidPath,
 			Size:   parseNumericID(el.Video.FileSize), Duration: el.Video.Duration,
 			Summary: "[video]"}, true
+	case el.Ark != nil:
+		var card struct {
+			App  string `json:"app"`
+			Meta struct {
+				Detail struct {
+					Resid   string `json:"resid"`
+					Summary string `json:"summary"`
+				} `json:"detail"`
+			} `json:"meta"`
+			Extra string `json:"extra"`
+		}
+		if json.Unmarshal([]byte(el.Ark.BytesData), &card) == nil && card.App == "com.tencent.multimsg" && card.Meta.Detail.Resid != "" {
+			return model.Element{Type: model.ElemForward, FileID: card.Meta.Detail.Resid, Name: "MultiMsg", Text: el.Ark.BytesData, Summary: card.Meta.Detail.Summary}, true
+		}
+		return model.Element{}, false
+	case len(el.StructLongMsg) > 0 && string(el.StructLongMsg) != "null":
+		var raw struct {
+			ResID    string `json:"resId"`
+			FileName string `json:"fileName"`
+		}
+		_ = json.Unmarshal(el.StructLongMsg, &raw)
+		return model.Element{Type: model.ElemForward, FileID: raw.ResID, Name: raw.FileName, Text: string(el.StructLongMsg), Summary: "[聊天记录]"}, true
+	case el.MultiForward != nil:
+		name := el.MultiForward.FileName
+		if name == "" {
+			name = "MultiMsg"
+		}
+		return model.Element{Type: model.ElemForward, FileID: el.MultiForward.ResID, Name: name, Text: el.MultiForward.XMLContent, Summary: "[聊天记录]"}, true
 	case el.File != nil:
 		filePath := el.File.FilePath
 		if filePath != "" && fileMissing(filePath) {

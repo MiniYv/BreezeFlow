@@ -442,27 +442,7 @@ func (s *Service) videoElement(path string, meta *VideoMeta) (map[string]any, er
 	}
 	thumb, thumbBytes, thumbMD5, thumbW, thumbH := videoThumb(mediaPath, hexSum, meta.ThumbPath)
 	el := baseEl(ntVideo)
-	el["videoElement"] = map[string]any{
-		"fileName":    fileName,
-		"filePath":    mediaPath,
-		"videoMd5":    hexSum,
-		"md5HexStr":   hexSum,
-		"fileSize":    strconv.Itoa(size),
-		"fileTime":    meta.DurationMS / 1000,
-		"duration":    meta.DurationMS,
-		"picWidth":    meta.Width,
-		"picHeight":   meta.Height,
-		"thumbPath":   thumb,
-		"thumbSize":   thumbBytes,
-		"thumbMd5":    thumbMD5,
-		"thumbWidth":  thumbW,
-		"thumbHeight": thumbH,
-		"fileFormat":  0,
-		"transStatus": 0,
-		"progress":    0,
-		"fileUuid":    "",
-		"fileSubId":   "",
-	}
+	el["videoElement"] = videoFields(fileName, mediaPath, hexSum, size, meta, thumb, thumbBytes, thumbMD5, thumbW, thumbH)
 	return el, nil
 }
 

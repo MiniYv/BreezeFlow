@@ -127,10 +127,34 @@ func (s *Service) RecentRaw(ctx context.Context, chatType int, peerUID string, c
 		count = 20
 	}
 	var reply struct {
+		Result  int             `json:"result"`
+		ErrMsg  string          `json:"errMsg"`
 		MsgList json.RawMessage `json:"msgList"`
 	}
 	if err := s.Call("recentMsgs", chatType, peerUID, count).Do(ctx, &reply); err != nil {
 		return nil, err
+	}
+	if reply.Result != 0 {
+		return nil, fmt.Errorf("QQ recentMsgs result=%d %s", reply.Result, reply.ErrMsg)
+	}
+	if len(reply.MsgList) == 0 {
+		return []byte("[]"), nil
+	}
+	return reply.MsgList, nil
+}
+
+// FetchMultiMsg reads one merged-forward level by root and parent message id.
+func (s *Service) FetchMultiMsg(ctx context.Context, chatType int, peerUID, rootMsgID, parentMsgID string) ([]byte, error) {
+	var reply struct {
+		Result  int             `json:"result"`
+		ErrMsg  string          `json:"errMsg"`
+		MsgList json.RawMessage `json:"msgList"`
+	}
+	if err := s.Call("fetchMultiMsgRaw", chatType, peerUID, rootMsgID, parentMsgID).Do(ctx, &reply); err != nil {
+		return nil, err
+	}
+	if reply.Result != 0 {
+		return nil, fmt.Errorf("QQ getMultiMsg result=%d %s", reply.Result, reply.ErrMsg)
 	}
 	if len(reply.MsgList) == 0 {
 		return []byte("[]"), nil
@@ -169,6 +193,7 @@ func (s *Service) DownloadMedia(ctx context.Context, msgID string, chatType int,
 	}
 	return nil
 }
+
 // RecallMsg withdraws one of this account's messages.
 //
 // The service needs the message id the server assigned, which the poll reply
@@ -189,6 +214,126 @@ func (s *Service) RecallMsg(peer Peer, msgID string) error {
 	}
 	if res.Result != 0 {
 		return fmt.Errorf("QQ rejected the recall: result=%d %s", res.Result, res.ErrMsg)
+	}
+	return nil
+}
+
+// BuildMultiForwardElements asks QQ to build a forward card from existing server ids.
+func (s *Service) BuildMultiForwardElements(ctx context.Context, src Peer, msgIDs []string) ([]map[string]any, error) {
+	if len(msgIDs) == 0 {
+		return nil, fmt.Errorf("empty forward message ids")
+	}
+	var res struct {
+		Result  int    `json:"result"`
+		ErrMsg  string `json:"errMsg"`
+		RspInfo struct {
+			Elements []map[string]any `json:"elements"`
+		} `json:"rspInfo"`
+	}
+	if err := s.Call("buildMultiForwardMsg", src.ChatType, src.PeerUID, msgIDs).Do(ctx, &res); err != nil {
+		return nil, err
+	}
+	if res.Result != 0 {
+		return nil, fmt.Errorf("QQ rejected forward build: result=%d %s", res.Result, res.ErrMsg)
+	}
+	if len(res.RspInfo.Elements) == 0 {
+		return nil, fmt.Errorf("QQ returned no forward elements")
+	}
+	for _, element := range res.RspInfo.Elements {
+		if ark, ok := element["arkElement"].(map[string]any); ok {
+			var card struct {
+				Meta struct {
+					Detail struct {
+						Resid string `json:"resid"`
+					} `json:"detail"`
+				} `json:"meta"`
+			}
+			if raw, ok := ark["bytesData"].(string); ok && json.Unmarshal([]byte(raw), &card) == nil && card.Meta.Detail.Resid == "" {
+				return nil, fmt.Errorf("QQ forward builder returned preview without uploaded resid")
+			}
+		}
+	}
+	return res.RspInfo.Elements, nil
+}
+
+// ForwardMsg uses QQ's native prepare/forward path.
+func (s *Service) ForwardMsg(ctx context.Context, dst Peer, src Peer, msgIDs []string) error {
+	if len(msgIDs) == 0 {
+		return fmt.Errorf("empty forward message ids")
+	}
+	var prepared struct {
+		Result int    `json:"result"`
+		ErrMsg string `json:"errMsg"`
+	}
+	if err := s.Call("prepareForward", map[string]any{"srcMsgIds": msgIDs, "srcContact": src}).Do(ctx, &prepared); err != nil {
+		return err
+	}
+	if prepared.Result != 0 {
+		return fmt.Errorf("QQ rejected forward prepare: result=%d %s", prepared.Result, prepared.ErrMsg)
+	}
+	var sent struct {
+		Result int    `json:"result"`
+		ErrMsg string `json:"errMsg"`
+	}
+	if err := s.Call("forwardMsg", msgIDs, src, []Peer{dst}, []map[string]any{}).Do(ctx, &sent); err != nil {
+		return err
+	}
+	if sent.Result != 0 {
+		return fmt.Errorf("QQ rejected forward send: result=%d %s", sent.Result, sent.ErrMsg)
+	}
+	return nil
+}
+
+// MultiForwardMsgWithComment lets QQ build and send the complete merged message.
+func (s *Service) MultiForwardMsgWithComment(ctx context.Context, dst Peer, src Peer, msgIDs []string, names []string, metas []map[string]any) error {
+	if len(msgIDs) == 0 || len(msgIDs) != len(names) {
+		return fmt.Errorf("invalid forward message info")
+	}
+	infos := make([]map[string]any, 0, len(msgIDs))
+	if len(metas) != len(msgIDs) {
+		return fmt.Errorf("forward metadata count mismatch")
+	}
+	for i, id := range msgIDs {
+		info := map[string]any{"msgId": id, "senderShowName": names[i]}
+		for k, v := range metas[i] {
+			info[k] = v
+		}
+		infos = append(infos, info)
+	}
+	var res map[string]any
+	if err := s.Call("multiForwardMsgWithComment", []any{infos, src, dst, []map[string]any{}, map[string]any{}}).do(ctx, &res); err != nil {
+		return err
+	}
+	result, ok := res["result"].(float64)
+	if !ok {
+		return fmt.Errorf("QQ forward response has no numeric result")
+	}
+	errMsg, _ := res["errMsg"].(string)
+	if result != 0 {
+		return fmt.Errorf("QQ rejected forward with comment: result=%d %s", int(result), errMsg)
+	}
+	if detail, ok := res["detailErr"]; ok && detail != nil {
+		if m, ok := detail.(map[string]any); ok && len(m) > 0 {
+			return fmt.Errorf("QQ forward detail error: %v", m)
+		}
+	}
+	return nil
+}
+
+// MultiForwardMsg forwards existing QQ server message ids into a destination.
+func (s *Service) MultiForwardMsg(ctx context.Context, dst Peer, src Peer, msgIDs []string) error {
+	if len(msgIDs) == 0 {
+		return fmt.Errorf("empty forward message ids")
+	}
+	var res struct {
+		Result int    `json:"result"`
+		ErrMsg string `json:"errMsg"`
+	}
+	if err := s.Call("multiForwardMsg", dst.ChatType, dst.PeerUID, src.ChatType, src.PeerUID, msgIDs).Do(ctx, &res); err != nil {
+		return err
+	}
+	if res.Result != 0 {
+		return fmt.Errorf("QQ rejected forward: result=%d %s", res.Result, res.ErrMsg)
 	}
 	return nil
 }

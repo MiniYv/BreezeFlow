@@ -38,13 +38,14 @@ func (e *Engine) rememberMessage(ev model.Event, payload map[string]any) {
 	}
 	id := ev.MessageID()
 	rec := model.MessageRecord{
-		MessageID: id,
-		Namespace: ev.MessageNamespace(),
-		GroupID:   ev.GroupID,
-		PeerID:    ev.PeerID,
-		UserID:    ev.UserID,
-		Seq:       ev.CanonicalSeq(),
-		Time:      ev.Time.Unix(),
+		MessageID:   id,
+		Namespace:   ev.MessageNamespace(),
+		GroupID:     ev.GroupID,
+		PeerID:      ev.PeerID,
+		UserID:      ev.UserID,
+		Seq:         ev.CanonicalSeq(),
+		ServerMsgID: ev.ServerMsgID,
+		Time:        ev.Time.Unix(),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -56,6 +57,50 @@ func (e *Engine) rememberMessage(ev model.Event, payload map[string]any) {
 	rec.Payload = raw
 	if err := e.st.PutMessage(rec); err != nil && e.log != nil {
 		e.log.Warnf("remember message %d: %v", id, err)
+	}
+}
+
+func (e *Engine) rememberForward(req model.ForwardRequest, res model.SendResult) {
+	if e.st == nil || res.MessageID == 0 || res.ServerMsgID == "" || res.ForwardResid == "" {
+		return
+	}
+	namespace := model.NSGroup
+	session := req.GroupID
+	payload := map[string]any{
+		"message_id":  res.MessageID,
+		"message_seq": res.Seq,
+		"message":     []any{map[string]any{"type": "forward", "data": map[string]any{"id": res.ForwardResid}}},
+		"raw_message": "[CQ:forward,id=" + res.ForwardResid + "]",
+		"font":        0,
+		"user_id":     e.SelfID(),
+		"time":        nowUnix(),
+	}
+	if req.GroupID > 0 {
+		payload["message_type"] = "group"
+		payload["sub_type"] = "normal"
+		payload["group_id"] = req.GroupID
+		payload["sender"] = map[string]any{"user_id": e.SelfID(), "nickname": e.Login().Nickname, "card": "", "role": "member", "sex": "unknown", "age": 0}
+		payload["anonymous"] = nil
+	} else {
+		namespace = model.NSPrivateSent
+		session = req.PeerID
+		payload["message_type"] = "private"
+		payload["sub_type"] = "friend"
+		payload["target_id"] = req.PeerID
+		payload["sender"] = map[string]any{"user_id": e.SelfID(), "nickname": e.Login().Nickname, "sex": "unknown", "age": 0}
+	}
+	id := model.MessageID(res.Seq, session, namespace)
+	payload["message_id"] = id
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	if err := e.st.PutMessage(model.MessageRecord{
+		MessageID: id, Namespace: namespace, GroupID: req.GroupID, PeerID: req.PeerID,
+		UserID: e.SelfID(), Seq: res.Seq, ServerMsgID: res.ServerMsgID,
+		Time: nowUnix(), Payload: encoded,
+	}); err != nil && e.log != nil {
+		e.log.Warnf("remember forward %d: %v", id, err)
 	}
 }
 

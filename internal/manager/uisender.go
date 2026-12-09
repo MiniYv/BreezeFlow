@@ -24,6 +24,10 @@ func newUISender(script string) *uiSender {
 	return &uiSender{script: script}
 }
 
+func (u *uiSender) SendForward(context.Context, model.ForwardRequest) (model.SendResult, error) {
+	return model.SendResult{}, fmt.Errorf("forward nodes are unsupported by the UI sender")
+}
+
 func (u *uiSender) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {
 	peer := req.PeerID
 	if peer <= 0 && req.GroupID > 0 {

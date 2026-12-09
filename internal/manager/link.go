@@ -144,6 +144,10 @@ func (l *link) newCommandID() string {
 	return fmt.Sprintf("c-%d", n)
 }
 
+func (l *link) SendForward(context.Context, model.ForwardRequest) (model.SendResult, error) {
+	return model.SendResult{}, fmt.Errorf("forward nodes are unsupported by the wire source")
+}
+
 func (l *link) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {
 	id := l.newCommandID()
 	frame, err := protocol.EncodeSend(id, req)

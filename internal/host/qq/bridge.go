@@ -26,7 +26,7 @@ var bridgeJS string
 // BridgeVersion is embedded into bridge.js at install time; the runtime compares
 // it against the live bridge so a rebuilt binary refreshes the script without
 // touching QQ any other way.
-const BridgeVersion = 80
+const BridgeVersion = 146
 
 // BridgePort is where the JS side listens for calls.
 const BridgePort = 30011

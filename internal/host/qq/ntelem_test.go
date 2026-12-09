@@ -73,6 +73,13 @@ func TestBuildReply(t *testing.T) {
 	}
 }
 
+func TestBuildRejectsForwardAsDirectElement(t *testing.T) {
+	s := newBuilderService()
+	if _, err := s.BuildElements([]OutElement{{Type: "forward", File: "src-msg-id"}}, nil); err == nil {
+		t.Fatal("forward must use the QQ multiForwardMsg path, not direct sendMsg elements")
+	}
+}
+
 func TestBuildRejectsUnknown(t *testing.T) {
 	s := newBuilderService()
 	if _, err := s.BuildElements([]OutElement{{Type: "music"}}, nil); err == nil {

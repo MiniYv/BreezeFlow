@@ -16,6 +16,7 @@ import (
 	"obrt/internal/host/qq"
 	"obrt/internal/model"
 	"obrt/internal/obs"
+	"obrt/internal/onebot/msgparse"
 	"obrt/internal/protocol/wire"
 	"obrt/internal/session"
 )
@@ -127,8 +128,9 @@ type qqLink struct {
 	groupSnaps map[int64]*groupSnap
 	// msgRefs maps the server seq of every message seen this session to its id
 	// and sender, which is what a reply element needs.
-	msgRefs     map[int64]msgRef
-	msgRefsByID map[string]int64
+	msgRefs          map[int64]msgRef
+	msgRefsByID      map[string]int64
+	msgRefsByRuntime map[int32]msgRef
 	// cache holds originals by content hash, so a consumer never depends on the
 	// client having finished its own download.
 	cache *mediaCache
@@ -178,7 +180,7 @@ type msgRef struct {
 }
 
 // rememberMsgRef records one message for future reply lookups and recalls.
-func (l *qqLink) rememberMsgRef(seq int64, msgID, senderNick, senderUin, senderUID, text string, unix int64, peerUID string, chat int) {
+func (l *qqLink) rememberMsgRef(runtimeID int32, seq int64, msgID, senderNick, senderUin, senderUID, text string, unix int64, peerUID string, chat int) {
 	if seq == 0 || msgID == "" {
 		return
 	}
@@ -190,6 +192,9 @@ func (l *qqLink) rememberMsgRef(seq int64, msgID, senderNick, senderUin, senderU
 	if l.msgRefsByID == nil {
 		l.msgRefsByID = make(map[string]int64)
 	}
+	if l.msgRefsByRuntime == nil {
+		l.msgRefsByRuntime = make(map[int32]msgRef)
+	}
 	if len(l.msgRefs) > 8192 {
 		l.msgRefs = make(map[int64]msgRef)
 		l.msgRefsByID = make(map[string]int64)
@@ -197,6 +202,9 @@ func (l *qqLink) rememberMsgRef(seq int64, msgID, senderNick, senderUin, senderU
 	ref := msgRef{Seq: seq, MsgID: msgID, SenderNick: senderNick, SenderUin: senderUin, SenderUID: senderUID, Text: text, Time: unix, PeerUID: peerUID, Chat: chat}
 	l.msgRefs[seq] = ref
 	l.msgRefsByID[msgID] = seq
+	if runtimeID != 0 {
+		l.msgRefsByRuntime[runtimeID] = ref
+	}
 }
 
 // newQQLink wires a hook-pipe source to the capture bridge.
@@ -300,7 +308,9 @@ func (l *qqLink) SetIdentitySink(cb func(qqsrc.Identity)) { l.onIdentity = cb }
 func (l *qqLink) SetSelfIdentity(uin int64, nick string) {
 	l.mu.Lock()
 	l.cfgUIN = uin
+	l.selfUIN = uin
 	l.cfgNick = nick
+	l.nick = nick
 	l.mu.Unlock()
 }
 
@@ -308,6 +318,7 @@ func (l *qqLink) SetSelfIdentity(uin int64, nick string) {
 func (l *qqLink) SetSelfUIN(uin int64) {
 	l.mu.Lock()
 	l.cfgUIN = uin
+	l.selfUIN = uin
 	l.mu.Unlock()
 }
 
@@ -500,6 +511,47 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 	return r.Run(emit, ctx.Done())
 }
 
+func forwardSendResult(card qq.ForwardCard, groupID, peerID int64) model.SendResult {
+	session := peerID
+	namespace := model.NSPrivateSent
+	if groupID > 0 {
+		session = groupID
+		namespace = model.NSGroup
+	}
+	return model.SendResult{
+		MessageID: model.MessageID(card.Seq, session, namespace), Seq: card.Seq,
+		ServerMsgID: card.ServerMsgID, ForwardResid: card.Resid,
+	}
+}
+
+func (l *qqLink) forwardExisting(ctx context.Context, chat int, peer string, ids []string) (model.SendResult, error) {
+	l.mu.Lock()
+	svc := l.svc
+	selfUIN := l.selfUIN
+	l.mu.Unlock()
+	if svc == nil {
+		return model.SendResult{}, fmt.Errorf("qq link: pipe not attached")
+	}
+	names := make([]string, len(ids))
+	metas := make([]map[string]any, len(ids))
+	for i, id := range ids {
+		names[i] = id
+		metas[i] = map[string]any{"msgId": id}
+	}
+	dst := qq.Peer{ChatType: chat, PeerUID: peer}
+	card, err := svc.ForwardExisting(ctx, dst, dst, ids, names, metas, selfUIN)
+	if err != nil {
+		return model.SendResult{}, err
+	}
+	groupID, peerID := int64(0), int64(0)
+	if chat == qq.ChatGroup {
+		groupID = parseNumericID(peer)
+	} else {
+		peerID = parseNumericID(peer)
+	}
+	return forwardSendResult(card, groupID, peerID), nil
+}
+
 // Send delivers a message through QQ's message service.
 func reqText(els []model.Element) string {
 	var b strings.Builder
@@ -509,6 +561,215 @@ func reqText(els []model.Element) string {
 		}
 	}
 	return b.String()
+}
+
+func (l *qqLink) FetchForward(ctx context.Context, rec model.MessageRecord) ([]map[string]any, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Payload, &payload); err != nil {
+		return nil, err
+	}
+	var resid string
+	if segs, ok := payload["message"].([]any); ok {
+		for _, v := range segs {
+			if m, ok := v.(map[string]any); ok && m["type"] == "forward" {
+				if d, ok := m["data"].(map[string]any); ok {
+					resid, _ = d["id"].(string)
+				}
+				break
+			}
+		}
+	}
+	if resid == "" {
+		return nil, fmt.Errorf("forward resid missing")
+	}
+	l.mu.Lock()
+	svc := l.svc
+	self := l.selfUIN
+	l.mu.Unlock()
+	if svc == nil {
+		return nil, fmt.Errorf("qq link: pipe not attached")
+	}
+	peer := ""
+	if rec.GroupID > 0 {
+		peer = strconv.FormatInt(rec.GroupID, 10)
+	} else {
+		peer = strconv.FormatInt(rec.PeerID, 10)
+	}
+	root := rec.ServerMsgID
+	if root == "" {
+		return nil, fmt.Errorf("forward server message id missing")
+	}
+	chatType := qq.ChatPrivate
+	if rec.GroupID > 0 {
+		chatType = qq.ChatGroup
+	}
+	if chatType == qq.ChatPrivate {
+		uid, err := svc.ResolveUID(peer)
+		if err != nil {
+			return nil, fmt.Errorf("resolve forward conversation: %w", err)
+		}
+		peer = uid
+	}
+	peers := []string{peer}
+	if chatType == qq.ChatPrivate && self > 0 {
+		if uid := svc.SelfUIDCached(self); uid != "" && uid != peer {
+			peers = append(peers, uid)
+		}
+	}
+	var rows []map[string]any
+	var err error
+	for _, candidate := range peers {
+		var raw []byte
+		raw, err = svc.FetchMultiMsg(ctx, chatType, candidate, root, root)
+		if err != nil {
+			continue
+		}
+		err = json.Unmarshal(raw, &rows)
+		if err == nil && len(rows) > 0 {
+			break
+		}
+		if err == nil {
+			err = fmt.Errorf("QQ returned no merged-forward nodes")
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, m := range rows {
+		node := map[string]any{"type": "node", "data": map[string]any{"user_id": m["senderUin"], "nickname": m["sendNickName"], "content": forwardNodeContent(m)}}
+		out = append(out, node)
+	}
+	_ = self
+	return out, nil
+}
+
+func forwardNodeContent(msg map[string]any) []any {
+	content := make([]any, 0)
+	elems, _ := msg["elements"].([]any)
+	for _, raw := range elems {
+		elem, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		encoded, err := json.Marshal(elem)
+		if err != nil {
+			continue
+		}
+		var native ntElement
+		if err := json.Unmarshal(encoded, &native); err != nil {
+			continue
+		}
+		parsed, ok := elementOf(native)
+		if !ok {
+			continue
+		}
+		for _, segment := range msgparse.ToSegments([]model.Element{parsed}) {
+			content = append(content, segment)
+		}
+	}
+	return content
+}
+
+func (l *qqLink) SendForward(ctx context.Context, req model.ForwardRequest) (model.SendResult, error) {
+	if len(req.Nodes) == 0 {
+		return model.SendResult{}, fmt.Errorf("qq link: empty forward nodes")
+	}
+	chat, peer := qq.ChatPrivate, strconv.FormatInt(req.PeerID, 10)
+	if req.GroupID > 0 {
+		chat, peer = qq.ChatGroup, strconv.FormatInt(req.GroupID, 10)
+	}
+	customCount := 0
+	for _, node := range req.Nodes {
+		if node.Custom != nil {
+			customCount++
+		}
+	}
+	if customCount > 0 {
+		if customCount != len(req.Nodes) {
+			return model.SendResult{}, fmt.Errorf("qq link: custom and existing-id nodes cannot be mixed yet")
+		}
+		stagedNodes := make([]qq.CustomForwardNode, 0, len(req.Nodes))
+		for _, node := range req.Nodes {
+			content := make([]qq.OutElement, 0, len(node.Custom.Content))
+			for _, el := range node.Custom.Content {
+				if el.Type != model.ElemText && el.Type != model.ElemFace && el.Type != model.ElemImage && el.Type != model.ElemFile && el.Type != model.ElemRecord && el.Type != model.ElemVideo {
+					return model.SendResult{}, fmt.Errorf("qq link: unsupported staged forward element %q", el.Type)
+				}
+				content = append(content, qq.OutElement{
+					Type: string(el.Type), Text: el.Text, FaceID: el.FaceID,
+					File: el.FileID, URL: el.URL, Name: el.Name, Summary: el.Summary, Thumb: el.Thumb,
+				})
+			}
+			stagedNodes = append(stagedNodes, qq.CustomForwardNode{
+				UserID: node.Custom.UserID, Nickname: node.Custom.Nickname,
+				Content: content,
+			})
+		}
+		l.mu.Lock()
+		svc := l.svc
+		selfUIN := l.selfUIN
+		l.mu.Unlock()
+		if svc == nil {
+			return model.SendResult{}, fmt.Errorf("qq link: pipe not attached")
+		}
+		card, err := svc.SendCustomForward(ctx, qq.Peer{ChatType: chat, PeerUID: peer}, stagedNodes, selfUIN)
+		if err != nil {
+			return model.SendResult{}, err
+		}
+		return forwardSendResult(card, req.GroupID, req.PeerID), nil
+	}
+	ids := make([]string, 0, len(req.Nodes))
+	var sourceChat int
+	var sourcePeer string
+	for i, node := range req.Nodes {
+		if node.ID == "" {
+			return model.SendResult{}, fmt.Errorf("qq link: forward node %d has no message id", i)
+		}
+		if node.ServerMsgID == "" {
+			return model.SendResult{}, fmt.Errorf("qq link: forward node %d server message id is unavailable", i)
+		}
+		if node.SourceChatType == 0 || node.SourcePeer == "" {
+			return model.SendResult{}, fmt.Errorf("qq link: forward node %d source conversation is unavailable", i)
+		}
+		if sourceChat == 0 {
+			sourceChat, sourcePeer = node.SourceChatType, node.SourcePeer
+		} else if sourceChat != node.SourceChatType || sourcePeer != node.SourcePeer {
+			return model.SendResult{}, fmt.Errorf("qq link: all forward nodes must come from the same conversation")
+		}
+		ids = append(ids, node.ServerMsgID)
+	}
+	l.mu.Lock()
+	svc := l.svc
+	selfUIN := l.selfUIN
+	l.mu.Unlock()
+	if svc == nil {
+		return model.SendResult{}, fmt.Errorf("qq link: pipe not attached")
+	}
+	if sourceChat == 0 || sourcePeer == "" {
+		return model.SendResult{}, fmt.Errorf("qq link: no source conversation for forward nodes")
+	}
+	if req.SourceGroupID > 0 && (sourceChat != qq.ChatGroup || strconv.FormatInt(req.SourceGroupID, 10) != sourcePeer) {
+		return model.SendResult{}, fmt.Errorf("qq link: source group does not match node messages")
+	}
+	if req.SourcePeerID > 0 && (sourceChat != qq.ChatPrivate || strconv.FormatInt(req.SourcePeerID, 10) != sourcePeer) {
+		return model.SendResult{}, fmt.Errorf("qq link: source user does not match node messages")
+	}
+	names := make([]string, 0, len(req.Nodes))
+	metas := make([]map[string]any, 0, len(req.Nodes))
+	for _, node := range req.Nodes {
+		name := node.SenderShowName
+		if name == "" {
+			name = node.ID
+		}
+		names = append(names, name)
+		metas = append(metas, node.SourceMeta)
+	}
+	card, err := svc.ForwardExisting(ctx, qq.Peer{ChatType: chat, PeerUID: peer}, qq.Peer{ChatType: sourceChat, PeerUID: sourcePeer}, ids, names, metas, selfUIN)
+	if err != nil {
+		return model.SendResult{}, err
+	}
+	return forwardSendResult(card, req.GroupID, req.PeerID), nil
 }
 
 func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {
@@ -521,6 +782,23 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 	}
 	if l.log != nil {
 		l.log.Debugf("send entry group=%d peer=%d", req.GroupID, req.PeerID)
+	}
+
+	var forwardIDs []string
+	for _, el := range req.Elements {
+		if el.Type == model.ElemForward && el.FileID != "" {
+			forwardIDs = append(forwardIDs, el.FileID)
+		}
+	}
+	if len(forwardIDs) > 0 {
+		if len(forwardIDs) != len(req.Elements) {
+			return model.SendResult{}, fmt.Errorf("qq link: forward cannot be mixed with other segments")
+		}
+		chat, peer := qq.ChatPrivate, strconv.FormatInt(req.PeerID, 10)
+		if req.GroupID > 0 {
+			chat, peer = qq.ChatGroup, strconv.FormatInt(req.GroupID, 10)
+		}
+		return l.forwardExisting(ctx, chat, peer, forwardIDs)
 	}
 
 	out := make([]qq.OutElement, 0, len(req.Elements))
@@ -604,6 +882,18 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 	// a second pairing that will never come.
 	l.mu.Lock()
 	key := convKey{group: chat, peer: pairUID}
+	if sent.ServerMsgID != "" {
+		l.sentRefs[pending.seq] = sentRef{MsgID: sent.ServerMsgID, PeerUID: pairUID, Chat: chat, Text: pending.text}
+		early := l.earlyEcho[key]
+		for i := len(early) - 1; i >= 0; i-- {
+			if early[i].MsgID == sent.ServerMsgID {
+				early = append(early[:i], early[i+1:]...)
+			}
+		}
+		l.earlyEcho[key] = early
+		l.mu.Unlock()
+		return model.SendResult{MessageID: int32(pending.seq >> 20), Seq: pending.seq}, nil
+	}
 	if early := l.earlyEcho[key]; len(early) > 0 {
 		match := -1
 		for i, ref := range early {

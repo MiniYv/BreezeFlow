@@ -706,29 +706,6 @@ function ser(v) {
       }
       throw new Error('client key unavailable; capabilities=' + observed.join(';').slice(0, 500));
     },
-    qzoneClientKeyDiag: function () {
-      var s = sess();
-      if (!s) return { session: false };
-      var out = { session: true, services: [] };
-      var names = [];
-      try { names = Object.getOwnPropertyNames(Object.getPrototypeOf(s) || s).filter(function (x) { return /^get.*Service$/i.test(x); }).slice(0, 120); } catch (e) {}
-      ['getKernelLoginService', 'getLoginService', 'getCoreService', 'getUserService', 'getUixService', 'getUixServiceV2', 'getKernelTicketService', 'getTicketService', 'getKernelUserService', 'getWiFiPhotoClientService', 'getTipOffService'].forEach(function (x) { if (names.indexOf(x) < 0) names.push(x); });
-      for (var i = 0; i < names.length; i++) {
-        var item = { name: names[i], present: typeof s[names[i]] === 'function' };
-        if (item.present) {
-          try {
-            var svc = s[names[i]]();
-            item.service = !!svc;
-            if (svc) {
-              item.methods = Object.getOwnPropertyNames(Object.getPrototypeOf(svc) || svc).filter(function (x) { return /key|client|login/i.test(x); }).slice(0, 40);
-              item.fields = Object.getOwnPropertyNames(svc).filter(function (x) { return /key|client|login/i.test(x); }).slice(0, 40);
-            }
-          } catch (e) { item.error = String(e).slice(0, 120); }
-        }
-        out.services.push(item);
-      }
-      return out;
-    },
     setQQAvatar: function (path) {
       var s = sess();
       if (!s || typeof s.getProfileService !== 'function') throw new Error('profile service unavailable');
@@ -739,46 +716,6 @@ function ser(v) {
         return { result: 0, response: v || null };
       });
     },
-    profileAvatarMethods: function () {
-      var s = sess();
-      if (!s) throw new Error('session unavailable');
-      var out = { services: {} };
-      var getters = [];
-      try { getters = Object.getOwnPropertyNames(Object.getPrototypeOf(s) || s).filter(function (x) { return /^get.*Service$/i.test(x); }); } catch (e) {}
-      ['getProfileService', 'getAvatarService', 'getKernelAvatarService', 'getFileService', 'getRichMediaService', 'getUploadService', 'getBdhUploadService', 'getBatchUploadService', 'getFileAssistantService', 'getStorageCleanService'].forEach(function (x) { if (getters.indexOf(x) < 0) getters.push(x); });
-      getters.forEach(function (g) {
-        if (typeof s[g] !== 'function') return;
-        try {
-          var p = s[g](); if (!p) { out.services[g] = null; return; }
-          var names = [];
-          for (var k in p) if (typeof p[k] === 'function') names.push(k);
-          for (var cur = p, depth = 0; cur && depth < 3; depth++, cur = Object.getPrototypeOf(cur)) Object.getOwnPropertyNames(cur).forEach(function (n) { if (typeof p[n] === 'function' && names.indexOf(n) < 0) names.push(n); });
-          out.services[g] = names.filter(function (n) { return /avatar|header|portrait|upload|profile|path/i.test(n); }).slice(0, 100);
-        } catch (e) { out.services[g] = 'error:' + String(e).slice(0, 120); }
-      });
-      var p = typeof s.getProfileService === 'function' ? s.getProfileService() : null;
-      if (!p) return out;
-      var names = [];
-      var cur = p;
-      for (var depth = 0; cur && depth < 3; depth++, cur = Object.getPrototypeOf(cur)) {
-        Object.getOwnPropertyNames(cur).forEach(function (n) {
-          if (/avatar|face|header|portrait|modify|set.*(base|profile|info)|upload/i.test(n) && names.indexOf(n) < 0) names.push(n);
-        });
-      }
-      var info = {};
-      names.slice(0, 100).forEach(function (n) { try { info[n] = { arity: typeof p[n] === 'function' ? p[n].length : -1, kind: typeof p[n] }; } catch (e) {} });
-      out.profile = info;
-      out.functionSources = {};
-      ['setHeader', 'modifySelfProfile'].forEach(function (n) { try { if (p && typeof p[n] === 'function') out.functionSources['profile.' + n] = Function.prototype.toString.call(p[n]).slice(0, 1000); } catch (e) {} });
-      ['getRichMediaService', 'getBdhUploadService'].forEach(function (g) {
-        try {
-          var svc = typeof s[g] === 'function' ? s[g]() : null;
-          if (!svc) return;
-          ['onlyUploadFile', 'uploadRMFileWithoutMsg', 'uploadFile'].forEach(function (n) { try { if (typeof svc[n] === 'function') out.functionSources[g + '.' + n] = Function.prototype.toString.call(svc[n]).slice(0, 1000); } catch (e) {} });
-        } catch (e) {}
-      });
-      return out;
-    },
     qzoneCookies: function () {
       var rq = __rq;
       var electron = null;
@@ -788,7 +725,7 @@ function ser(v) {
       var urls = ['https://qzone.qq.com', 'https://user.qzone.qq.com', 'https://h5.qzone.qq.com', 'https://ssl.ptlogin2.qq.com'];
       var stores = [base.defaultSession];
       // QQ NT commonly keeps login cookies in a persistent partition instead
-      // of Electron defaultSession. Probe known partition names and merge only
+      // of Electron defaultSession. Check known partition names and merge only
       // the small credential allowlist needed by Qzone.
       if (typeof base.fromPartition === 'function') {
         ['persist:qq', 'persist:QQ', 'persist:default', 'persist:main', 'persist:login', 'persist:render'].forEach(function (name) {
@@ -840,12 +777,14 @@ function ser(v) {
     sendMsg: function (chatType, peerUid, elements) {
       // "0" is required on cold-started clients: an empty msgId answers result=5
       // (verified both ways), while "0" lets QQ assign the id normally.
-  return msgs().sendMsg('0', peer(chatType, peerUid), elements || [], new Map());
-    },
-    // sendMsgById is the same call with an explicit first argument, used to test
-    // whether the empty-msgId form is what the server rejects.
-    sendMsgById: function (msgId, chatType, peerUid, elements) {
-      return msgs().sendMsg(msgId, peer(chatType, peerUid), elements || [], new Map());
+      var nativeElements = (elements || []).map(function (element) {
+        if (!element.videoElement || !element.videoElement.thumbPath || element.videoElement.thumbPath instanceof Map) return element;
+        var video = Object.assign({}, element.videoElement), paths = new Map();
+        Object.keys(video.thumbPath).forEach(function (key) { paths.set(key, video.thumbPath[key]); });
+        video.thumbPath = paths;
+        return Object.assign({}, element, { videoElement: video });
+      });
+      return msgs().sendMsg('0', peer(chatType, peerUid), nativeElements, new Map());
     },
     mediaPath: function (md5Hex, fileName, elementType, elementSubType) {
       return msgs().getRichMediaFilePathForGuild({
@@ -856,6 +795,25 @@ function ser(v) {
     },
     recallMsg: function (chatType, peerUid, msgIds) {
       return msgs().recallMsg(peer(chatType, peerUid), msgIds);
+    },
+    fetchMultiMsgRaw: function (chatType, peerUid, rootMsgId, parentMsgId) {
+      var m=msgs(); if(!m||typeof m.getMultiMsg!=='function')throw new Error('getMultiMsg unavailable');
+      return m.getMultiMsg(peer(Number(chatType),peerUid),String(rootMsgId),String(parentMsgId||rootMsgId));
+    },
+    multiForwardMsgWithComment: function (args) {
+      var m=msgs();
+      if(!m||typeof m.multiForwardMsgWithComment!=='function')throw new Error('multiForwardMsgWithComment unavailable');
+      var callArgs = (args || []).slice();
+      if (callArgs.length !== 5) throw new Error('multiForwardMsgWithComment requires five native arguments');
+      if (!callArgs[4] || typeof callArgs[4] !== 'object') callArgs[4] = {};
+      if (!(callArgs[4] instanceof Map)) { var extra = new Map(); Object.keys(callArgs[4]).forEach(function(k){ extra.set(k, callArgs[4][k]); }); callArgs[4] = extra; }
+      return m.multiForwardMsgWithComment.apply(m, callArgs);
+    },
+    multiForwardMsg: function (chatType, peerUid, sourceChatType, sourcePeerUid, msgIds) {
+      var m = msgs();
+      var dst = peer(chatType, peerUid), src = peer(sourceChatType, sourcePeerUid);
+      if (typeof m.multiForwardMsg !== 'function') throw new Error('multiForwardMsg unavailable');
+      return m.multiForwardMsg(dst, src, msgIds || []);
     },
     sendPoke: function (chatType, peerUin, targetUin) {
       var isGroup = Number(chatType) === 2;
@@ -878,6 +836,11 @@ function ser(v) {
 
     sendNudge: function (chatType, peerUid, targetUid) {
       return msgs().sendNudge(peer(chatType, peerUid), targetUid, 1);
+    },
+    messageById: function (chatType, peerUid, msgId) {
+      var m = msgs();
+      if (!m || typeof m.getMsgsIncludeSelf !== 'function') throw new Error('getMsgsIncludeSelf unavailable');
+      return m.getMsgsIncludeSelf(peer(chatType, peerUid), String(msgId), 1, false);
     },
     recentMsgs: function (chatType, peerUid, count) {
       var m = msgs();
@@ -1184,105 +1147,6 @@ function ser(v) {
 // path that fills it on Windows does not exist here. Ask the session's own
 // profile store instead, and report the method names so the shape is provable.
         selfInfo: function (uin) { return selfInfoCore(uin); },
-    selfDiag: function () {
-      var out = { ok: false, methods: [], err: '' };
-      try {
-        var sess = globalThis.__bf_sess;
-        if (!sess) { out.err = 'no session'; return out; }
-        var svc = null;
-        var getters = ['getProfileService', 'getCoreService', 'getBuddyService', 'getAccountService'];
-        out.services = [];
-        getters.forEach(function (g) {
-          if (typeof sess[g] !== 'function') return;
-          var v = null;
-          try { v = sess[g](); } catch (e) { out.services.push(g + ':err'); return; }
-          if (!v) { out.services.push(g + ':null'); return; }
-          out.services.push(g + ':obj');
-          var names = [];
-          for (var k in v) { if (typeof v[k] === 'function') names.push(k); }
-          var proto = Object.getPrototypeOf(v);
-          if (proto) { Object.getOwnPropertyNames(proto).forEach(function (n) { if (names.indexOf(n) < 0 && typeof v[n] === 'function') names.push(n); }); }
-          out.methods.push(g + ' => ' + names.slice(0, 40).join(','));
-          if (!svc && v) svc = v;
-        });
-        out.ok = true;
-        // Try the most likely self lookups once, whatever service answered.
-        out.tries = [];
-        getters.forEach(function (g) {
-          if (typeof sess[g] !== 'function') return;
-          var v = null;
-          try { v = sess[g](); } catch (e) { return; }
-          if (!v) return;
-          ['getSelfInfo', 'getSelfInfoForUid', 'getSelfProfile', 'getSelfAccount'].forEach(function (m) {
-            if (typeof v[m] !== 'function') return;
-            try {
-              var r = v[m](globalThis.__bf_selfUin ? String(globalThis.__bf_selfUin) : '');
-              out.tries.push(g + '.' + m + '=' + ser(r).slice(0, 200));
-            } catch (e) {
-              out.tries.push(g + '.' + m + '!err=' + String(e).slice(0, 80));
-            }
-          });
-        });
-      } catch (e) { out.err = String(e).slice(0, 200); }
-      return out;
-    },
-    loginSessions: function () {
-      var out = { ok: false, ids: [], err: '' };
-      try {
-        var path = globalThis.__bf_wrapper_path || globalThis.__bf_major_path;
-        var w = __rq(path);
-        if (!w && globalThis.__bf_major_path) w = __rq(globalThis.__bf_major_path);
-        if (!w) { out.err = 'no wrapper'; return out; }
-        var cls = w.NodeIQQNTWrapperSession;
-        if (!cls) { out.err = 'no NodeIQQNTWrapperSession'; return out; }
-        out.clsKeys = Object.getOwnPropertyNames(cls).slice(0, 20);
-        var f = cls.getSessionIdList;
-        if (typeof f === 'function') {
-          var r = f();
-          if (r && typeof r.then === 'function') {
-            r.then(function (v) {
-              try { LOGIN.sessionIds = ser(v).slice(0, 400); } catch (e) { }
-            }, function (e) {
-              LOGIN.sessionIds = 'err:' + String(e).slice(0, 200);
-            });
-            out.async = true; out.ok = true;
-          } else {
-            out.ids = ser(r).slice(0, 400); out.ok = true;
-          }
-        } else {
-          out.err = 'getSessionIdList missing';
-        }
-        try {
-          if (typeof cls.getSessionIdList === 'function') {
-            var sr = cls.getSessionIdList();
-            if (sr && typeof sr.then === 'function') {
-              sr.then(function (m) {
-                var arr = [];
-                try { if (m && typeof m.forEach === 'function') { m.forEach(function (v, k) { arr.push(String(k)); }); } } catch (e) {}
-                LOGIN.r.sids = arr.join(',');
-              }, function (e) { LOGIN.r.sidsErr = String(e && e.message || e).slice(0, 100); });
-            } else { LOGIN.r.sids = ser(sr).slice(0, 200); }
-          } else { LOGIN.r.sids = 'missing'; }
-        } catch (e) { LOGIN.r.sidsErr = String(e && e.message || e).slice(0, 100); }
-        // Probe each plausible id once so the answer is concrete.
-        var probes = {};
-        ['nt_1', 'nt_2', 'nt_0', '1'].forEach(function (id) {
-          try {
-            var s = cls.getNTWrapperSession ? cls.getNTWrapperSession(id) : null;
-            probes[id] = s ? 'session' : 'null';
-          } catch (e) { probes[id] = 'throw:' + String(e).slice(0, 60); }
-        });
-        out.probes = probes;
-        try {
-          var eng = w.NodeIQQNTWrapperEngine && w.NodeIQQNTWrapperEngine.get && w.NodeIQQNTWrapperEngine.get();
-          if (eng && eng.getSessionIdList) {
-            var er = eng.getSessionIdList();
-            out.engineIds = er && typeof er.then === 'function' ? 'async' : ser(er).slice(0, 300);
-          }
-        } catch (e) { out.engineErr = String(e).slice(0, 120); }
-      } catch (e) { out.err = String(e).slice(0, 200); }
-      return out;
-    },
     loginAbort: function () {
       var svc = loginService();
       var out = { ok: false };
@@ -1325,44 +1189,6 @@ function ser(v) {
       try { var b = pick(svc, ['setRemerberPwd']); if (b) out.remember = b(!!on); } catch (e) { out.rememberErr = String(e).slice(0, 120); }
       return out;
     },
-    loginDiag: function () {
-      var out = { wrapper: '', hasLoginClass: false, loginClassMethods: [], engineMethods: [], tries: LOGIN.tries, status: LOGIN.status };
-      try {
-        var fw = findWrapper(false);
-        out.wrapper = fw.from || 'not.found';
-        var wm = fw.mod;
-        if (wm) {
-          out.hasLoginClass = !!wm.NodeIKernelLoginService;
-          out.exports = Object.getOwnPropertyNames(wm).slice(0, 20);
-          if (wm.NodeIKernelLoginService) out.loginClassMethods = methodNames(wm.NodeIKernelLoginService.prototype, 40);
-          try {
-            var eng = wm.NodeIQQNTWrapperEngine && wm.NodeIQQNTWrapperEngine.get && wm.NodeIQQNTWrapperEngine.get();
-            if (eng) out.engineMethods = methodNames(eng, 40);
-          } catch (e) { }
-        }
-      } catch (e) { out.err = String(e).slice(0, 200); }
-      return out;
-    },
-
-    // addRetest re-registers the message listener: after a client restart the
-    // object installed at bootstrap can stop receiving callbacks even though
-    // addKernelMsgListener still answers 15. Re-adding a fresh object fixes it.
-    addRetest: function () {
-      var svc = msgs();
-      if (!svc || typeof svc.addKernelMsgListener !== 'function') return { re: -2 };
-      var L2 = {};
-      var names = {{listenerNames}};
-      for (var i = 0; i < names.length; i++) {
-        (function (nm) {
-          L2[nm] = function () {
-            try { globalThis.__bf_push(nm, [].slice.call(arguments)); } catch (e) { }
-          };
-        })(names[i]);
-      }
-      var r = svc.addKernelMsgListener(L2);
-      globalThis.__bf_listener = L2;
-      return { re: String(r) };
-    }
   };
 
   globalThis.__bf_call = function (name, args) {

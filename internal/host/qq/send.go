@@ -54,6 +54,8 @@ type Service struct {
 	log *obs.Logger
 	// cacheDirty guards the debounced write of uidCache.
 	cacheDirty bool
+	videoMu    sync.Mutex
+	forwardMu  sync.Mutex
 }
 
 // uidCachePath holds the uin/uid pairs learned so far; paths.go resolves it.
@@ -340,12 +342,13 @@ type sendReply struct {
 
 // Sent describes a message that QQ accepted.
 type Sent struct {
-	Chat      int
-	Peer      string // what the caller passed: a group number or an account
-	PeerUID   string // resolved uid for a private chat, empty for a group
-	Text      string
-	Time      int64
-	MessageID int64
+	Chat        int
+	Peer        string // what the caller passed: a group number or an account
+	PeerUID     string // resolved uid for a private chat, empty for a group
+	Text        string
+	Time        int64
+	MessageID   int64
+	ServerMsgID string
 }
 
 // SendText sends a message to a conversation identified by the value the caller
@@ -432,6 +435,15 @@ func (s *Service) SendElements(ctx context.Context, chatType int, peer string, e
 	}
 	sent.PeerUID = peer
 
+	if containsMedia(elems) {
+		id, err := s.sendMediaConfirmed(ctx, chatType, peer, elems)
+		if err != nil {
+			return nil, err
+		}
+		sent.ServerMsgID = id
+		sent.MessageID = time.Now().UnixNano() / 1000
+		return sent, nil
+	}
 	var reply sendReply
 	if err := s.Call("sendMsg", chatType, peer, elems).Do(ctx, &reply); err != nil {
 		return nil, err

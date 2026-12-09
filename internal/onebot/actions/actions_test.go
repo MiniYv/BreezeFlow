@@ -10,16 +10,17 @@ import (
 )
 
 type fakeDeps struct {
-	sent     []model.SendRequest
-	deleted  []model.DeleteRequest
-	poked    []model.PokeRequest
-	liked    []model.LikeRequest
-	records  map[int32]model.MessageRecord
-	online   bool
-	sendErr  error
-	format   string
-	admin    []groupCall
-	injected []model.Event
+	sent      []model.SendRequest
+	forwarded []model.ForwardRequest
+	deleted   []model.DeleteRequest
+	poked     []model.PokeRequest
+	liked     []model.LikeRequest
+	records   map[int32]model.MessageRecord
+	online    bool
+	sendErr   error
+	format    string
+	admin     []groupCall
+	injected  []model.Event
 }
 
 // groupCall records one group-admin call with every interface argument resolved,
@@ -49,6 +50,11 @@ func (f *fakeDeps) Send(_ context.Context, req model.SendRequest) (model.SendRes
 	}
 	f.sent = append(f.sent, req)
 	return model.SendResult{MessageID: 900 + int32(len(f.sent)), Seq: int64(len(f.sent))}, nil
+}
+
+func (f *fakeDeps) SendForward(_ context.Context, req model.ForwardRequest) (model.SendResult, error) {
+	f.forwarded = append(f.forwarded, req)
+	return model.SendResult{MessageID: 990 + int32(len(f.forwarded))}, nil
 }
 
 func (f *fakeDeps) Delete(_ context.Context, req model.DeleteRequest) error {
@@ -82,6 +88,10 @@ func (f *fakeDeps) GroupMembers(context.Context, int64, bool) ([]model.GroupMemb
 
 func (f *fakeDeps) GroupMember(context.Context, int64, int64, bool) (model.GroupMember, error) {
 	return model.GroupMember{UIN: 10002, Nickname: "bob", Role: "admin"}, nil
+}
+
+func (f *fakeDeps) FetchForward(context.Context, model.MessageRecord) ([]map[string]any, error) {
+	return []map[string]any{}, nil
 }
 
 func (f *fakeDeps) Lookup(id int32) (model.MessageRecord, bool) {
@@ -156,7 +166,7 @@ func (f *fakeDeps) AppVersion() string         { return "test" }
 func (f *fakeDeps) InjectEvent(ev model.Event) { f.injected = append(f.injected, ev) }
 func (f *fakeDeps) HasAction(string) bool      { return true }
 
-func newRegistry(deps *fakeDeps) *Registry { return Build(deps) }
+func newRegistry(deps Deps) *Registry { return Build(deps) }
 
 func call(t *testing.T, r *Registry, action string, params map[string]any) model.ActionResult {
 	t.Helper()

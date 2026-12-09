@@ -318,6 +318,9 @@ func runGetMsg(deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	if b.Failed() {
 		return model.Fail(model.RetBadRequest, "%s", b.Error())
 	}
+	if id != int64(int32(id)) {
+		return model.Fail(model.RetBadRequest, "message_id must be a signed 32-bit runtime message ID")
+	}
 	rec, ok := deps.Lookup(int32(id))
 	if !ok {
 		return model.Fail(model.RetFailed, "message not found: %d", int32(id))

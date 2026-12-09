@@ -192,17 +192,15 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 	// The pipe serves one client. A predecessor that has not finished closing --
 	// a restart, a crash, a killed process -- keeps the only instance busy, so the
 	// dial is retried instead of declaring the session offline.
-	if s.waitPipeReady(ctx, pipeName, 20*time.Second) {
-		if conn, derr := DialPipe(pipeName, s.cfg.MaxFrameBytes); derr == nil {
-			s.mu.Lock()
-			s.pid = pid
-			s.busy = true
-			s.mu.Unlock()
-			if s.cfg.Log != nil {
-				s.cfg.Log.Infof("hook pipe connected after wait pid=%d", pid)
-			}
-			return commitConn(conn), nil
+	if conn := s.waitPipeConn(ctx, pipeName, 20*time.Second); conn != nil {
+		s.mu.Lock()
+		s.pid = pid
+		s.busy = true
+		s.mu.Unlock()
+		if s.cfg.Log != nil {
+			s.cfg.Log.Infof("hook pipe connected after wait pid=%d", pid)
 		}
+		return commitConn(conn), nil
 	}
 
 	// Confirm the target actually lacks our module before injecting:
@@ -237,7 +235,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 				}
 				return commitConn(conn), nil
 			}
-			if time.Now().After(deadline) {
+			if !time.Now().Before(deadline) {
 				return nil, fmt.Errorf("qq: early injection produced no pipe for pid %d: %w", pid, derr)
 			}
 			select {
@@ -260,14 +258,12 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 			s.mu.Unlock()
 			return commitConn(conn), nil
 		}
-		if s.waitPipeReady(ctx, pipeName, 2*time.Second) {
-			if conn, derr := DialPipe(pipeName, s.cfg.MaxFrameBytes); derr == nil {
-				s.mu.Lock()
-				s.pid = pid
-				s.busy = true
-				s.mu.Unlock()
-				return commitConn(conn), nil
-			}
+		if conn := s.waitPipeConn(ctx, pipeName, 2*time.Second); conn != nil {
+			s.mu.Lock()
+			s.pid = pid
+			s.busy = true
+			s.mu.Unlock()
+			return commitConn(conn), nil
 		}
 		return nil, fmt.Errorf("%s: hook pipe for pid %d appeared but could not be reconnected", ReasonConflict, pid)
 	}
@@ -305,7 +301,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 			tr.Addf("pipe %s answered after %s", pipeName, time.Since(pipeStart).Round(time.Millisecond))
 			return commitConn(conn), nil
 		}
-		if time.Now().After(deadline) {
+		if !time.Now().Before(deadline) {
 			tr.Addf("pipe %s never answered in %s, last error: %v", pipeName, s.cfg.AttachTimeout, derr)
 			dumpAndLogPID(tr, s.cfg.Log, ReasonPipeMissing, pid)
 			return nil, fmt.Errorf("%s: qq: hook pipe never appeared for pid %d: %w", ReasonPipeMissing, pid, derr)
@@ -335,20 +331,28 @@ func (s *Source) ownerWithPipe() uint32 {
 	return 0
 }
 
-// waitPipeReady retries the dial for up to d; true when the pipe answers.
-func (s *Source) waitPipeReady(ctx context.Context, pipeName string, d time.Duration) bool {
+// Keep the successful connection: closing a probe races the single-client pipe.
+func (s *Source) waitPipeConn(ctx context.Context, pipeName string, d time.Duration) session.Conn {
+	return waitPipeConn(ctx, d, func() (session.Conn, error) {
+		return DialPipe(pipeName, s.cfg.MaxFrameBytes)
+	})
+}
+
+func waitPipeConn(ctx context.Context, d time.Duration, dial func() (session.Conn, error)) session.Conn {
 	deadline := time.Now().Add(d)
 	for {
-		if conn, err := DialPipe(pipeName, s.cfg.MaxFrameBytes); err == nil {
-			conn.Close()
-			return true
+		if ctx.Err() != nil {
+			return nil
 		}
-		if time.Now().After(deadline) {
-			return false
+		if conn, err := dial(); err == nil {
+			return conn
+		}
+		if !time.Now().Before(deadline) {
+			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return nil
 		case <-time.After(300 * time.Millisecond):
 		}
 	}

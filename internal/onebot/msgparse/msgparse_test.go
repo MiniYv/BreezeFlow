@@ -2,11 +2,32 @@ package msgparse
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
 	"obrt/internal/model"
 )
+
+func TestParseAllSupportedCQTypes(t *testing.T) {
+	cq := "a[CQ:at,qq=123][CQ:face,id=14][CQ:reply,id=42][CQ:image,file=a.png][CQ:record,file=a.silk][CQ:video,file=a.mp4][CQ:file,file=a.txt,name=a.txt][CQ:forward,id=f1][CQ:json,data={\"x\":&#44;1}][CQ:xml,data=&lt;x/&gt;][CQ:markdown,content=hello][CQ:mface,emoji_id=e1][CQ:poke]"
+	elems, err := ParseMessage(json.RawMessage(strconv.Quote(cq)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []model.ElementType{model.ElemText, model.ElemAt, model.ElemFace, model.ElemReply, model.ElemImage, model.ElemRecord, model.ElemVideo, model.ElemFile, model.ElemForward, model.ElemJSON, model.ElemXML, model.ElemMarkdown, model.ElemMface, model.ElemPoke}
+	if len(elems) != len(want) {
+		t.Fatalf("got %d elements, want %d: %+v", len(elems), len(want), elems)
+	}
+	for i, typ := range want {
+		if elems[i].Type != typ {
+			t.Fatalf("element %d type=%q want %q", i, elems[i].Type, typ)
+		}
+	}
+	if elems[9].Text != `{"x":,1}` || elems[10].Text != "&lt;x/&gt;" {
+		t.Fatalf("escaped card payloads were not restored: %+v", elems[9:11])
+	}
+}
 
 func TestParseStringMessage(t *testing.T) {
 	elems, err := ParseMessage(json.RawMessage(`"hello world"`), false)

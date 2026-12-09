@@ -63,8 +63,7 @@ func (l *qqLink) History(ctx context.Context, groupID int64, count int) ([]model
 	return out, nil
 }
 
-// HistoryPrivate mirrors History for one private conversation. QQ keeps the same
-// per-talk store, so the peer uid is the account number.
+// HistoryPrivate addresses the native conversation by UID.
 func (l *qqLink) HistoryPrivate(ctx context.Context, userID int64, count int) ([]model.Event, error) {
 	l.mu.Lock()
 	svc := l.svc
@@ -79,7 +78,11 @@ func (l *qqLink) HistoryPrivate(ctx context.Context, userID int64, count int) ([
 	if count > historyMaxPages {
 		count = historyMaxPages
 	}
-	raw, err := svc.RecentRaw(ctx, qq.ChatPrivate, strconv.FormatInt(userID, 10), count)
+	peerUID, err := svc.ResolveUID(strconv.FormatInt(userID, 10))
+	if err != nil {
+		return nil, fmt.Errorf("resolve private history peer: %w", err)
+	}
+	raw, err := svc.RecentRaw(ctx, qq.ChatPrivate, peerUID, count)
 	if err != nil {
 		return nil, err
 	}
@@ -101,4 +104,3 @@ func (l *qqLink) HistoryPrivate(ctx context.Context, userID int64, count int) ([
 	}
 	return out, nil
 }
-

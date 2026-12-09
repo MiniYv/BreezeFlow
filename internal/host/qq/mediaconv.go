@@ -98,6 +98,34 @@ func audioToSilk(ctx context.Context, src string) (string, int64, error) {
 	}
 	defer f.Close()
 
+	var header [10]byte
+	n, _ := f.Read(header[:])
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", 0, err
+	}
+	if bytes.HasPrefix(header[:n], []byte(silkHeaderV3)) || bytes.HasPrefix(header[:n], []byte("#!SILK_V3")) {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return "", 0, err
+		}
+		decoded, err := silklib.DecodePCM(data, silklib.DecodeOptions{SampleRateHz: silkRate})
+		if err != nil {
+			return "", 0, fmt.Errorf("validate silk: %w", err)
+		}
+		if len(decoded) == 0 {
+			return "", 0, fmt.Errorf("silk contains no audio samples")
+		}
+		duration := (int64(len(decoded)) + silkRate*2 - 1) / (silkRate * 2)
+		if bytes.HasPrefix(data, []byte(silkHeaderV3)) {
+			return src, duration, nil
+		}
+		path := src + ".tencent.silk"
+		if err := os.WriteFile(path, append([]byte{2}, data...), 0o644); err != nil {
+			return "", 0, err
+		}
+		return path, duration, nil
+	}
+
 	// youthlin/silk.Encode accepts a reader of pcm (16k mono s16le) or wav.
 	// For compressed sources (mp3 etc.) we still need ffmpeg to decode into
 	// pcm first — decoding compressed formats in pure Go is out of scope.
