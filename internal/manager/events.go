@@ -49,9 +49,13 @@ type ntElement struct {
 		TransferStatus int    `json:"transferStatus"`
 	} `json:"picElement"`
 	Ptt *struct {
-		Duration int64  `json:"duration"`
-		FilePath string `json:"filePath"`
-		MD5      string `json:"md5HexStr"`
+		Duration   int64  `json:"duration"`
+		FilePath   string `json:"filePath"`
+		MD5        string `json:"md5HexStr"`
+		FileSize   string `json:"fileSize"`
+		FormatType int64  `json:"formatType"`
+		FileUUID   string `json:"fileUuid"`
+		FileID     int64  `json:"fileId"`
 	} `json:"pttElement"`
 	Video *struct {
 		FileName string `json:"fileName"`
@@ -100,6 +104,7 @@ type ntGray struct {
 	} `json:"jsonGrayTipElement"`
 	XML *struct {
 		BusiID  string `json:"busiId"`
+		TemplID string `json:"templId"`
 		Content string `json:"content"`
 	} `json:"xmlElement"`
 	Group *struct {
@@ -121,8 +126,11 @@ type ntGray struct {
 
 // ntMsg is the part of a message record this runtime uses.
 type ntRecord struct {
-	MsgID    string      `json:"msgId"`
-	Elements []ntElement `json:"elements"`
+	MsgID string `json:"msgId"`
+	// Elements are kept raw: the bridge's serializer collapses deep payloads to
+	// the literal "[deep]", so strict element decoding here would make the whole
+	// message unmarshal fail and drop ordinary replies.
+	Elements []json.RawMessage `json:"elements"`
 }
 
 type ntMsg struct {
@@ -369,30 +377,10 @@ func (l *qqLink) watchEvents(ctx context.Context) {
 		}
 		for _, raw := range events {
 			for _, ev := range l.project(raw, svc, selfUIN) {
-				// Records that carry a group title teach the cache; records that
-				// only carry a group code (member sweeps, gray notices) read it
-				// back, so the feed shows a real name instead of "?".
-				if ev.GroupName != "" {
-					l.learnGroupName(ev.GroupID, ev.GroupName)
-				} else if ev.GroupID > 0 {
-					ev.GroupName = l.groupName(ev.GroupID)
-				}
-
-				// Private lines teach and read the peer-nick cache: incoming records
-				// carry the peer title, self-sent echoes do not (QQ stamps them with
-				// the local profile).
-				if ev.GroupID == 0 {
-					peerKey := strconv.FormatInt(ev.PeerID, 10)
-					if !ev.IsSelfSent() && ev.Nick != "" {
-						l.learnFriendNick(peerKey, ev.Nick)
-					}
-					if ev.IsSelfSent() {
-						if ev.Nick == "" {
-							ev.Nick = l.friendNick(peerKey)
-						}
-						l.queuePeerNick(ev.PeerID)
-					}
-				}
+				// One identity-completion point for every event: group title and
+				// nicknames resolve from the caches synchronously, so a new event
+				// only fills numeric ids and never resolves names itself.
+				l.fillEventIdentity(&ev, svc)
 				key := eventKey(ev)
 				if key != "" {
 					if _, dup := seen[key]; dup {
@@ -477,14 +465,36 @@ func (l *qqLink) project(raw qq.RawEvent, svc *qq.Service, selfUIN int64) []mode
 		return l.groupRequestEvents(payload, svc, selfUIN)
 	}
 
+	// "对方正在输入" is not a message: it is a one-shot typing indicator.
+	if raw.Name == "onInputStatusPush" {
+		if ev, ok := l.inputStatusEvent(payload, svc, selfUIN); ok {
+			return []model.Event{ev}
+		}
+		return nil
+	}
+
+	// Device online/offline rides the same listener; it carries a status record,
+	// not a message, so it must not fall through to the message projector.
+	if strings.HasPrefix(raw.Name, "onUserOnlineStatusChanged") {
+		if ev, ok := l.deviceStatusEvent(payload, svc, selfUIN); ok {
+			return []model.Event{ev}
+		}
+		return nil
+	}
+
+	// Friend requests ride the buddy listener, not the message one; each entry
+	// becomes a friend_request event.
+	if raw.Name == "buddyReqChange" {
+		return l.buddyReqEvents(payload, svc, selfUIN)
+	}
+
 	var out []model.Event
-	// A list-update callback reports that a conversation changed, not that
-	// something arrived: it replays the whole batch. Anything timestamped before
-	// this process started is history, and the client re-sends it whenever the
-	// view refreshes (an image preview is enough to trigger that).
-	replay := isListUpdateCallback(raw.Name)
+	// A startup or reconnect re-delivers the whole history through onRecvMsg and
+	// the list-update callbacks alike; anything timestamped before this process
+	// started is history, so it is dropped regardless of which callback carried
+	// it. This is the single replay guard for the message path.
 	for _, m := range collectMessages(payload, 0) {
-		if replay && l.isReplay(m) {
+		if l.isReplay(m) {
 			if l.log != nil && l.mediaLog != nil {
 				if ok, _ := l.mediaLog.allow("replay-" + raw.Name); ok && l.log != nil {
 					l.log.Infof("skip replayed %s msgId=%s time=%s", raw.Name, m.MsgID, m.MsgTime)
@@ -630,26 +640,9 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 				ev.PeerID = parseNumericID(uin)
 			}
 		}
-		// QQ's peerName on a self-sent echo is unreliable: the first record puts
-		// the account's own nick there and later ones drop it. The remote side's
-		// uid is in hand, so the profile service answers synchronously — every
-		// Leave this function with the resolved peer nickname for event projection.
-		remoteUID := m.PeerUID
-		if isGroup {
-			remoteUID = ""
-		} else if ev.PeerID != 0 && parseNumericID(m.PeerUID) == selfUIN {
-			// Swapped echo: the real peer is the sender uid.
-			remoteUID = m.SenderUID
-		}
-		if svc != nil && remoteUID != "" {
-			callCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			nick, err := svc.PeerNick(callCtx, remoteUID)
-			cancel()
-			if err == nil && nick != "" {
-				ev.Nick = nick
-				l.learnFriendNick(strconv.FormatInt(ev.PeerID, 10), nick)
-			}
-		}
+		// Peer nicknames resolve in fillEventIdentity (cache + async fill), not
+		// here: a self-sent echo's PeerUin can be the account's own number, and
+		// learning the remote nick under that key mislabels the operator.
 	}
 
 	for _, el := range m.Elements {
@@ -791,11 +784,204 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 	// The server id of this account's own message is what a recall needs, and
 	// this is the only place that id exists. Every message is indexed the same
 	// way, because a reply may point at anybody's message.
-	l.rememberMsgRef(int32(ev.MessageID()), ev.Seq, m.MsgID, ev.Nick, m.SenderUin, m.SenderUID, ev.Text, ev.Time.Unix(), m.PeerUID, m.ChatType)
+	var ptt pttMeta
+	for _, el := range ev.Elements {
+		if el.Type == model.ElemRecord {
+			ptt = pttMeta{MD5: el.MD5, Size: el.Size, Duration: el.Duration, Format: el.Format, UUID: el.UUID, FileID: el.PttFileID}
+			break
+		}
+	}
+	l.rememberMsgRef(int32(ev.MessageID()), ev.Seq, m.MsgID, ev.Nick, m.SenderUin, m.SenderUID, ev.Text, ev.Time.Unix(), m.PeerUID, m.ChatType, ptt)
 	if ev.UserID == selfUIN {
 		l.rememberSent(ev.Seq, m.MsgID, m.PeerUID, m.ChatType, ev.Text)
 	}
 	return ev, true
+}
+
+// inputStatusEvent projects QQ's typing indicator into a notice event.
+func (l *qqLink) inputStatusEvent(payload []json.RawMessage, svc *qq.Service, selfUIN int64) (model.Event, bool) {
+	if len(payload) == 0 {
+		return model.Event{}, false
+	}
+	var info struct {
+		EventType  int64  `json:"eventType"`
+		FromUin    string `json:"fromUin"`
+		StatusText string `json:"statusText"`
+		Timestamp  string `json:"timestamp"`
+	}
+	if json.Unmarshal(payload[0], &info) != nil {
+		return model.Event{}, false
+	}
+	// QQ reports the peer as a uid here (not a numeric uin), so resolve it via
+	// the uid cache; fall back to a raw numeric parse for builds that send the
+	// uin directly.
+	uin := l.uinOf(svc, info.FromUin, selfUIN)
+	if uin == 0 {
+		uin = parseNumericID(info.FromUin)
+	}
+	if uin == 0 || info.EventType == 0 {
+		return model.Event{}, false
+	}
+	// Never report our own typing echo back as a notice.
+	if selfUIN > 0 && uin == selfUIN {
+		return model.Event{}, false
+	}
+	// QQ occasionally dispatches the same onInputStatusPush twice with an
+	// identical timestamp. Drop that exact duplicate by (uin, eventType,
+	// timestamp); a real state change always carries a new timestamp.
+	l.mu.Lock()
+	dup := l.lastInputUin == uin && l.lastInputType == info.EventType && l.lastInputTS == info.Timestamp
+	l.lastInputUin, l.lastInputType, l.lastInputTS = uin, info.EventType, info.Timestamp
+	l.mu.Unlock()
+	if dup {
+		return model.Event{}, false
+	}
+	text := "正在输入中..."
+	if info.EventType == 3 {
+		text = "正在讲话中..."
+	}
+	ts := parseNumericID(info.Timestamp)
+	t := time.Now()
+	if ts > 0 {
+		if ts > 1e12 {
+			t = time.UnixMilli(ts)
+		} else {
+			t = time.Unix(ts, 0)
+		}
+	}
+	nick := ""
+	if uin > 0 {
+		nick = l.friendNick(strconv.FormatInt(uin, 10))
+	}
+	return model.Event{
+		Kind:      model.KindInputStatus,
+		Time:      t,
+		SelfUIN:   selfUIN,
+		UserID:    uin,
+		Nick:      nick,
+		EventType: info.EventType,
+		Text:      text,
+	}, true
+}
+
+// buddyReqEvents projects the buddy listener's friend-request push into one
+// friend_request event per pending entry. The flag is "{uid}|{reqTime}", which
+// set_friend_add_request accepts.
+func (l *qqLink) buddyReqEvents(payload []json.RawMessage, svc *qq.Service, selfUIN int64) []model.Event {
+	if len(payload) == 0 {
+		return nil
+	}
+	var notify struct {
+		BuddyReqs []struct {
+			FriendUID  string `json:"friendUid"`
+			FriendNick string `json:"friendNick"`
+			ExtWords   string `json:"extWords"`
+			ReqTime    string `json:"reqTime"`
+			IsDecide   bool   `json:"isDecide"`
+		} `json:"buddyReqs"`
+	}
+	if json.Unmarshal(payload[0], &notify) != nil {
+		return nil
+	}
+	var out []model.Event
+	for _, r := range notify.BuddyReqs {
+		if r.IsDecide {
+			continue
+		}
+		// A startup pull re-delivers the whole pending list; only requests made
+		// after this process started are news, the rest are history.
+		if rt := parseNumericID(r.ReqTime); rt > 0 && l.startedUni > 0 && rt < l.startedUni-120 {
+			continue
+		}
+		if !l.firstSeenMsg("buddyreq|" + r.FriendUID + "|" + r.ReqTime) {
+			continue
+		}
+		uin := int64(0)
+		if svc != nil && r.FriendUID != "" {
+			if u, err := svc.ResolveUin(r.FriendUID); err == nil {
+				uin = parseNumericID(u)
+			}
+		}
+		out = append(out, model.Event{
+			Kind:   model.KindFriendRequest,
+			UserID: uin,
+			Nick:   r.FriendNick,
+			Text:   r.ExtWords,
+			Flag:   r.FriendUID + "|" + r.ReqTime,
+			Time:   time.Unix(parseNumericID(r.ReqTime), 0),
+		})
+	}
+	return out
+}
+
+// deviceStatusEvent projects onUserOnlineStatusChanged into a device notice.
+// The callback's argument shape differs across builds (a bare record, an array,
+// or a map keyed by uin), so the walk is shape-agnostic.
+func (l *qqLink) deviceStatusEvent(payload []json.RawMessage, svc *qq.Service, selfUIN int64) (model.Event, bool) {
+	var walk func(v any) (model.Event, bool)
+	walk = func(v any) (model.Event, bool) {
+		switch t := v.(type) {
+		case []any:
+			for _, it := range t {
+				if ev, ok := walk(it); ok {
+					return ev, true
+				}
+			}
+		case map[string]any:
+			if ev, ok := l.deviceFromMap(t, svc, selfUIN); ok {
+				return ev, true
+			}
+			for _, it := range t {
+				if ev, ok := walk(it); ok {
+					return ev, true
+				}
+			}
+		}
+		return model.Event{}, false
+	}
+	for _, p := range payload {
+		var v any
+		if json.Unmarshal(p, &v) == nil {
+			if ev, ok := walk(v); ok {
+				ev.SelfUIN = selfUIN
+				ev.Time = time.Now()
+				return ev, true
+			}
+		}
+	}
+	return model.Event{}, false
+}
+
+// deviceFromMap reads one status record; only online (10) and offline (20)
+// become notices, the rest are presence variants the feed does not report.
+func (l *qqLink) deviceFromMap(t map[string]any, svc *qq.Service, selfUIN int64) (model.Event, bool) {
+	uin := parseNumericID(anyStr(t["uin"]))
+	if uin == 0 {
+		uin = parseNumericID(anyStr(t["fromUin"]))
+	}
+	if uin == 0 {
+		uin = l.uinOf(svc, anyStr(t["uid"]), selfUIN)
+	}
+	if uin == 0 {
+		return model.Event{}, false
+	}
+	status := parseNumericID(anyStr(t["status"]))
+	if status == 0 {
+		status = parseNumericID(anyStr(t["extStatus"]))
+	}
+	if status != 10 && status != 20 {
+		return model.Event{}, false
+	}
+	kind := model.KindDeviceOnline
+	if status == 20 {
+		kind = model.KindDeviceOffline
+	}
+	return model.Event{
+		Kind:       kind,
+		UserID:     uin,
+		DeviceName: anyStr(t["deviceName"]),
+		DeviceType: anyStr(t["platform"]),
+	}, true
 }
 
 // forwardResidFromRecords returns the resid of a merged forward quoted by a
@@ -805,7 +991,11 @@ func forwardResidFromRecords(records []ntRecord, replyServerID string) string {
 		if rec.MsgID != replyServerID {
 			continue
 		}
-		for _, el := range rec.Elements {
+		for _, raw := range rec.Elements {
+			var el ntElement
+			if json.Unmarshal(raw, &el) != nil {
+				continue
+			}
 			if e, ok := elementOf(el); ok && e.Type == model.ElemForward && e.FileID != "" {
 				return e.FileID
 			}
@@ -836,7 +1026,14 @@ func elementOf(el ntElement) (model.Element, bool) {
 		return model.Element{Type: model.ElemText, Text: el.Text.Content}, true
 	case el.Reply != nil:
 		// QQ exposes seq and server msgId as separate fields; keep both intact.
-		return model.Element{Type: model.ElemReply, ReplySeq: parseNumericID(el.Reply.ReplayMsgSeq),
+		// A reply to a message this process never indexed (e.g. the bot's own
+		// older message) has no usable replayMsgSeq, so fall back to the server
+		// id so the segment still resolves instead of vanishing.
+		seq := parseNumericID(el.Reply.ReplayMsgSeq)
+		if seq == 0 {
+			seq = parseNumericID(el.Reply.SourceMsgIDInRecord)
+		}
+		return model.Element{Type: model.ElemReply, ReplySeq: seq,
 			ReplyServerID: el.Reply.SourceMsgIDInRecord, Text: el.Reply.SourceMsgText}, true
 	case el.Face != nil:
 		return model.Element{Type: model.ElemFace, FaceID: int64(el.Face.FaceIndex), Text: el.Face.FaceText}, true
@@ -863,7 +1060,9 @@ func elementOf(el ntElement) (model.Element, bool) {
 		if pttPath != "" && fileMissing(pttPath) {
 			pttPath = ""
 		}
-		return model.Element{Type: model.ElemRecord, Duration: el.Ptt.Duration, FileID: pttPath, Summary: "[voice]"}, true
+		return model.Element{Type: model.ElemRecord, Duration: el.Ptt.Duration, FileID: pttPath,
+			MD5: el.Ptt.MD5, Format: el.Ptt.FormatType, UUID: el.Ptt.FileUUID,
+			PttFileID: el.Ptt.FileID, Size: parseNumericID(el.Ptt.FileSize), Summary: "[voice]"}, true
 	case el.Video != nil:
 		vidPath := el.Video.FilePath
 		if vidPath != "" && fileMissing(vidPath) {
@@ -966,11 +1165,9 @@ func (l *qqLink) grayEvent(m ntMsg, g ntGray, svc *qq.Service, selfUIN int64, is
 		ev.SubType = "approve"
 		if inviterUID != "" {
 			ev.SubType = "invite"
-			ev.OperatorID = parseNumericID(inviterUin)
-			ev.TargetNick = l.peerNickSync(svc, inviterUID, inviterUin)
+			ev.TargetID = parseNumericID(inviterUin)
 		}
 		ev.UserID = parseNumericID(joinerUin)
-		ev.Nick = l.peerNickSync(svc, joinerUID, joinerUin)
 		return ev, true
 	}
 
@@ -1024,30 +1221,134 @@ func (l *qqLink) grayEvent(m ntMsg, g ntGray, svc *qq.Service, selfUIN int64, is
 		}
 	}
 
-	// Group element: name change, mute, member add/leave.
+	// Friend add: a private gray tip (xml templ 10229 or json busi 19324) that
+	// marks the peer becoming a friend. Only the peer uin is carried.
+	if !isGroup {
+		if (g.XML != nil && (g.XML.TemplID == "10229" || g.XML.BusiID == "10229")) ||
+			(g.JSON != nil && g.JSON.BusiID == "19324") {
+			ev.Kind = model.KindFriendAdd
+			ev.UserID = parseNumericID(m.PeerUin)
+			if ev.UserID == 0 && m.PeerUID != "" {
+				ev.UserID = l.uinOf(svc, m.PeerUID, selfUIN)
+			}
+			return ev, true
+		}
+	}
+
+	// Group element: the TipGroupElementType enum is 1=MemberIncrease,
+	// 3=Kicked, 8=Ban. A rename is not a group element — the group watch
+	// diffs the title itself.
 	if g.Group != nil {
 		switch g.Group.Type {
-		case 1: // group name changed
+		case 1: // MemberIncrease: someone joined
+			memberUin := l.uinOf(svc, g.Group.MemberUID, selfUIN)
+			if memberUin == 0 {
+				return model.Event{}, false
+			}
+			ev.Kind = model.KindMemberJoin
+			ev.UserID = memberUin
+			ev.SubType = "approve"
+			if g.Group.AdminUID != "" {
+				ev.TargetID = l.uinOf(svc, g.Group.AdminUID, selfUIN)
+				if ev.TargetID != 0 && ev.TargetID != memberUin {
+					ev.SubType = "invite"
+				}
+			}
+			return ev, true
+		case 3: // Kicked: this account was removed or left
+			ev.Kind = model.KindMemberLeave
+			ev.SubType = "kick"
+			if g.Group.AdminUID != "" {
+				ev.OperatorID = l.uinOf(svc, g.Group.AdminUID, selfUIN)
+			}
+			ev.UserID = l.uinOf(svc, g.Group.MemberUID, selfUIN)
+			if ev.UserID == 0 {
+				ev.UserID = selfUIN
+			}
+			return ev, true
+		case 5: // group name modified
 			// List-update replays re-announce the unchanged name; a change is
 			// only news when it differs from the cached title.
 			if g.Group.GroupName == "" || g.Group.GroupName == l.groupName(ev.GroupID) {
 				return model.Event{}, false
 			}
+			opUin := l.uinOf(svc, g.Group.MemberUID, selfUIN)
 			ev.Kind = model.KindGroupNameChange
 			ev.NewName = g.Group.GroupName
-			ev.OperatorID = l.uinOf(svc, g.Group.MemberUID, selfUIN)
+			ev.Text = l.groupName(ev.GroupID)
+			ev.OperatorID = opUin
 			return ev, true
-		case 3: // shut up
+		case 8: // Ban: a member was muted (or the whole group)
 			if g.Group.ShutUp == nil {
 				return model.Event{}, false
 			}
 			ev.Kind = model.KindGroupMute
-			ev.UserID = l.uinOf(svc, g.Group.ShutUp.Member.UID, selfUIN)
-			ev.OperatorID = l.uinOf(svc, g.Group.ShutUp.Admin.UID, selfUIN)
-			ev.Duration = parseNumericID(g.Group.ShutUp.Duration)
+			adminUin := l.uinOf(svc, g.Group.ShutUp.Admin.UID, selfUIN)
+			ev.OperatorID = adminUin
+			if g.Group.ShutUp.Member.UID == "" {
+				// Whole-group mute: user 0 marks it, -1 duration keeps it
+				// distinct from a per-member unban. A zero duration lifts it.
+				ev.UserID = 0
+				if parseNumericID(g.Group.ShutUp.Duration) > 0 {
+					ev.Duration = -1
+				} else {
+					ev.Duration = 0
+				}
+			} else {
+				memberUin := l.uinOf(svc, g.Group.ShutUp.Member.UID, selfUIN)
+				ev.UserID = memberUin
+				ev.Duration = parseNumericID(g.Group.ShutUp.Duration)
+			}
 			return ev, true
 		}
 	}
+
+	// Title change: a JSON gray tip with business id 2407. items[1].param[0] is
+	// the member number, items[3].txt the new title.
+	if g.JSON != nil && g.JSON.BusiID == "2407" && isGroup {
+		var j struct {
+			Items []struct {
+				Txt   string   `json:"txt"`
+				Param []string `json:"param"`
+			} `json:"items"`
+		}
+		if json.Unmarshal([]byte(g.JSON.JSONStr), &j) == nil {
+			uin := ""
+			if len(j.Items) > 1 && len(j.Items[1].Param) > 0 {
+				uin = j.Items[1].Param[0]
+			}
+			if uin != "" {
+				ev.Kind = model.KindTitleChange
+				ev.SubType = "title"
+				ev.UserID = parseNumericID(uin)
+				ev.Nick = l.nickForUin(svc, uin)
+				if len(j.Items) > 3 {
+					ev.Title = j.Items[3].Txt
+				}
+				return ev, true
+			}
+		}
+	}
+	// Proclamation: gray tip subtype 2 announces a group bulletin change. The
+	// text rides the xml/json payload and its shape varies by build, so it is
+	// read defensively and dropped when nothing recognisable is present.
+	if g.SubElementType == 2 && isGroup {
+		text := ""
+		if g.XML != nil {
+			text = g.XML.Content
+		}
+		if text == "" && g.JSON != nil {
+			text = g.JSON.JSONStr
+		}
+		if text == "" {
+			return model.Event{}, false
+		}
+		ev.Kind = model.KindGroupAnnouncement
+		ev.SubType = "group_announcement"
+		ev.Text = text
+		return ev, true
+	}
+
 	// Diagnostic: an unhandled tip is exactly what a missing template mapping
 	// looks like, so its raw shape is logged to make the gap provable.
 	if l.log != nil {
@@ -1087,6 +1388,31 @@ func (l *qqLink) uinOf(svc *qq.Service, uid string, selfUIN int64) int64 {
 		return parseNumericID(uin)
 	}
 	return 0
+}
+
+// nickForUin resolves a nickname for a bare account number: the cache first,
+// then a uid lookup plus the same profile probe peerNickSync uses. It is the
+// uin-only counterpart of peerNickSync, reusing the same cache and probe.
+func (l *qqLink) nickForUin(svc *qq.Service, uin string) string {
+	if uin == "" {
+		return ""
+	}
+	if n := l.friendNick(uin); n != "" {
+		return n
+	}
+	if svc == nil {
+		return ""
+	}
+	uid := svc.UIDCached(parseNumericID(uin))
+	if uid == "" {
+		if u, err := svc.ResolveUID(uin); err == nil {
+			uid = u
+		}
+	}
+	if uid == "" {
+		return ""
+	}
+	return l.peerNickSync(svc, uid, uin)
 }
 
 // reportSent emits the event for a message this account just sent.
@@ -1285,6 +1611,23 @@ func (l *qqLink) groupRequestEvents(payload []json.RawMessage, svc *qq.Service, 
 		case map[string]any:
 			if _, hasUser := t["user1"]; hasUser {
 				if _, direct := t["groupCode"]; direct || t["group"] != nil {
+					// A startup pull re-delivers the whole pending notify list; the
+					// seq is a microsecond timestamp (16 digits) in this build, so
+					// normalise to seconds and drop anything older than the
+					// process start. actionTime is "0" here and not usable.
+					if l.startedUni > 0 {
+						if seqN := parseNumericID(anyStr(t["seq"])); seqN > 0 {
+							sec := seqN
+							if sec > 1e15 {
+								sec /= 1e6
+							} else if sec > 1e12 {
+								sec /= 1000
+							}
+							if sec < l.startedUni-120 {
+								return
+							}
+						}
+					}
 					if ev, ok := l.groupRequestEvent(t, svc, selfUIN); ok {
 						key := fmt.Sprintf("%v|%v|%v", t["groupCode"], t["seq"], anyStr(t["user1"]))
 						if !seen[key] && l.firstSeenMsg("grpnotify|"+key) {
@@ -1309,8 +1652,10 @@ func (l *qqLink) groupRequestEvents(payload []json.RawMessage, svc *qq.Service, 
 	return out
 }
 
-// groupRequestEvent maps one notify entry; only entries that carry an applicant
-// are treated as join requests.
+// groupRequestEvent maps one notify entry. The kernel notify list mixes join
+// requests, invites, admin changes and member removals, so the entry type picks
+// the event; a bare join-request assumption would report an admin grant as an
+// applicant.
 func (l *qqLink) groupRequestEvent(t map[string]any, svc *qq.Service, selfUIN int64) (model.Event, bool) {
 	groupCode := parseNumericID(anyStr(t["groupCode"]))
 	if groupCode == 0 {
@@ -1326,16 +1671,30 @@ func (l *qqLink) groupRequestEvent(t map[string]any, svc *qq.Service, selfUIN in
 	if groupCode == 0 || seq == "" {
 		return model.Event{}, false
 	}
+	// The kernel notify list mixes join requests, kicks and leaves; type is the
+	// 1-based GroupNotifyType enum. Only the request and leave kinds map here,
+	// everything else (invites, admin changes) is left to the group watch.
 	ev := model.Event{
-		Kind:    model.KindGroupAddRequest,
 		GroupID: groupCode,
 		Nick:    nick,
 		Text:    anyStr(t["postscript"]),
-		SubType: "add",
-		Flag:    model.EncodeGroupFlag(groupCode, seq, typ),
 	}
 	if uid != "" {
 		ev.UserID = l.uinOf(svc, uid, selfUIN)
+	}
+	switch parseNumericID(typ) {
+	case 7: // REQUEST_JOIN_NEED_ADMINI_STRATOR_PASS: join request
+		ev.Kind = model.KindGroupAddRequest
+		ev.SubType = "add"
+		ev.Flag = model.EncodeGroupFlag(groupCode, seq, typ)
+	case 11: // MEMBER_LEAVE_NOTIFY_ADMIN: member left on their own
+		ev.Kind = model.KindMemberLeave
+		ev.SubType = "leave"
+	case 9, 10: // KICK_MEMBER_NOTIFY_*: member was kicked
+		ev.Kind = model.KindMemberLeave
+		ev.SubType = "kick"
+	default:
+		return model.Event{}, false
 	}
 	return ev, true
 }

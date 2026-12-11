@@ -1,6 +1,8 @@
-import { Route, Routes, useLocation } from "react-router-dom";
+import { useState } from "react";
+import { Route, Routes } from "react-router-dom";
 import { ToastProvider } from "./components/ui/Toast";
 import { RequireAuth } from "./components/layout/RequireAuth";
+import { SplashScreen } from "./components/SplashScreen";
 import Login from "./pages/Login";
 import Dashboard from "./pages/Dashboard";
 import Instances from "./pages/Instances";
@@ -10,17 +12,14 @@ import Settings from "./pages/Settings";
 import NotFound from "./pages/NotFound";
 
 function Guarded({ children }: { children: React.ReactNode }) {
-  const location = useLocation();
-  return (
-    <RequireAuth key={location.pathname}>
-      {children}
-    </RequireAuth>
-  );
+  return <RequireAuth>{children}</RequireAuth>;
 }
 
 export default function App() {
+  const [splash, setSplash] = useState(true);
   return (
     <ToastProvider>
+      {splash && <SplashScreen onDone={() => setSplash(false)} />}
       <Routes>
         <Route path="/login" element={<Login />} />
         <Route path="/" element={<Guarded><Dashboard /></Guarded>} />

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"obrt/internal/bridge/qqsrc"
+	"obrt/internal/host/qq"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/onebot"
@@ -98,6 +99,9 @@ type Config struct {
 	// DataDir roots the on-disk state this instance owns, media cache included.
 	DataDir    string
 	ConfigPath string
+	// BridgeToken guards the loopback bridge call server; empty disables the
+	// check on platforms that inject an already-running bridge.
+	BridgeToken string
 }
 
 type instance struct {
@@ -183,6 +187,25 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 	inst.eng.SetMediaURL(newMediaURLResolver(sharedCache))
 	if cfg.Qzone.Enabled && inst.qqlnk != nil {
 		inst.eng.SetQzoneProvider(qzone.NewDynamic(&qzoneQQSource{link: inst.qqlnk, uin: cfg.UIN}, nil, "", cfg.Qzone.CredentialTTL))
+	}
+	if inst.qqlnk != nil {
+		inst.qqlnk.setCallEmitter(func(s model.CallState) {
+			inst.eng.EmitCallState(s)
+			ev := model.Event{
+				Kind:      model.KindBFCallState,
+				Time:      time.Now(),
+				SelfUIN:   inst.eng.SelfID(),
+				UserID:    s.UserID,
+				CallID:    s.CallID,
+				Direction: s.Direction,
+				State:     s.State,
+				RawCode:   s.RawCode,
+				Message:   s.Message,
+			}
+			if line := inst.qqlnk.FeedLine(ev); line != "" {
+				inst.log.Raw(line)
+			}
+		})
 	}
 
 	if cfg.HTTP.Enabled {
@@ -373,6 +396,9 @@ func (i *instance) startQQCapture(ctx context.Context) error {
 	if lnk == nil {
 		lnk = newQQLink(i.ep, i.log, i.cfg.DataDir)
 		i.qqlnk = lnk
+	}
+	if i.cfg.BridgeToken != "" {
+		qq.SetBridgeToken(i.cfg.BridgeToken)
 	}
 	lnk.SetSource(i.ep)
 	lnk.SetQRPage(i.cfg.QRPage)
@@ -697,6 +723,9 @@ func (i *instance) actionRaw(ctx context.Context, raw []byte) map[string]any {
 	out := map[string]any{"status": res.Status, "retcode": res.Retcode, "data": res.Data}
 	if res.Wording != "" {
 		out["wording"] = res.Wording
+	}
+	if len(res.Echo) > 0 {
+		out["echo"] = res.Echo
 	}
 	return out
 }

@@ -256,3 +256,13 @@ func (d *DynamicClient) Reply(ctx context.Context, u, t, x, c, cu, n string) (Re
 func (d *DynamicClient) Rights(ctx context.Context, t string, r int, a []string) (Response, error) {
 	return d.call(ctx, func(c *Client) (Response, error) { return c.Rights(t, r, a) })
 }
+
+// CookieString returns the login cookie line and its CSRF token, resolving the
+// credential through the same path the CGI client uses (including jump fallback).
+func (d *DynamicClient) CookieString(ctx context.Context) (string, string, error) {
+	cl, err := d.client(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	return cl.Credential.Cookie(), fmt.Sprintf("%d", cl.Credential.BKN()), nil
+}

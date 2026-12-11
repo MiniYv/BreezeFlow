@@ -204,6 +204,11 @@ func (l *qqLink) watchGroups(ctx context.Context, emit func(model.Event)) {
 			if groups, err := svc.Groups(gctx, true); err == nil {
 				for _, g := range groups {
 					names[g.Code] = g.Name
+					// The full list is also the group-title source: cache every
+					// name so identity fill on a code-only event hits it.
+					if g.Name != "" {
+						l.learnGroupName(g.Code, g.Name)
+					}
 				}
 			}
 			gcancel()

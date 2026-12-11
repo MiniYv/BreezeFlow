@@ -12,6 +12,12 @@ import (
 	"obrt/internal/onebot/actionkit"
 )
 
+// strangerInfoDeps is the optional capability that fills a stranger's real sex
+// and age. A source without it still answers nick plus an unknown sex.
+type strangerInfoDeps interface {
+	StrangerInfo(ctx context.Context, uin int64) (model.StrangerInfo, error)
+}
+
 // likeMaxTimes bounds one like request. Measured on this build: 20 is accepted,
 // 21 answers result=1001 "点赞数无效", so the per-request cap is QQ's, not ours.
 // The daily total is separate and larger; it surfaces as a smaller succ_count.
@@ -38,14 +44,23 @@ func userActions(deps Deps) []def {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
 				nick, _ := deps.UserNick(ctx, uin)
+				sex, age := "unknown", 0
+				if s, ok := deps.(strangerInfoDeps); ok {
+					if info, err := s.StrangerInfo(ctx, uin); err == nil {
+						if info.Nickname != "" {
+							nick = info.Nickname
+						}
+						sex, age = info.Sex, int(info.Age)
+					}
+				}
 				return model.OK(map[string]any{
-					"user_id": uin, "nickname": nick, "sex": "unknown", "age": 0,
+					"user_id": uin, "nickname": nick, "sex": sex, "age": age,
 				})
 			},
 		},
 		{
 			doc: Doc{
-			Name: "send_poke", Category: "用户",
+				Name: "send_poke", Category: "用户",
 				Summary: "戳一戳：群里戳某个成员，或私聊戳对方",
 				Params: []ParamDoc{
 					{Name: "user_id", Type: "integer", Desc: "被戳的 QQ 号；群聊时必填"},

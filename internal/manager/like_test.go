@@ -3,7 +3,10 @@ package manager
 // like_test.go builds a 528/39 system message byte by byte and checks the
 // decoder: the wire format is the contract, so it is tested without QQ.
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func pvarint(v uint64) []byte {
 	var out []byte
@@ -45,7 +48,7 @@ func buildSysLike(times, unix, uin uint64, nick string) []byte {
 }
 
 func TestLikeEventDecode(t *testing.T) {
-	raw := buildSysLike(7, 1795400000, 10002, "zhang")
+	raw := buildSysLike(7, uint64(time.Now().Unix()), 10002, "zhang")
 	l := &qqLink{}
 	ev, ok := l.likeEventRaw(raw, 10001)
 	if !ok {
@@ -60,8 +63,8 @@ func TestLikeEventDecode(t *testing.T) {
 	if ev.Nick != "zhang" {
 		t.Fatalf("nick: %q", ev.Nick)
 	}
-	if ev.Time.Unix() != 1795400000 {
-		t.Fatalf("time: %d", ev.Time.Unix())
+	if time.Since(ev.Time) > time.Minute {
+		t.Fatalf("time not fresh: %d", ev.Time.Unix())
 	}
 }
 

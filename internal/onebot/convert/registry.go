@@ -28,12 +28,15 @@ func (p *Projector) Event(ev model.Event) (map[string]any, error) {
 		model.KindFriendRecall, model.KindGroupRecall, model.KindPoke, model.KindEssence,
 		model.KindFileUpload, model.KindFriendAdd, model.KindReaction, model.KindCardChange,
 		model.KindTitleChange, model.KindGroupNameChange, model.KindInputStatus,
-		model.KindProfileLike, model.KindBotOffline:
+		model.KindProfileLike, model.KindBotOffline, model.KindFriendDelete,
+		model.KindDeviceOnline, model.KindDeviceOffline, model.KindGroupAnnouncement:
 		return p.notice(ev)
 	case model.KindFriendRequest, model.KindGroupInvite, model.KindGroupAddRequest:
 		return p.request(ev)
 	case model.KindMeta:
 		return p.meta(ev)
+	case model.KindBFCallState:
+		return p.callState(ev)
 	case model.KindUnknown:
 		return nil, nil
 	default:

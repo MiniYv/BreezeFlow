@@ -28,16 +28,22 @@ import (
 // file 3, ptt 4, video 5. MEDIA-SEND-PLAN.md lists video as 3, but that slot is
 // FILE's in every observed shape, so 5 is used here.
 const (
-	ntText  = 1
-	ntPic   = 2
-	ntFile  = 3
-	ntPtt   = 4
-	ntVideo = 5
-	ntReply = 7
-	ntFace  = 6
+	ntText       = 1
+	ntPic        = 2
+	ntFile       = 3
+	ntPtt        = 4
+	ntVideo      = 5
+	ntReply      = 7
+	ntFace       = 6
+	ntMarketFace = 11
+	ntCustomFace = 8
 
-	atTypeOne = 1
-	atTypeAll = 2
+	// QQ's AtType enum on the send path: 0 none, 1 everyone, 2 one person.
+	// The receive side cannot rely on atType (a one-person mention may arrive
+	// as 2), but sendMsg keys @all off these values, so they must match the
+	// native contract (verified against LLOneBot-v3 and SnowCatQQ: All=1, One=2).
+	atTypeAll = 1
+	atTypeOne = 2
 )
 
 // OutElement is one send segment in neutral form. The manager maps OneBot
@@ -53,6 +59,9 @@ type OutElement struct {
 	Summary  string
 	Thumb    string
 	ReplySeq int64
+	SubType  int64
+	EmojiID  string
+	MD5      string
 }
 
 // ReplyRef is what a reply element needs from the target message: its server id,
@@ -151,11 +160,20 @@ func (s *Service) BuildElements(elems []OutElement, reply ReplySource) ([]map[st
 			}
 			out = append(out, el)
 		case "image":
+			if e.MD5 != "" && e.File != "" {
+				el := baseEl(ntCustomFace)
+				el["customFaceElement"] = map[string]any{
+					"filePath": e.File,
+					"md5":      e.MD5,
+				}
+				out = append(out, el)
+				continue
+			}
 			path, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
 			if err != nil {
 				return nil, fmt.Errorf("image: %w", err)
 			}
-			el, err := s.picElement(path, e.Summary)
+			el, err := s.picElement(path, e.Summary, e.SubType)
 			if err != nil {
 				return nil, fmt.Errorf("image: %w", err)
 			}
@@ -211,6 +229,30 @@ func (s *Service) BuildElements(elems []OutElement, reply ReplySource) ([]map[st
 				return nil, fmt.Errorf("file: %w", err)
 			}
 			out = append(out, el)
+		case "mface":
+			el := baseEl(ntMarketFace)
+			el["marketFaceElement"] = map[string]any{
+				"emojiPackageId": 0,
+				"emojiId":        strings.ToLower(e.EmojiID),
+				"key":            e.Summary,
+				"faceName":       "[收藏表情]",
+				"imageWidth":     300,
+				"imageHeight":    300,
+			}
+			out = append(out, el)
+		case "customface":
+			el := baseEl(ntCustomFace)
+			md5Bin := make([]byte, 16)
+			hex.Decode(md5Bin, []byte(e.MD5))
+			cf := map[string]any{
+				"filePath": e.File,
+				"md5":      md5Bin,
+			}
+			if st, err := os.Stat(e.File); err == nil {
+				cf["size"] = st.Size()
+			}
+			el["customFaceElement"] = cf
+			out = append(out, el)
 		default:
 			return nil, fmt.Errorf("segment %q is not supported yet", e.Type)
 		}
@@ -221,7 +263,7 @@ func (s *Service) BuildElements(elems []OutElement, reply ReplySource) ([]map[st
 // picElement hashes and measures the image, copies it into QQ's rich-media
 // cache (QQ uploads from there, and skipping the copy answers "rich media
 // transfer failed"), then names the fields QQ's uploader expects.
-func (s *Service) picElement(path, summary string) (map[string]any, error) {
+func (s *Service) picElement(path, summary string, subtype int64) (map[string]any, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -256,7 +298,7 @@ func (s *Service) picElement(path, summary string) (map[string]any, error) {
 		"fileName":      fileName,
 		"sourcePath":    mediaPath,
 		"original":      true,
-		"picSubType":    0,
+		"picSubType":    subtype,
 		"fileUuid":      "",
 		"fileSubId":     "",
 		"thumbFileSize": 0,
@@ -332,7 +374,15 @@ func (s *Service) resolveFile(src string) (string, error) {
 
 func httpGet(url string) ([]byte, error) {
 	c := &http.Client{Timeout: 60 * time.Second}
-	resp, err := c.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	// QQ rich-media hosts reject requests without a referer; the emoji CDN
+	// serves an error page otherwise, which then fails image decode.
+	req.Header.Set("Referer", "https://qun.qq.com/")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err
 	}

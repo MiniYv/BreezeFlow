@@ -37,6 +37,44 @@ func TestDecodeJSONP(t *testing.T) {
 	}
 }
 
+func TestDecodeJSONPPayloadWithParensAndSuffix(t *testing.T) {
+	cases := []string{
+		// A ')' inside a string must not end the wrapper early.
+		`_Callback({"code":0,"data":{"text":"hello (smile) ok","list":[1,{"k":")"}]}})`,
+		// A trailing semicolon and whitespace around the callback are tolerated.
+		`_Callback( {"code":0,"data":{"ok":true}} );`,
+		// An unknown callback name is stripped the same way.
+		`_Callback_123({"code":0,"data":{"v":[1,2,3]}})`,
+		// A UTF-8 BOM before the wrapper.
+		"\xEF\xBB\xBF_Callback({\"code\":0})",
+	}
+	for _, in := range cases {
+		out, err := DecodeJSONP([]byte(in))
+		if err != nil {
+			t.Errorf("%q: %v", in, err)
+			continue
+		}
+		var probe map[string]any
+		if err := json.Unmarshal(out, &probe); err != nil || probe["code"] != float64(0) {
+			t.Errorf("%q: out=%s err=%v", in, out, err)
+		}
+	}
+}
+
+func TestDecodeJSONPTruncatesLongError(t *testing.T) {
+	long := "_Callback(" + strings.Repeat("x", 2048) + ")"
+	_, err := DecodeJSONP([]byte(long))
+	if err == nil {
+		t.Fatal("garbage wrapper accepted")
+	}
+	if len(err.Error()) > 400 {
+		t.Fatalf("error echoes the raw body instead of truncating: len=%d", len(err.Error()))
+	}
+	if strings.Contains(err.Error(), strings.Repeat("x", 2048)) {
+		t.Fatal("raw body leaked into the error")
+	}
+}
+
 func TestListFormAndJSONP(t *testing.T) {
 	c, s := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || !strings.Contains(r.URL.Path, "emotion_cgi_msglist_v6") {
@@ -137,5 +175,19 @@ func TestErrors(t *testing.T) {
 	defer s.Close()
 	if _, err := c.List("1", 0, 1); err == nil {
 		t.Fatal("invalid body accepted")
+	}
+}
+
+// TestDecodeJSONPRealMsglist guards against regressing the JSONP decoder on a
+// real multi-feed msglist reply: a balanced-span parser must keep the full
+// msglist instead of failing on the callback wrapper.
+func TestDecodeJSONPRealMsglist(t *testing.T) {
+	body := `_Callback({"auth_flag":0,"censor_count":0,"censor_flag":0,"censor_total":0,"cginame":2,"code":0,"logininfo":{"name":"testuser","uin":10001},"mentioncount":0,"message":"","msglist":[{"certified":0,"cmtnum":1,"commentlist":[{"IsPasswordLuckyMoneyCmtRight":"","abledel":0,"content":"心是你的，人是谁的？","createTime":"2026年11月26日","createTime2":"2026-11-26 07:27:11","create_time":1795649231,"name":"鲸鲸","private":0,"reply_num":0,"source_name":"","source_url":"","t2_source":1,"t2_subtype":1,"t2_termtype":0,"tid":1,"uin":3216913557}],"conlist":[{"con":"心はずっと君のものだよ。","type":2}],"content":"心はずっと君のものだよ。","createTime":"2026年11月26日","created_time":1795637186,"editMask":4294967294,"fwdnum":0,"has_more_con":0,"isEditable":1,"issigin":0,"lastmodify":0,"lbs":{"id":"","idname":"","name":"","pos_x":"","pos_y":""},"name":"testuser","pic_template":"","right":1,"rt_sum":0,"secret":0,"source_appid":"","source_name":"","source_url":"","t1_source":1,"t1_subtype":3,"t1_termtype":255,"tid":"2cc3710bc23f076be5000a00","ugc_right":1,"uin":10001,"wbid":0},{"certified":0,"cmtnum":2,"commentlist":[{"IsPasswordLuckyMoneyCmtRight":"","abledel":0,"content":"心是你的，人怕不是早跑没影了","createTime":"2026年11月21日","createTime2":"2026-11-21 08:02:31","create_time":1795219351,"name":"鲸鲸","private":0,"reply_num":0,"source_name":"","source_url":"","t2_source":1,"t2_subtype":1,"t2_termtype":0,"tid":1,"uin":3216913557},{"IsPasswordLuckyMoneyCmtRight":"","abledel":0,"content":"傻逼吧","createTime":"2026年11月22日","createTime2":"2026-11-22 21:54:58","create_time":1795355698,"name":"昏镜重磨","private":0,"reply_num":0,"source_name":"","source_url":"","stored_extend_info":[{"k":"from_tab","v":"1"},{"k":"qimei36","v":"2d7bac768e11f9a1f04df2c810001ed19713"}],"t2_source":1,"t2_subtype":0,"t2_termtype":2,"tid":2,"uin":3109424556}],"conlist":[{"con":"心はずっと君のものだよ。","type":2}],"content":"心はずっと君のものだよ。","createTime":"2026年11月19日","created_time":1795059625,"editMask":4294967294,"fwdnum":0,"has_more_con":0,"isEditable":1,"issigin":0,"lastmodify":0,"lbs":{"id":"","idname":"","name":"","pos_x":"","pos_y":""},"name":"testuser","pic_template":"","right":1,"rt_sum":0,"secret":0,"source_appid":"","source_name":"","source_url":"","t1_source":1,"t1_subtype":3,"t1_termtype":255,"tid":"2cc3710ba96ffe6aaa1d0b00","ugc_right":1,"uin":10001,"wbid":0}],"uin":10001})`
+	out, err := DecodeJSONP([]byte(body))
+	if err != nil {
+		t.Fatalf("DecodeJSONP failed on real msglist body: %v\nlen=%d\nbody tail=%.200q", err, len(body), body[len(body)-200:])
+	}
+	if !strings.Contains(string(out), `"msglist"`) {
+		t.Fatalf("decoded payload lost msglist: %.200q", out)
 	}
 }

@@ -85,9 +85,19 @@ func Build(deps Deps) *Registry {
 	r.addAll(forwardActions(deps))
 	r.addAll(userActions(deps))
 	r.addAll(contactActions(deps))
+	r.addAll(friendActions(deps))
+	r.addAll(requestQueueActions(deps))
 	r.addAll(groupActions(deps))
+	r.addAll(groupInfoActions(deps))
+	r.addAll(groupHonorActions(deps))
+	r.addAll(groupNoticeActions(deps))
 	r.addAll(qzoneActions(deps))
 	r.addAll(profileActions(deps))
+	r.addAll(profileStatusActions(deps))
+	r.addAll(groupFileActions(deps))
+	r.addAll(callActions(deps))
+	r.addAll(pttTextActions(deps))
+	r.addAll(customFaceActions(deps))
 	sort.Slice(r.docs, func(i, j int) bool { return r.docs[i].Name < r.docs[j].Name })
 	return r
 }
@@ -171,6 +181,8 @@ var standardOneBot = map[string]bool{
 	"get_version_info":        true,
 	"get_friend_list":         true,
 	"get_group_list":          true,
+	"get_group_info":          true,
+	"get_group_at_all_remain": true,
 	"get_group_member_info":   true,
 	"get_group_member_list":   true,
 	"get_group_honor_info":    true,

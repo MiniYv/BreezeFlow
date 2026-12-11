@@ -22,8 +22,18 @@ func RenderCQ(elems []model.Element) string {
 		case model.ElemFace:
 			b.WriteString(fmt.Sprintf("[CQ:face,id=%d]", el.FaceID))
 		case model.ElemReply:
+			// An unresolved reply (id 0) must not emit reply,id=0: a consumer
+			// then calls get_msg with 0 and fails. Fall back to its text.
+			if el.ReplyMsgID == 0 {
+				if el.Text != "" {
+					b.WriteString("[CQ:text,text=")
+					b.WriteString(EscapeText(el.Text))
+					b.WriteString("]")
+				}
+				break
+			}
 			b.WriteString(fmt.Sprintf("[CQ:reply,id=%d]", el.ReplyMsgID))
-			if el.ReplyMsgID == 0 && el.Text != "" {
+			if el.Text != "" {
 				b.WriteString("[CQ:text,text=")
 				b.WriteString(EscapeText(el.Text))
 				b.WriteString("]")
@@ -95,12 +105,20 @@ func toSegment(el model.Element) (map[string]any, bool) {
 		typ = "face"
 		data["id"] = fmt.Sprintf("%d", el.FaceID)
 	case model.ElemReply:
-		// An unresolved reply keeps its summary text so consumers still show
-		// the quote instead of failing on an unqueryable id.
-		typ = "reply"
-		data["id"] = fmt.Sprintf("%d", el.ReplyMsgID)
-		if el.ReplyMsgID == 0 && el.Text != "" {
+		if el.ReplyMsgID == 0 {
+			// Unresolved reply falls back to plain text: emitting id=0 would
+			// make a consumer call get_msg with 0 and fail.
+			if el.Text == "" {
+				return nil, false
+			}
+			typ = "text"
 			data["text"] = el.Text
+		} else {
+			typ = "reply"
+			data["id"] = fmt.Sprintf("%d", el.ReplyMsgID)
+			if el.Text != "" {
+				data["text"] = el.Text
+			}
 		}
 	case model.ElemImage:
 		typ = "image"
@@ -118,6 +136,24 @@ func toSegment(el model.Element) (map[string]any, bool) {
 		typ = "record"
 		data["file"] = firstNonEmpty(el.FileID, el.URL)
 		data["url"] = el.URL
+		if el.MD5 != "" {
+			data["md5"] = el.MD5
+		}
+		if el.Size != 0 {
+			data["size"] = el.Size
+		}
+		if el.Duration != 0 {
+			data["duration"] = el.Duration
+		}
+		if el.Format != 0 {
+			data["format"] = el.Format
+		}
+		if el.UUID != "" {
+			data["uuid"] = el.UUID
+		}
+		if el.PttFileID != 0 {
+			data["file_id"] = el.PttFileID
+		}
 	case model.ElemVideo:
 		typ = "video"
 		data["file"] = firstNonEmpty(el.FileID, el.URL)

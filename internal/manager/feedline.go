@@ -152,8 +152,20 @@ func (l *qqLink) FeedLine(ev model.Event) string {
 		body = pokeBody(ev)
 	case model.KindProfileLike:
 		body = likeBody(ev)
+	case model.KindInputStatus:
+		body = fmt.Sprintf("输入状态: %s %s", person(ev.Nick, ev.UserID), ev.Text)
 	case model.KindFriendAdd:
 		body = fmt.Sprintf("好友添加: %s", person(ev.Nick, ev.UserID))
+	case model.KindFriendRequest:
+		body = fmt.Sprintf("好友申请: %s", person(ev.Nick, ev.UserID))
+		if ev.Text != "" {
+			body += fmt.Sprintf(" 留言: %s", sanitise(ev.Text))
+		}
+	case model.KindGroupAddRequest:
+		body = fmt.Sprintf("加群申请: %s 申请加入 %s", person(ev.Nick, ev.UserID), conversation(ev))
+		if ev.Text != "" {
+			body += fmt.Sprintf(" 留言: %s", sanitise(ev.Text))
+		}
 	case model.KindMemberJoin:
 		body = fmt.Sprintf("入群: %s 加入 %s", person(ev.Nick, ev.UserID), conversation(ev))
 		if ev.SubType == "invite" && ev.TargetNick != "" {
@@ -161,6 +173,9 @@ func (l *qqLink) FeedLine(ev model.Event) string {
 		}
 	case model.KindMemberLeave:
 		body = fmt.Sprintf("退群: %s 离开 %s", person(ev.Nick, ev.UserID), conversation(ev))
+		if op := opWho(ev); op != "" {
+			body += fmt.Sprintf("（操作 %s）", op)
+		}
 	case model.KindGroupMute:
 		body = muteBody(ev)
 	case model.KindGroupAdmin:
@@ -168,6 +183,9 @@ func (l *qqLink) FeedLine(ev model.Event) string {
 			body = fmt.Sprintf("管理员: %s 在%s被设为管理员", person(ev.Nick, ev.UserID), conversation(ev))
 		} else {
 			body = fmt.Sprintf("管理员: %s 在%s被取消管理员", person(ev.Nick, ev.UserID), conversation(ev))
+		}
+		if op := opWho(ev); op != "" {
+			body += fmt.Sprintf("（操作 %s）", op)
 		}
 	case model.KindCardChange:
 		oldCard, newCard := ev.CardOld, ev.CardNew
@@ -178,14 +196,34 @@ func (l *qqLink) FeedLine(ev model.Event) string {
 			newCard = "无"
 		}
 		body = fmt.Sprintf("名片: %s 在%s 名片 %s → %s", person(ev.Nick, ev.UserID), conversation(ev), oldCard, newCard)
+	case model.KindTitleChange:
+		title := ev.Title
+		if title == "" {
+			title = "无"
+		}
+		body = fmt.Sprintf("头衔: %s 在%s 头衔变更为 %s", person(ev.Nick, ev.UserID), conversation(ev), title)
 	case model.KindGroupNameChange:
 		oldName := ev.Text
 		if oldName == "" {
 			oldName = "?"
 		}
-		body = fmt.Sprintf("群名变更: [群:%d] %s → %s", ev.GroupID, oldName, ev.NewName)
+		if ev.OperatorID > 0 {
+			body = fmt.Sprintf("群名变更: %s 在%s 改名 %s → %s", person(ev.Nick, ev.OperatorID), conversation(ev), oldName, ev.NewName)
+		} else {
+			body = fmt.Sprintf("群名变更: [群:%d] %s → %s", ev.GroupID, oldName, ev.NewName)
+		}
 	case model.KindBotOffline:
 		body = "协议端掉线: " + ev.Text
+	case model.KindFriendDelete:
+		body = fmt.Sprintf("好友删除: %s", person(ev.Nick, ev.UserID))
+	case model.KindDeviceOnline:
+		body = fmt.Sprintf("设备上线: %s", person(ev.DeviceName, ev.UserID))
+	case model.KindDeviceOffline:
+		body = fmt.Sprintf("设备下线: %s", person(ev.DeviceName, ev.UserID))
+	case model.KindGroupAnnouncement:
+		body = fmt.Sprintf("群公告: %s 在%s发布公告: %s", person(ev.Nick, ev.OperatorID), conversation(ev), sanitise(ev.Text))
+	case model.KindBFCallState:
+		body = l.callBody(ev)
 	default:
 		// Undefined kinds stay out of the feed at info level.
 		return ""
@@ -276,10 +314,66 @@ func likeBody(ev model.Event) string {
 	return fmt.Sprintf("点赞: 来自 %s(%d) ×%d", ev.Nick, ev.OperatorID, ev.Times)
 }
 
+// callBody renders one voice-call control transition for the console feed. The
+// state is the closed set from model.CallState; the peer side is the call target
+// with its cached nickname resolved like every other event.
+func (l *qqLink) callBody(ev model.Event) string {
+	peer := l.peerNickFor(ev.UserID)
+	switch ev.State {
+	case model.CallStateCalling:
+		return fmt.Sprintf("音频通话: 正在呼叫 %s ...", peer)
+	case model.CallStateRinging:
+		return fmt.Sprintf("音频通话: %s 来电响铃...", peer)
+	case model.CallStateConnected:
+		return fmt.Sprintf("音频通话: 与 %s 通话中...", peer)
+	case model.CallStateHangup, model.CallStateEnded:
+		return fmt.Sprintf("音频通话: 与 %s 已挂断", peer)
+	case model.CallStateFailed:
+		return fmt.Sprintf("音频通话: 向 %s 发起失败", peer)
+	case model.CallStateTimeout:
+		return fmt.Sprintf("音频通话: 向 %s 呼叫超时", peer)
+	default: // dialing, requested, unverified
+		return fmt.Sprintf("音频通话: 向 %s 发起通话中...", peer)
+	}
+}
+
+// opWho renders the operator side of a group notice: "我" when this account
+// acted, the resolved nickname otherwise, or empty when no operator is known.
+func opWho(ev model.Event) string {
+	if ev.OperatorID == 0 {
+		return ""
+	}
+	if ev.SelfUIN > 0 && ev.OperatorID == ev.SelfUIN {
+		return "我"
+	}
+	return person(ev.TargetNick, ev.OperatorID)
+}
+
 func muteBody(ev model.Event) string {
+	// Whole-group mute rides user 0 with a negative duration (on) or zero (off).
+	if ev.UserID == 0 {
+		op := opWho(ev)
+		if ev.Duration < 0 {
+			if op != "" {
+				return fmt.Sprintf("全体禁言: 在%s（操作 %s）", conversation(ev), op)
+			}
+			return fmt.Sprintf("全体禁言: 在%s", conversation(ev))
+		}
+		if op != "" {
+			return fmt.Sprintf("解除全体禁言: 在%s（操作 %s）", conversation(ev), op)
+		}
+		return fmt.Sprintf("解除全体禁言: 在%s", conversation(ev))
+	}
 	who := person(ev.Nick, ev.UserID)
+	op := opWho(ev)
 	if ev.Duration <= 0 {
+		if op != "" {
+			return fmt.Sprintf("解除禁言: %s 在%s（操作 %s）", who, conversation(ev), op)
+		}
 		return fmt.Sprintf("解除禁言: %s 在%s", who, conversation(ev))
+	}
+	if op != "" {
+		return fmt.Sprintf("禁言: %s 在%s %d分钟（操作 %s）", who, conversation(ev), ev.Duration/60, op)
 	}
 	return fmt.Sprintf("禁言: %s 在%s %d分钟", who, conversation(ev), ev.Duration/60)
 }

@@ -100,6 +100,7 @@ func fromSegment(seg rawSegment) (model.Element, bool, error) {
 		return model.Element{Type: model.ElemText, Text: strOf(seg.Data, "text")}, true, nil
 	case "at":
 		qq := strings.TrimSpace(strOf(seg.Data, "qq"))
+		name := strOf(seg.Data, "name")
 		if strings.EqualFold(qq, "all") {
 			return model.Element{Type: model.ElemAt, UIN: 0}, true, nil
 		}
@@ -107,7 +108,7 @@ func fromSegment(seg rawSegment) (model.Element, bool, error) {
 		if err != nil {
 			return model.Element{}, false, fmt.Errorf("at.qq: must be a number or \"all\"")
 		}
-		return model.Element{Type: model.ElemAt, UIN: v}, true, nil
+		return model.Element{Type: model.ElemAt, UIN: v, AtName: name}, true, nil
 	case "face":
 		return model.Element{Type: model.ElemFace, FaceID: intOf(seg.Data, "id")}, true, nil
 	case "reply":

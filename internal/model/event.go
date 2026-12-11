@@ -32,7 +32,19 @@ const (
 	KindProfileLike     Kind = "profile_like"
 	KindBotOffline      Kind = "bot_offline"
 	KindMeta            Kind = "meta"
-	KindUnknown         Kind = "unknown"
+	// KindBFCallState carries one BreezeFlow call-control transition. It is an
+	// extension event (notice_type=bf_call_state) rather than OneBot v11 core.
+	KindBFCallState Kind = "bf_call_state"
+	// KindFriendDelete reports a friend removal (not a request).
+	KindFriendDelete Kind = "friend_delete"
+	// KindDeviceOnline/KindDeviceOffline report a device of this account or a
+	// watched peer going online/offline. They are extension notices
+	// (notice_type=notify) rather than OneBot v11 core types.
+	KindDeviceOnline  Kind = "device_online"
+	KindDeviceOffline Kind = "device_offline"
+	// KindGroupAnnouncement reports a group bulletin (announcement) change.
+	KindGroupAnnouncement Kind = "group_announcement"
+	KindUnknown           Kind = "unknown"
 )
 
 func (k Kind) IsMessage() bool {
@@ -59,8 +71,8 @@ type Event struct {
 	GroupID   int64
 	GroupName string
 
-	PeerID int64
-	UserID int64
+	PeerID     int64
+	UserID     int64
 	OperatorID int64
 	InvitedID  int64
 	InvitorID  int64
@@ -110,6 +122,18 @@ type Event struct {
 
 	Phase    string
 	Interval time.Duration
+
+	// Call-control facts for KindBFCallState. They ride the event so the
+	// projection needs no second lookup, and they carry no native pointers.
+	CallID    string
+	Direction string
+	State     string
+	RawCode   int
+	Message   string
+
+	// DeviceName/DeviceType describe one device for the online/offline notices.
+	DeviceName string
+	DeviceType string
 
 	Raw json.RawMessage
 }

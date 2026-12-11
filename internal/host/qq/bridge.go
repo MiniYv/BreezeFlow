@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,22 +27,44 @@ var bridgeJS string
 // BridgeVersion is embedded into bridge.js at install time; the runtime compares
 // it against the live bridge so a rebuilt binary refreshes the script without
 // touching QQ any other way.
-const BridgeVersion = 146
+const BridgeVersion = 183
 
-// BridgePort is where the JS side listens for calls.
+// bridgeToken gates the loopback call server. It is set once before install and
+// read afterwards, so no locking is needed.
+var bridgeToken string
+
+// SetBridgeToken sets the shared secret guarding the loopback call server.
+func SetBridgeToken(t string) { bridgeToken = t }
+
+// BridgePort is where the JS side listens for calls. Kept fixed: the live
+// bridge inside QQ persists across obrtd restarts, so a changing port would
+// desync until QQ itself restarts.
 const BridgePort = 30011
 
-// EventPort receives pushed events.
+// EventPort receives pushed events. Kept fixed for the same reason: the bridge
+// script installed inside QQ still posts to the port it was built with.
 const EventPort = 30012
 
 // listenerNames covers the callbacks this build of QQ dispatches. A name QQ
 // never calls costs nothing; a missing one loses the event.
+// onMsgInfoListUpdate/onMsgInfoListAdd stay registered: a recall's gray tip can
+// arrive through them, so dropping them made recalls intermittent.
 var listenerNames = []string{
 	"onRecvMsg", "onRecvSysMsg", "onMsgInfoListUpdate", "onMsgInfoListAdd",
 	"onAddSendMsg", "onMsgRecall", "onMsgDelete", "onMsgBoxChanged",
 	"onMsgAbstractUpdate", "onKickedOffLine", "onRecvOnlineFileMsg",
 	"onRichMediaDownloadComplete", "onGroupFileInfoUpdate",
 	"onContactUnreadCntUpdate", "onInputStatusPush", "onUserOnlineStatusChanged",
+	"onLineDev",
+}
+
+// bridgeAddr returns the loopback call URL. An env override lets a test point
+// the service at a fake bridge instead of the live one on the fixed port.
+func bridgeAddr() string {
+	if p := os.Getenv("BREEZEFLOW_BRIDGE_PORT"); p != "" {
+		return "http://127.0.0.1:" + p + "/call"
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/call", BridgePort)
 }
 
 // Call is one atomic QQ API call, executed inside QQ and answered in the same
@@ -93,12 +116,14 @@ func (c *Call) do(ctx context.Context, out any) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		fmt.Sprintf("http://127.0.0.1:%d/call", BridgePort), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, bridgeAddr(), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("content-type", "application/json")
+	if bridgeToken != "" {
+		req.Header.Set("x-bf-token", bridgeToken)
+	}
 	resp, err := c.svc.http.Do(req)
 	if err != nil {
 		c.svc.markBridgeDown()
@@ -225,6 +250,7 @@ func BridgeSource() string {
 	src = strings.ReplaceAll(src, "{{bridgePort}}", fmt.Sprintf("%d", BridgePort))
 	src = strings.ReplaceAll(src, "{{eventPort}}", fmt.Sprintf("%d", EventPort))
 	src = strings.ReplaceAll(src, "{{bridgeVer}}", strconv.Itoa(BridgeVersion))
+	src = strings.ReplaceAll(src, "{{bridgeToken}}", bridgeToken)
 	src = strings.ReplaceAll(src, "{{inboxPath}}", strings.ReplaceAll(InboxPath, `\`, `\\`))
 	names := make([]string, 0, len(listenerNames))
 	for _, n := range listenerNames {

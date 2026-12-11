@@ -42,8 +42,50 @@ func TestBuildAtAll(t *testing.T) {
 		t.Fatalf("build: %v", err)
 	}
 	txt := elems[0]["textElement"].(map[string]any)
-	if txt["atType"] != atTypeAll || txt["atUid"] != "all" {
+	if txt["atType"] != 1 || txt["atUid"] != "all" || txt["atNtUid"] != "all" {
 		t.Fatalf("at all: %+v", txt)
+	}
+	if txt["content"] != "@全体成员" {
+		t.Fatalf("at all content: %+v", txt)
+	}
+}
+
+func TestAtTypeConstants(t *testing.T) {
+	// Pin QQ's native enum values so a future swap of the two constants fails.
+	if atTypeAll != 1 || atTypeOne != 2 {
+		t.Fatalf("atType constants wrong: all=%d one=%d", atTypeAll, atTypeOne)
+	}
+}
+
+func TestBuildAtOne(t *testing.T) {
+	s := &Service{uidCache: map[string]string{"10001": "u_test_peer"}}
+	elems, err := s.BuildElements([]OutElement{{Type: "at", UIN: 10001, Name: "Alice"}}, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	txt := elems[0]["textElement"].(map[string]any)
+	// A single-person mention must use atType 2 (One) with the numeric uin in
+	// atUid and the uid in atNtUid; atType 1 (All) turned it into an @everyone.
+	if txt["atType"] != 2 || txt["atUid"] != "10001" || txt["atNtUid"] != "u_test_peer" {
+		t.Fatalf("at one: %+v", txt)
+	}
+	if txt["content"] != "@Alice" {
+		t.Fatalf("at one content: %+v", txt)
+	}
+}
+
+func TestBuildAtOneFallsBackToUin(t *testing.T) {
+	s := &Service{uidCache: map[string]string{"10002": "u_other"}}
+	elems, err := s.BuildElements([]OutElement{{Type: "at", UIN: 10002}}, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	txt := elems[0]["textElement"].(map[string]any)
+	if txt["content"] != "@10002" {
+		t.Fatalf("fallback content must be the uin: %+v", txt)
+	}
+	if txt["atType"] != 2 {
+		t.Fatalf("fallback atType: %+v", txt)
 	}
 }
 

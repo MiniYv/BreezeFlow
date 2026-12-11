@@ -192,7 +192,16 @@ func TestInjectMessageIsQueryableThroughEngineStore(t *testing.T) {
 	ev := model.Event{Kind: model.KindGroupMessage, Time: time.Unix(1700000000, 0), GroupID: 20001, UserID: 10002, Seq: 123, Elements: []model.Element{{Type: model.ElemAt, UIN: 10001, AtName: "bot", Summary: "@bot"}, {Type: model.ElemText, Text: "hi"}}}
 	e.Event(ev)
 	id := ev.MessageID()
-	rec, ok := e.Lookup(id)
+	// Live-event persistence is async; poll until the goroutine commits.
+	var rec model.MessageRecord
+	var ok bool
+	for i := 0; i < 200; i++ {
+		rec, ok = e.Lookup(id)
+		if ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if !ok {
 		t.Fatalf("injected id %d not stored", id)
 	}

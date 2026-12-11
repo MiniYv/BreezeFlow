@@ -193,8 +193,10 @@ fi
 echo
 for i in $(seq 1 40); do
   sleep 2
-  if curl -s -m 3 -X POST http://127.0.0.1:30011/call \
-      -H 'content-type: application/json' -d '{"name":"status","args":[]}' | grep -q hasSession; then
+  # The bridge call port now requires an auth token; probe the OneBot HTTP
+  # endpoint instead, which has no token and proves the daemon is serving.
+  if curl -s -m 3 -X POST http://127.0.0.1:3000/ \
+      -H 'content-type: application/json' -d '{"action":"get_login_info","params":{}}' | grep -q retcode; then
     echo "READY"
     echo "  WebUI  http://127.0.0.1:9420"
     if [ -n "$QR_FLAG" ]; then
@@ -206,6 +208,6 @@ for i in $(seq 1 40); do
   fi
 done
 
-echo "FAILED: the bridge did not answer on 30011" >&2
+echo "FAILED: the daemon did not answer on 3000" >&2
 echo "  see $ROOT/data/obrtd.log and $PROFILE/qq.log" >&2
 exit 1

@@ -181,6 +181,54 @@ func (e *Engine) SetQQAvatar(ctx context.Context, path string) error {
 	return h.SetQQAvatar(ctx, path)
 }
 
+// StrangerInfo delegates to hosts that expose stranger profiles; other sources
+// report unsupported so get_stranger_info falls back to an unknown sex.
+func (e *Engine) StrangerInfo(ctx context.Context, uin int64) (model.StrangerInfo, error) {
+	h, ok := e.host.(interface {
+		StrangerInfo(context.Context, int64) (model.StrangerInfo, error)
+	})
+	if !ok {
+		return model.StrangerInfo{}, fmt.Errorf("stranger profile unsupported by this source")
+	}
+	return h.StrangerInfo(ctx, uin)
+}
+
+// GroupHonor delegates to hosts that expose group honor leaderboards; other
+// sources report unsupported so get_group_honor_info fails cleanly.
+func (e *Engine) GroupHonor(ctx context.Context, groupID int64, honorType string) (model.GroupHonorInfo, error) {
+	h, ok := e.host.(interface {
+		GroupHonor(context.Context, int64, string) (model.GroupHonorInfo, error)
+	})
+	if !ok {
+		return model.GroupHonorInfo{}, fmt.Errorf("group honor unsupported by this source")
+	}
+	return h.GroupHonor(ctx, groupID, honorType)
+}
+
+// GroupInfo delegates to hosts that expose group profiles; other sources report
+// unsupported so get_group_info and get_group_detail_info fail cleanly.
+func (e *Engine) GroupInfo(ctx context.Context, groupID int64, force bool) (model.GroupInfo, error) {
+	h, ok := e.host.(interface {
+		GroupInfo(context.Context, int64, bool) (model.GroupInfo, error)
+	})
+	if !ok {
+		return model.GroupInfo{}, fmt.Errorf("group info unsupported by this source")
+	}
+	return h.GroupInfo(ctx, groupID, force)
+}
+
+// GroupAtAllRemain delegates to hosts that expose the @all budget; other sources
+// report unsupported so get_group_at_all_remain fails cleanly.
+func (e *Engine) GroupAtAllRemain(ctx context.Context, groupID int64) (model.GroupAtAllRemain, error) {
+	h, ok := e.host.(interface {
+		GroupAtAllRemain(context.Context, int64) (model.GroupAtAllRemain, error)
+	})
+	if !ok {
+		return model.GroupAtAllRemain{}, fmt.Errorf("group @all query unsupported by this source")
+	}
+	return h.GroupAtAllRemain(ctx, groupID)
+}
+
 func (e *Engine) Start() {
 	e.mu.Lock()
 	e.started = time.Now()
@@ -509,7 +557,10 @@ func (e *Engine) Event(ev model.Event) {
 	}
 	switch ev.Kind {
 	case model.KindFriendMessage, model.KindGroupMessage, model.KindTempMessage:
-		e.rememberMessage(ev, firstOut)
+		// Persist off the event path: BoltDB commits fsync, which would otherwise
+		// stall the next inbound event by the full write latency. History paths
+		// call rememberMessage synchronously themselves.
+		go e.rememberMessage(ev, firstOut)
 		e.updateSentSeq(ev)
 	}
 }
@@ -527,4 +578,351 @@ func (e *Engine) statusBody() (int64, map[string]any) {
 func (e *Engine) statusBodyMap() map[string]any {
 	_, m := e.statusBody()
 	return m
+}
+
+// CallStart places one outbound voice call; a host without call control is
+// reported as unsupported.
+func (e *Engine) CallStart(ctx context.Context, userID int64, opts model.CallOptions) (model.CallState, error) {
+	h, ok := e.host.(interface {
+		CallStart(ctx context.Context, userID int64, opts model.CallOptions) (model.CallState, error)
+	})
+	if !ok {
+		return model.CallState{}, fmt.Errorf("call control is not supported by this host")
+	}
+	return h.CallStart(ctx, userID, opts)
+}
+
+// CallHangup ends one call; the host keeps this idempotent.
+func (e *Engine) CallHangup(ctx context.Context, callID string) (model.CallState, error) {
+	h, ok := e.host.(interface {
+		CallHangup(ctx context.Context, callID string) (model.CallState, error)
+	})
+	if !ok {
+		return model.CallState{}, fmt.Errorf("call control is not supported by this host")
+	}
+	return h.CallHangup(ctx, callID)
+}
+
+// CallState queries one call without changing it.
+func (e *Engine) CallState(ctx context.Context, callID string) (model.CallState, error) {
+	h, ok := e.host.(interface {
+		CallState(ctx context.Context, callID string) (model.CallState, error)
+	})
+	if !ok {
+		return model.CallState{}, fmt.Errorf("call control is not supported by this host")
+	}
+	return h.CallState(ctx, callID)
+}
+
+// EmitCallState projects one host transition as a bf_call_state event.
+func (e *Engine) EmitCallState(s model.CallState) {
+	e.InjectEvent(model.Event{
+		Kind:      model.KindBFCallState,
+		Time:      time.Now(),
+		SelfUIN:   e.SelfID(),
+		UserID:    s.UserID,
+		CallID:    s.CallID,
+		Direction: s.Direction,
+		State:     s.State,
+		RawCode:   s.RawCode,
+		Message:   s.Message,
+	})
+}
+
+// FetchCustomFaces lists the account's saved stickers; a host without the
+// capability is reported as unsupported.
+func (e *Engine) FetchCustomFaces(ctx context.Context, count int) ([]model.CustomFace, error) {
+	h, ok := e.host.(interface {
+		FetchCustomFaces(context.Context, int) ([]model.CustomFace, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("custom face is not supported by this source")
+	}
+	return h.FetchCustomFaces(ctx, count)
+}
+
+// AddCustomFace uploads one image into the saved stickers.
+func (e *Engine) AddCustomFace(ctx context.Context, source, name string) (string, error) {
+	h, ok := e.host.(interface {
+		AddCustomFace(context.Context, string, string) (string, error)
+	})
+	if !ok {
+		return "", fmt.Errorf("custom face is not supported by this source")
+	}
+	return h.AddCustomFace(ctx, source, name)
+}
+
+// DeleteCustomFace removes one saved sticker.
+func (e *Engine) DeleteCustomFace(ctx context.Context, faceID string) error {
+	h, ok := e.host.(interface {
+		DeleteCustomFace(context.Context, string) error
+	})
+	if !ok {
+		return fmt.Errorf("custom face is not supported by this source")
+	}
+	return h.DeleteCustomFace(ctx, faceID)
+}
+
+// ModifyCustomFace rewrites one sticker's remark.
+func (e *Engine) ModifyCustomFace(ctx context.Context, faceID, name string) error {
+	h, ok := e.host.(interface {
+		ModifyCustomFace(context.Context, string, string) error
+	})
+	if !ok {
+		return fmt.Errorf("custom face is not supported by this source")
+	}
+	return h.ModifyCustomFace(ctx, faceID, name)
+}
+
+// MoveCustomFaceToFront moves one sticker to the front of the list.
+func (e *Engine) MoveCustomFaceToFront(ctx context.Context, faceID string) error {
+	h, ok := e.host.(interface {
+		MoveCustomFaceToFront(context.Context, string) error
+	})
+	if !ok {
+		return fmt.Errorf("custom face is not supported by this source")
+	}
+	return h.MoveCustomFaceToFront(ctx, faceID)
+}
+
+// HandleFriendRequest delegates friend-request handling to capable hosts.
+func (e *Engine) HandleFriendRequest(ctx context.Context, flag string, approve bool, remark string) error {
+	h, ok := e.host.(interface {
+		HandleFriendRequest(context.Context, string, bool, string) error
+	})
+	if !ok {
+		return fmt.Errorf("friend requests unsupported by this source")
+	}
+	return h.HandleFriendRequest(ctx, flag, approve, remark)
+}
+
+// DeleteFriend delegates friend deletion to capable hosts.
+func (e *Engine) DeleteFriend(ctx context.Context, userID int64, uid string) error {
+	h, ok := e.host.(interface {
+		DeleteFriend(context.Context, int64, string) error
+	})
+	if !ok {
+		return fmt.Errorf("friend deletion unsupported by this source")
+	}
+	return h.DeleteFriend(ctx, userID, uid)
+}
+
+// SetFriendRemark delegates friend remark updates to capable hosts.
+func (e *Engine) SetFriendRemark(ctx context.Context, userID int64, remark string) error {
+	h, ok := e.host.(interface {
+		SetFriendRemark(context.Context, int64, string) error
+	})
+	if !ok {
+		return fmt.Errorf("friend remark unsupported by this source")
+	}
+	return h.SetFriendRemark(ctx, userID, remark)
+}
+
+// FriendsWithCategory delegates the categorized friend list to capable hosts.
+func (e *Engine) FriendsWithCategory(ctx context.Context) ([]map[string]any, error) {
+	h, ok := e.host.(interface {
+		FriendsWithCategory(context.Context) ([]map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("categorized friends unsupported by this source")
+	}
+	return h.FriendsWithCategory(ctx)
+}
+
+// UploadGroupFile delegates group file upload to capable hosts.
+func (e *Engine) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string) (string, error) {
+	h, ok := e.host.(interface {
+		UploadGroupFile(context.Context, int64, string, string, string) (string, error)
+	})
+	if !ok {
+		return "", fmt.Errorf("group files unsupported by this source")
+	}
+	return h.UploadGroupFile(ctx, groupID, file, name, folder)
+}
+
+// UploadPrivateFile delegates private file upload to capable hosts.
+func (e *Engine) UploadPrivateFile(ctx context.Context, userID int64, file, name string) (string, error) {
+	h, ok := e.host.(interface {
+		UploadPrivateFile(context.Context, int64, string, string) (string, error)
+	})
+	if !ok {
+		return "", fmt.Errorf("private files unsupported by this source")
+	}
+	return h.UploadPrivateFile(ctx, userID, file, name)
+}
+
+// GroupRootFiles delegates root directory listing to capable hosts.
+func (e *Engine) GroupRootFiles(ctx context.Context, groupID int64) (model.GroupFileListing, error) {
+	h, ok := e.host.(interface {
+		GroupRootFiles(context.Context, int64) (model.GroupFileListing, error)
+	})
+	if !ok {
+		return model.GroupFileListing{}, fmt.Errorf("group files unsupported by this source")
+	}
+	return h.GroupRootFiles(ctx, groupID)
+}
+
+// GroupFilesByFolder delegates directory listing to capable hosts.
+func (e *Engine) GroupFilesByFolder(ctx context.Context, groupID int64, folderID string) (model.GroupFileListing, error) {
+	h, ok := e.host.(interface {
+		GroupFilesByFolder(context.Context, int64, string) (model.GroupFileListing, error)
+	})
+	if !ok {
+		return model.GroupFileListing{}, fmt.Errorf("group files unsupported by this source")
+	}
+	return h.GroupFilesByFolder(ctx, groupID, folderID)
+}
+
+// CreateGroupFolder delegates folder creation to capable hosts.
+func (e *Engine) CreateGroupFolder(ctx context.Context, groupID int64, name, parentID string) (model.GroupFolderInfo, error) {
+	h, ok := e.host.(interface {
+		CreateGroupFolder(context.Context, int64, string, string) (model.GroupFolderInfo, error)
+	})
+	if !ok {
+		return model.GroupFolderInfo{}, fmt.Errorf("group files unsupported by this source")
+	}
+	return h.CreateGroupFolder(ctx, groupID, name, parentID)
+}
+
+// MoveGroupFile delegates file move to capable hosts.
+func (e *Engine) MoveGroupFile(ctx context.Context, groupID int64, fileID, targetFolderID string) error {
+	h, ok := e.host.(interface {
+		MoveGroupFile(context.Context, int64, string, string) error
+	})
+	if !ok {
+		return fmt.Errorf("group files unsupported by this source")
+	}
+	return h.MoveGroupFile(ctx, groupID, fileID, targetFolderID)
+}
+
+// GroupSystemMsg delegates group system-message queries to capable hosts.
+func (e *Engine) GroupSystemMsg(ctx context.Context, status string, count int32) ([]map[string]any, error) {
+	h, ok := e.host.(interface {
+		GroupSystemMsg(context.Context, string, int32) ([]map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("request queue unsupported by this source")
+	}
+	return h.GroupSystemMsg(ctx, status, count)
+}
+
+// DoubtFriendsAddRequest delegates doubt-friend request queries to capable hosts.
+func (e *Engine) DoubtFriendsAddRequest(ctx context.Context, count int32) ([]map[string]any, error) {
+	h, ok := e.host.(interface {
+		DoubtFriendsAddRequest(context.Context, int32) ([]map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("request queue unsupported by this source")
+	}
+	return h.DoubtFriendsAddRequest(ctx, count)
+}
+
+// SetDoubtFriendsAddRequest delegates doubt-friend request handling to capable hosts.
+func (e *Engine) SetDoubtFriendsAddRequest(ctx context.Context, flag string, approve bool, remark string) error {
+	h, ok := e.host.(interface {
+		SetDoubtFriendsAddRequest(context.Context, string, bool, string) error
+	})
+	if !ok {
+		return fmt.Errorf("request queue unsupported by this source")
+	}
+	return h.SetDoubtFriendsAddRequest(ctx, flag, approve, remark)
+}
+
+// OnlineClients delegates online-device queries to capable hosts.
+func (e *Engine) OnlineClients(ctx context.Context) ([]map[string]any, error) {
+	h, ok := e.host.(interface {
+		OnlineClients(context.Context) ([]map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("online status unsupported by this source")
+	}
+	return h.OnlineClients(ctx)
+}
+
+// SetOnlineStatus delegates online-status updates to capable hosts.
+func (e *Engine) SetOnlineStatus(ctx context.Context, status, extStatus, batteryStatus int) error {
+	h, ok := e.host.(interface {
+		SetOnlineStatus(context.Context, int, int, int) error
+	})
+	if !ok {
+		return fmt.Errorf("online status unsupported by this source")
+	}
+	return h.SetOnlineStatus(ctx, status, extStatus, batteryStatus)
+}
+
+// SetInputStatus delegates input-status requests to capable hosts.
+func (e *Engine) SetInputStatus(ctx context.Context, chatType int, toUID int64, eventType int) error {
+	h, ok := e.host.(interface {
+		SetInputStatus(context.Context, int, int64, int) error
+	})
+	if !ok {
+		return fmt.Errorf("input status unsupported by this source")
+	}
+	return h.SetInputStatus(ctx, chatType, toUID, eventType)
+}
+
+// SetSelfLongNick delegates long-nick updates to capable hosts.
+func (e *Engine) SetSelfLongNick(ctx context.Context, longNick string) error {
+	h, ok := e.host.(interface {
+		SetSelfLongNick(context.Context, string) error
+	})
+	if !ok {
+		return fmt.Errorf("profile updates unsupported by this source")
+	}
+	return h.SetSelfLongNick(ctx, longNick)
+}
+
+// SetQQProfile delegates profile updates to capable hosts.
+func (e *Engine) SetQQProfile(ctx context.Context, nickname, personalNote string, sex int, birthday string) error {
+	h, ok := e.host.(interface {
+		SetQQProfile(context.Context, string, string, int, string) error
+	})
+	if !ok {
+		return fmt.Errorf("profile updates unsupported by this source")
+	}
+	return h.SetQQProfile(ctx, nickname, personalNote, sex, birthday)
+}
+
+// GroupShutList delegates mute-list queries to capable hosts.
+func (e *Engine) GroupShutList(ctx context.Context, groupID int64) ([]map[string]any, error) {
+	h, ok := e.host.(interface {
+		GroupShutList(context.Context, int64) ([]map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("group notices unsupported by this source")
+	}
+	return h.GroupShutList(ctx, groupID)
+}
+
+// GroupNotice delegates group-notice queries to capable hosts.
+func (e *Engine) GroupNotice(ctx context.Context, groupID int64) ([]map[string]any, error) {
+	h, ok := e.host.(interface {
+		GroupNotice(context.Context, int64) ([]map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("group notices unsupported by this source")
+	}
+	return h.GroupNotice(ctx, groupID)
+}
+
+// SendGroupNotice delegates group-notice publishing to capable hosts.
+func (e *Engine) SendGroupNotice(ctx context.Context, groupID int64, content, image string) error {
+	h, ok := e.host.(interface {
+		SendGroupNotice(context.Context, int64, string, string) error
+	})
+	if !ok {
+		return fmt.Errorf("group notices unsupported by this source")
+	}
+	return h.SendGroupNotice(ctx, groupID, content, image)
+}
+
+// PttText delegates voice transcription to capable hosts.
+func (e *Engine) PttText(ctx context.Context, messageID int64) (string, error) {
+	h, ok := e.host.(interface {
+		PttText(context.Context, int64) (string, error)
+	})
+	if !ok {
+		return "", fmt.Errorf("voice transcription unsupported by this source")
+	}
+	return h.PttText(ctx, messageID)
 }

@@ -133,6 +133,13 @@ $cfg = @'
           "role": "Universal"
         },
         "servers": []
+      },
+      "qzone": {
+        "enabled": true,
+        "credentialTtlSec": 300,
+        "pollEnabled": false,
+        "pollIntervalSec": 60,
+        "requestTimeoutMs": 15000
       }
     }
   ]

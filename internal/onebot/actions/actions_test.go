@@ -432,6 +432,37 @@ func TestLikeTimesBound(t *testing.T) {
 	}
 }
 
+// strangerDeps adds the optional stranger-profile capability to fakeDeps.
+type strangerDeps struct {
+	*fakeDeps
+	info model.StrangerInfo
+	err  error
+}
+
+func (s *strangerDeps) StrangerInfo(context.Context, int64) (model.StrangerInfo, error) {
+	return s.info, s.err
+}
+
+func TestStrangerInfoReportsRealSex(t *testing.T) {
+	deps := &strangerDeps{fakeDeps: &fakeDeps{online: true}, info: model.StrangerInfo{Nickname: "alice", Sex: "female", Age: 24}}
+	r := newRegistry(deps)
+
+	res := call(t, r, "get_stranger_info", map[string]any{"user_id": 10002})
+	if res.Status != "ok" {
+		t.Fatalf("get_stranger_info: %+v", res)
+	}
+	m := res.Data.(map[string]any)
+	if m["sex"] != "female" || m["age"] != 24 || m["nickname"] != "alice" {
+		t.Fatalf("stranger payload: %+v", m)
+	}
+
+	// Without the optional capability the action still answers, with unknown sex.
+	res = call(t, newRegistry(&fakeDeps{online: true}), "get_stranger_info", map[string]any{"user_id": 10002})
+	if res.Status != "ok" || res.Data.(map[string]any)["sex"] != "unknown" {
+		t.Fatalf("fallback sex must be unknown: %+v", res)
+	}
+}
+
 func TestActionFailureMapping(t *testing.T) {
 	deps := &fakeDeps{online: true, sendErr: errors.New("boom")}
 	r := newRegistry(deps)

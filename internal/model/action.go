@@ -17,6 +17,11 @@ const (
 	RetInternal      = 1200
 	RetBadRequest    = 1400
 	RetUnauthorized  = 1401
+	// RetCallUnverified means the native hand-off happened but no call session
+	// was observed, so the call was not really placed.
+	RetCallUnverified = 1402
+	// RetCallRefused means the native layer threw or refused the request.
+	RetCallRefused   = 1403
 	RetUnknownAction = 1404
 )
 
@@ -127,10 +132,67 @@ type Friend struct {
 	Remark   string
 }
 
+// StrangerInfo is one stranger's profile as the host reports it. Sex is already
+// normalised to OneBot's words: "male", "female", or "unknown".
+type StrangerInfo struct {
+	Nickname string
+	Sex      string
+	Age      int32
+}
+
 // Group is one entry of the group list.
 type Group struct {
 	Code int64
 	Name string
+}
+
+// GroupInfo is one group's profile as the host reports it. The curated fields
+// are what get_group_info surfaces; Detail carries the full native record for
+// get_group_detail_info.
+type GroupInfo struct {
+	GroupID            int64
+	GroupName          string
+	GroupRemark        string
+	MemberCount        int64
+	MaxMemberCount     int64
+	OwnerID            int64
+	CreateTime         int64
+	GroupLevel         int64
+	GroupMemo          string
+	GroupDescription   string
+	ShutUpAllTimestamp int64
+	ActiveMemberCount  int64
+	IsFreeze           bool
+	IsTop              bool
+	Detail             map[string]any
+}
+
+// GroupAtAllRemain is one group's @all budget for this account.
+type GroupAtAllRemain struct {
+	CanAtAll    bool
+	RemainGroup int64
+	RemainUin   int64
+}
+
+// HonorItem is one entry in a group honor leaderboard.
+type HonorItem struct {
+	UserID      int64  `json:"user_id"`
+	Nickname    string `json:"nickname"`
+	Avatar      string `json:"avatar"`
+	Description string `json:"description"`
+	DayCount    int32  `json:"day_count"`
+}
+
+// GroupHonorInfo is the get_group_honor_info payload. Categories the source
+// cannot answer stay empty; CurrentTalkative is nil when there is no holder.
+type GroupHonorInfo struct {
+	GroupID          int64       `json:"group_id"`
+	CurrentTalkative *HonorItem  `json:"current_talkative"`
+	TalkativeList    []HonorItem `json:"talkative_list"`
+	PerformerList    []HonorItem `json:"performer_list"`
+	LegendList       []HonorItem `json:"legend_list"`
+	StrongNewbieList []HonorItem `json:"strong_newbie_list"`
+	EmotionList      []HonorItem `json:"emotion_list"`
 }
 
 type MessageRecord struct {

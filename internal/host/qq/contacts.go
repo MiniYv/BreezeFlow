@@ -226,7 +226,6 @@ func (s *Service) memberFromList(ctx context.Context, groupCode int64, uid strin
 	return GroupMember{}, false
 }
 
-
 // PeerNick resolves the current nickname of one account by its uid.
 func (s *Service) PeerNick(ctx context.Context, uid string) (string, error) {
 	entries := s.profileNames(ctx, []string{uid})
@@ -251,4 +250,30 @@ func (s *Service) StrangerNick(ctx context.Context, uin int64) (string, error) {
 		return e.Nick, nil
 	}
 	return "", nil
+}
+
+// StrangerProfile is what the profile store reports about one stranger. Sex and
+// Age are QQ's raw numbers: 1 is male, 2 female, anything else unknown.
+type StrangerProfile struct {
+	Nick string
+	Sex  int32
+	Age  int32
+}
+
+// StrangerProfile reads a stranger's nick, sex and age through the by-uin detail
+// route already used to resolve uids. A failure yields the zero value instead of
+// an error, so the caller keeps the record rather than dropping it.
+func (s *Service) StrangerProfile(ctx context.Context, uin int64) (StrangerProfile, error) {
+	if uin <= 0 {
+		return StrangerProfile{}, nil
+	}
+	var reply struct {
+		Nick string `json:"nick"`
+		Sex  int32  `json:"sex"`
+		Age  int32  `json:"age"`
+	}
+	if err := s.Call("strangerProfile", strconv.FormatInt(uin, 10)).Do(ctx, &reply); err != nil {
+		return StrangerProfile{}, err
+	}
+	return StrangerProfile{Nick: reply.Nick, Sex: reply.Sex, Age: reply.Age}, nil
 }

@@ -10,6 +10,7 @@ package manager
 import (
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,8 +18,18 @@ import (
 	"time"
 )
 
-// MediaPort is where cached media is served.
-const MediaPort = 30013
+// MediaPort is where cached media is served. Internal loopback port, picked
+// from a free range at startup like the bridge ports.
+var MediaPort = freeLoopbackPort()
+
+func freeLoopbackPort() int {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
 
 // MediaURL builds the address a consumer fetches for one cache key.
 func MediaURL(key string) string {

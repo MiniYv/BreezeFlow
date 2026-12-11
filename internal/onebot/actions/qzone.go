@@ -123,6 +123,12 @@ func qzoneActions(deps Deps) []def {
 			tid := str("tid", true)
 			right := int(integer("ugc_right", 1))
 			res, err = q.Rights(ctx, tid, right, list("target_uins"))
+		case "get_cookies":
+			cookies, bkn, cerr := q.CookieString(ctx)
+			if cerr != nil {
+				return model.Fail(model.RetFailed, "qzone get_cookies: %v", cerr)
+			}
+			return model.OK(map[string]any{"cookies": cookies, "bkn": bkn})
 		}
 		if b.Failed() {
 			return model.Fail(model.RetBadRequest, "%s", b.Error())
@@ -148,6 +154,7 @@ func qzoneActions(deps Deps) []def {
 		{"comment_qzone", "评论说说", []ParamDoc{{Name: "host_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "评论内容"}, {Name: "richval", Type: "string", Desc: "图片评论 richval"}}},
 		{"reply_qzone_comment", "回复说说评论", []ParamDoc{{Name: "host_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "回复内容"}, {Name: "comment_id", Type: "string", Required: true, Desc: "评论 ID"}, {Name: "comment_uin", Type: "string", Required: true, Desc: "被回复者 QQ 号"}}},
 		{"set_qzone_msg_right", "修改说说可见范围", []ParamDoc{{Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "ugc_right", Type: "integer", Required: true, Desc: "可见范围"}, {Name: "target_uins", Type: "string[]", Desc: "部分可见或不可见时的 QQ 号列表"}}},
+		{"get_cookies", "获取 QQ 空间登录 Cookies", []ParamDoc{{Name: "domain", Type: "string", Desc: "域名，默认 qzone.qq.com"}}},
 	} {
 		d := d
 		defs = append(defs, def{doc: Doc{Name: d.name, Category: "QQ空间", Summary: d.summary, Params: d.params}, run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult { return run(ctx, p, d.name) }})

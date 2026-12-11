@@ -53,12 +53,15 @@ func TestReplyUnresolvedKeepsSummary(t *testing.T) {
 
 	out, _ := p.Event(ev)
 	segs := out["message"].([]map[string]any)
-	data := segs[0]["data"].(map[string]any)
-	if data["id"] != "0" {
-		t.Fatalf("unresolved id must stay 0: %+v", data)
+	if segs[0]["type"] != "text" {
+		t.Fatalf("unresolved reply must degrade to text: %+v", segs[0])
 	}
+	data := segs[0]["data"].(map[string]any)
 	if data["text"] != "original text" {
 		t.Fatalf("summary text must be kept: %+v", data)
+	}
+	if _, hasID := data["id"]; hasID {
+		t.Fatalf("unresolved reply must not emit id: %+v", data)
 	}
 }
 

@@ -24,4 +24,5 @@ type Provider interface {
 	Comment(context.Context, string, string, string, string) (Response, error)
 	Reply(context.Context, string, string, string, string, string, string) (Response, error)
 	Rights(context.Context, string, int, []string) (Response, error)
+	CookieString(context.Context) (string, string, error)
 }

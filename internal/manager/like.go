@@ -59,6 +59,11 @@ func (l *qqLink) likeEventRaw(raw []byte, selfUIN int64) (model.Event, bool) {
 	} else {
 		ev.Time = time.Now()
 	}
+	// A startup or reconnect replays the sys-msg batch; a like older than the
+	// window is history, not news.
+	if time.Since(ev.Time) > 10*time.Minute {
+		return model.Event{}, false
+	}
 	if ev.OperatorID == 0 {
 		// No account number means the sender is not a known contact; the notice
 		// still carries the nickname, so it is worth emitting.

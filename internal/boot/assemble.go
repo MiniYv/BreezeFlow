@@ -118,28 +118,31 @@ func Assemble(opts Options) (*App, error) {
 	}
 	app := &App{Cfg: cfg, Log: log, Manager: mgr, cfgPath: cfgPath, version: version, QRPage: opts.QRPage}
 
+	// Resolve the shared secret up front: the bridge call server guards itself
+	// with it even when the web UI is disabled.
+	token, custom, err := ensureToken(dataDir, cfg.WebUI.Token, cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg.WebUI.Token = token
+	cfg.WebUI.TokenCustom = custom
+	// Temporary credentials rotate every boot and are printed once. Permanent
+	// credentials stay encrypted in configuration and are never echoed.
+	if custom {
+		app.Log.Infof("webui token: permanent token active (configured in obrt.json)")
+	} else {
+		app.Log.Infof("webui temporary token: %s", token)
+	}
+
 	// The UI is optional: without it this is a pure OneBot endpoint, which is the
 	// default because the protocol layer is what is being built.
 	if cfg.WebUI.Enabled {
-		token, custom, err := ensureToken(dataDir, cfg.WebUI.Token, cfgPath)
-		if err != nil {
-			return nil, err
-		}
-		cfg.WebUI.Token = token
-		cfg.WebUI.TokenCustom = custom
 		mcpToken := cfg.WebUI.MCPToken
 		if mcpToken != "" && isHexBlock(mcpToken) {
 			mcpToken, err = decryptTokenAny(mcpToken, dataDir)
 			if err != nil {
 				return nil, fmt.Errorf("boot: decrypt MCP token: %w", err)
 			}
-		}
-		// Temporary credentials rotate every boot and are printed once. Permanent
-		// credentials stay encrypted in configuration and are never echoed.
-		if custom {
-			app.Log.Infof("webui token: permanent token active (configured in obrt.json)")
-		} else {
-			app.Log.Infof("webui temporary token: %s", token)
 		}
 		app.Web = uiapi.New(uiapi.Config{
 			Host: cfg.WebUI.Host, Port: cfg.WebUI.Port, Token: token, Version: version,
@@ -198,9 +201,10 @@ func (a *App) Start(ctx context.Context) error {
 				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
 				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
 			},
-			UIN:      inst.Identity.UIN,
-			QRPage:   a.QRPage,
-			Nickname: inst.Identity.Nickname,
+			UIN:         inst.Identity.UIN,
+			QRPage:      a.QRPage,
+			Nickname:    inst.Identity.Nickname,
+			BridgeToken: a.Cfg.WebUI.Token,
 			Qzone: manager.QzoneConfig{
 				Enabled:        inst.Qzone.Enabled,
 				RequestTimeout: time.Duration(inst.Qzone.RequestTimeoutMs) * time.Millisecond,

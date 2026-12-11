@@ -12,7 +12,7 @@ import (
 // notification carries the summary prefixed with the sender.
 const (
 	sentHintLine = `[1795350775708][Main][QLogger][system-tray/TaskBarFlash] [TaskBarFlash] getIfNeedNotify:  10003 2 1 1 false false`
-	sentNotify   = `[1795350775708][Main][QLogger][notification-audio-service/NotificationAudioService] [notificationAudioService] onRecentContactNotification triggered isArray=true length=1 name=某群 summary=miniyv：捕获源自测769`
+	sentNotify   = `[1795350775708][Main][QLogger][notification-audio-service/NotificationAudioService] [notificationAudioService] onRecentContactNotification triggered isArray=true length=1 name=某群 summary=：捕获源自测769`
 )
 
 func TestNotificationBecomesGroupWithSelfSender(t *testing.T) {
@@ -31,7 +31,7 @@ func TestNotificationBecomesGroupWithSelfSender(t *testing.T) {
 		t.Fatalf("chat kind not filled from the hint: %q", std.Chat)
 	}
 
-	ev, ok := toModelEventSelf(std, 10001, "miniyv", nil)
+	ev, ok := toModelEventSelf(std, 10001, "", nil)
 	if !ok {
 		t.Fatal("no event")
 	}

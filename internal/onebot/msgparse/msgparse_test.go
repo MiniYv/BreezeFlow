@@ -109,6 +109,31 @@ func TestParseRejectsGarbage(t *testing.T) {
 	}
 }
 
+func TestParseAtKeepsName(t *testing.T) {
+	arr := `[{"type":"at","data":{"qq":"10001","name":"Alice"}}]`
+	elems, err := ParseMessage(json.RawMessage(arr), false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(elems) != 1 || elems[0].Type != model.ElemAt || elems[0].UIN != 10001 {
+		t.Fatalf("at: %+v", elems)
+	}
+	if elems[0].AtName != "Alice" {
+		t.Fatalf("at name must be kept for the send display: %+v", elems[0])
+	}
+}
+
+func TestParseAtAll(t *testing.T) {
+	arr := `[{"type":"at","data":{"qq":"all"}}]`
+	elems, err := ParseMessage(json.RawMessage(arr), false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(elems) != 1 || elems[0].Type != model.ElemAt || elems[0].UIN != 0 {
+		t.Fatalf("at all: %+v", elems)
+	}
+}
+
 func TestParseMediaSegments(t *testing.T) {
 	arr := `[{"type":"record","data":{"file":"http://x/a.mp3"}},
 	         {"type":"video","data":{"file":"base64://xx","thumb":"http://t/1.jpg"}},

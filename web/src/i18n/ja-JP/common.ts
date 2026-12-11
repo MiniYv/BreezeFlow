@@ -7,6 +7,8 @@ export default {
   close: "閉じる",
   openMenu: "メニューを開く",
   closeMenu: "メニューを閉じる",
+  collapseMenu: "メニューを折りたたむ",
+  expandMenu: "メニューを展開",
   navigation: "ナビゲーション",
   refresh: "更新",
   retry: "再試行",

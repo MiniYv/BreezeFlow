@@ -101,38 +101,72 @@ func (c *Client) uploadEndpoint(path string) string {
 // DecodeJSONP accepts JSON and common Qzone callback wrappers.
 func DecodeJSONP(body []byte) ([]byte, error) {
 	body = bytes.TrimSpace(body)
+	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
 	if len(body) == 0 {
 		return nil, errors.New("qzone: empty CGI response")
 	}
 	if json.Valid(body) {
 		return body, nil
 	}
-	// Some responses contain multiple callback calls; inspect the last call.
-	for _, name := range []string{"_Callback", "back", "callback"} {
-		prefix := []byte(name + "(")
-		start := bytes.LastIndex(body, prefix)
-		if start < 0 {
+	// A callback wrapper is name({...}); the name is irrelevant and the payload
+	// may contain ')' inside strings, so locate each JSON value by its balanced
+	// span instead of scanning for a closing bracket byte.
+	for i := 0; i < len(body); i++ {
+		if body[i] != '{' && body[i] != '[' {
 			continue
 		}
-		payload := body[start+len(prefix):]
-		if end := bytes.IndexByte(payload, ')'); end >= 0 {
-			candidate := bytes.TrimSpace(payload[:end])
-			if json.Valid(candidate) {
-				return candidate, nil
+		end := jsonValueEnd(body, i)
+		if end <= i {
+			continue
+		}
+		candidate := body[i : end+1]
+		if json.Valid(candidate) {
+			return candidate, nil
+		}
+	}
+	// Cap the echoed body so a huge callback reply cannot flood an error log.
+	return nil, fmt.Errorf("qzone: invalid JSON/JSONP response (len %d): %.160q", len(body), body)
+}
+
+// jsonValueEnd returns the index of the byte that closes the JSON value starting
+// at start (which must point at '{' or '['), or -1 when it never closes.
+func jsonValueEnd(body []byte, start int) int {
+	var stack []byte
+	inStr := false
+	esc := false
+	for i := start; i < len(body); i++ {
+		c := body[i]
+		if inStr {
+			switch {
+			case esc:
+				esc = false
+			case c == '\\':
+				esc = true
+			case c == '"':
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[':
+			stack = append(stack, c)
+		case '}', ']':
+			if len(stack) == 0 {
+				return -1
+			}
+			open := stack[len(stack)-1]
+			if (open == '{' && c != '}') || (open == '[' && c != ']') {
+				return -1
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i
 			}
 		}
 	}
-	end := bytes.LastIndexByte(body, '}')
-	if end >= 0 {
-		start := bytes.LastIndexByte(body[:end+1], '{')
-		if start >= 0 {
-			candidate := body[start : end+1]
-			if json.Valid(candidate) {
-				return candidate, nil
-			}
-		}
-	}
-	return nil, fmt.Errorf("qzone: invalid JSON/JSONP response: %q", string(body))
+	return -1
 }
 
 func decodeResponse(body []byte) (Response, error) {

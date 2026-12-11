@@ -7,6 +7,8 @@ export default {
   close: "Close",
   openMenu: "Open menu",
   closeMenu: "Close menu",
+  collapseMenu: "Collapse menu",
+  expandMenu: "Expand menu",
   navigation: "Navigation",
   refresh: "Refresh",
   retry: "Retry",

@@ -1,0 +1,64 @@
+@font-face {
+  font-family: "Great Vibes";
+  src: url("./assets/GreatVibes.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: block;
+}
+
+.splash-root {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(120% 120% at 50% 0%, #fdf2f8 0%, #f5f3ff 45%, #eef2ff 100%);
+  transition: opacity 0.6s ease;
+}
+
+.splash-root.splash-done {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.splash-stage {
+  width: min(84vw, 760px);
+}
+
+.splash-signature {
+  stroke-dasharray: 1400;
+  stroke-dashoffset: 1400;
+  animation: splash-draw 3.2s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.splash-fill {
+  fill-opacity: 0;
+  animation: splash-fill 1.2s ease 3s forwards;
+}
+
+@keyframes splash-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes splash-fill {
+  to {
+    fill-opacity: 1;
+  }
+}
+
+@keyframes splash-glow {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.splash-glow {
+  animation: splash-glow 3.2s ease-in-out forwards;
+}

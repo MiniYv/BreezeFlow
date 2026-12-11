@@ -7,6 +7,8 @@ export default {
   close: "关闭",
   openMenu: "打开菜单",
   closeMenu: "关闭菜单",
+  collapseMenu: "收起菜单",
+  expandMenu: "展开菜单",
   navigation: "导航菜单",
   refresh: "刷新",
   retry: "重试",

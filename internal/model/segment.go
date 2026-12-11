@@ -43,6 +43,12 @@ type Element struct {
 	Summary  string
 	Thumb    string
 
+	// Voice transcription metadata carried on record elements.
+	MD5       string
+	Format    int64
+	UUID      string
+	PttFileID int64
+
 	EmojiID string
 
 	ReplySeq      int64

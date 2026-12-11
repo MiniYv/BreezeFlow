@@ -106,6 +106,7 @@
   var EVENT_PORT = {{eventPort}};
   var LOG_PATH = '{{inboxPath}}';
   var BRIDGE_VER = {{bridgeVer}};
+  var BRIDGE_TOKEN = '{{bridgeToken}}';
 
   /* QQ's message objects are cyclic, so plain JSON.stringify throws. Cycles are
    * cut, depth and width capped, throwing getters skipped. */
@@ -139,6 +140,48 @@ function pbDecode(buf) {
     } else if (wire === 5) { p += 4; } else if (wire === 1) { p += 8; } else { break; }
   }
   return out;
+}
+// pttTrans (voice-to-text) helpers. Field tags come from the ptt_trans_worker
+// encoder: the outer request selects scene by `type` and carries one item, the
+// response mirrors it with errCode and text. md5 is a 32-char lowercase hex
+// string, not the raw bytes (raw bytes are rejected with errCode -1079).
+function pbStr(field, s) {
+  var bytes = [];
+  for (var i = 0; i < s.length; i++) bytes.push(s.charCodeAt(i) & 0xff);
+  return pbBytes(field, bytes);
+}
+// uint64 varint from a decimal string. Done with base-128 long division on the
+// string so it needs no BigInt and stays exact above 2^53 (server msg ids).
+function pbUint64(field, v) {
+  var s = String(v).replace(/[^0-9]/g, '');
+  if (s === '') s = '0';
+  var digits = [];
+  while (s !== '0') {
+    var rem = 0, next = '';
+    for (var i = 0; i < s.length; i++) {
+      var cur = rem * 10 + (s.charCodeAt(i) - 48);
+      var q = Math.floor(cur / 128);
+      rem = cur - q * 128;
+      if (next !== '' || q !== 0) next += String(q);
+    }
+    digits.push(rem);
+    s = (next === '') ? '0' : next;
+  }
+  if (digits.length === 0) digits.push(0);
+  for (var j = 0; j < digits.length - 1; j++) digits[j] |= 0x80;
+  return pbVarint((field << 3) | 0).concat(digits);
+}
+// decodePttResp reads errCode and text out of a pttTrans response buffer.
+function decodePttResp(buf, isGroup) {
+  var outer = pbDecode(buf);
+  var sub = outer[isGroup ? 2 : 3];
+  if (!sub) return { errCode: -1, text: '' };
+  var r = pbDecode(sub);
+  var errCode = (typeof r[2] === 'number') ? r[2] : -1;
+  var text = '';
+  var tb = r[isGroup ? 9 : 8];
+  if (tb) { try { text = Buffer.from(tb).toString('utf8'); } catch (e) { } }
+  return { errCode: errCode, text: text };
 }
 
 function ser(v) {
@@ -202,6 +245,31 @@ function ser(v) {
     var g = s.getGroupService();
     if (!g) throw new Error('group service not ready');
     return g;
+  }
+  // psKey for qun.qq.com, the domain the bulletin calls need; same tip-off route
+  // the qzone key uses, just a different domain.
+  function qunPSkey() {
+    var s = sess();
+    if (!s || typeof s.getTipOffService !== 'function') throw new Error('tip-off service unavailable');
+    var svc = s.getTipOffService();
+    if (!svc || typeof svc.getPskey !== 'function') throw new Error('pskey unavailable');
+    var r = svc.getPskey(['qun.qq.com'], true);
+    var pick = function (v) {
+      var m = v && (v.domainPskeyMap || v.pskeyMap || v);
+      if (!m) return '';
+      var x = (typeof m.get === 'function') ? m.get('qun.qq.com') : m['qun.qq.com'];
+      return String(x || '');
+    };
+    return Promise.resolve(r).then(pick);
+  }
+  // Doubt-friend calls live on the buddy service; a single lookup keeps the
+  // failure text in one place.
+  function buddyService() {
+    var s = sess();
+    if (!s || typeof s.getBuddyService !== 'function') throw new Error('buddy service not ready');
+    var b = s.getBuddyService();
+    if (!b) throw new Error('buddy service not ready');
+    return b;
   }
 
   /* Map replies are JavaScript Maps; JSON.stringify would render them as {}. */
@@ -653,6 +721,181 @@ function ser(v) {
     return out;
   }
 
+  // ---- AV call window helpers (control plane only) -------------------------
+  function bfAvWins() {
+    var E = __rq('electron');
+    var wins = E.BrowserWindow.getAllWindows(), out = [];
+    for (var i = 0; i < wins.length; i++) {
+      var w = wins[i], url = '';
+      try { url = w.webContents.getURL(); } catch (e) { }
+      if (/#\/av/.test(String(url || ''))) out.push(w);
+    }
+    return out;
+  }
+  function bfAvWin() {
+    var all = bfAvWins();
+    for (var i = 0; i < all.length; i++) {
+      try { if (all[i].isVisible()) return all[i]; } catch (e) { }
+    }
+    return null;
+  }
+  function bfAvWinAny() {
+    var all = bfAvWins();
+    return all.length ? all[all.length - 1] : null;
+  }
+  function bfAvChatWin() {
+    var E = __rq('electron');
+    var wins = E.BrowserWindow.getAllWindows();
+    var fallback = null;
+    for (var i = 0; i < wins.length; i++) {
+      var w = wins[i], url = '';
+      try { url = w.webContents.getURL(); } catch (e) { }
+      if (/#\/main\/message/.test(String(url || ''))) return w;
+      if (!fallback && /#\/chat/.test(String(url || ''))) fallback = w;
+    }
+    return fallback;
+  }
+  function bfAvDispatch(win, eventName, body) {
+    var E = __rq('electron');
+    var out = { channel: '', listeners: 0, called: 0, errs: [] };
+    if (!win) { out.errs.push('no window'); return out; }
+    var wc = win.webContents;
+    var ch = 'RM_IPCFROM_RENDERER' + wc.id;
+    out.channel = ch;
+    var entry = (E.ipcMain._events || {})[ch];
+    if (typeof entry === 'function') { entry = [entry]; }
+    else if (Array.isArray(entry)) { }
+    else if (entry) { entry = [entry]; }
+    else { entry = []; }
+    out.listeners = entry.length;
+    var ev = {
+      sender: wc, senderFrame: wc.mainFrame, frameId: 0,
+      processId: wc.getOSProcessId(), reply: function () { },
+      returnValue: undefined, ports: []
+    };
+    var meta = { type: 'request', callbackId: 'bf' + Date.now(), eventName: eventName, peerId: wc.id };
+    for (var i = 0; i < entry.length; i++) {
+      try { entry[i](ev, meta, body); out.called++; }
+      catch (e) { out.errs.push(String(e).slice(0, 160)); }
+    }
+    return out;
+  }
+  function bfCallStore() {
+    if (!globalThis.__bf_calls) globalThis.__bf_calls = {};
+    return globalThis.__bf_calls;
+  }
+
+  // ---- AVSDK direct control ------------------------------------------------
+  // The AVSDK service is looked up on every call: QQ rebuilds it on relogin and
+  // a cached object answers on the dead session.
+  function avsdkService() {
+    var s = sess();
+    if (!s) throw new Error('session not ready');
+    if (typeof s.getAVSDKService !== 'function') throw new Error('getAVSDKService missing');
+    var svc = s.getAVSDKService();
+    if (!svc) throw new Error('AVSDK service not ready');
+    return svc;
+  }
+  // Action ids transcribed from the AVSDK command table (start/quit/close).
+  var BF_ACTION_START = 4;
+  var BF_ACTION_QUIT = 8;
+  var BF_ACTION_CLOSE = 10;
+  function bfCallBuf(obj) {
+    try {
+      var B = __rq('buffer').Buffer;
+      return B.from(JSON.stringify(obj), 'utf8');
+    } catch (e) {
+      return null;
+    }
+  }
+  function bfCallView(rec) {
+    if (!rec) return { found: false };
+    var native = rec.native || {};
+    return {
+      found: true,
+      call_id: rec.call_id,
+      user_id: rec.user_id,
+      uid: rec.uid || '',
+      direction: 'outgoing',
+      state: rec.state,
+      verified: !!rec.verified,
+      raw_code: rec.raw_code | 0,
+      message: String(rec.message || '').slice(0, 400),
+      native: native
+    };
+  }
+  // bfCallSend performs both native entry points and remembers what each said.
+  function bfCallSend(rec, actionID, payload, cmdType) {
+    var svc = avsdkService();
+    var buf = bfCallBuf(payload);
+    var out = { action: null, cmd: null };
+    try {
+      if (typeof svc.setActionFromAVSDK === 'function') {
+        out.action = String(svc.setActionFromAVSDK(actionID | 0, buf));
+      } else {
+        out.action = 'missing';
+      }
+    } catch (e) {
+      out.action = 'err:' + String(e).slice(0, 160);
+    }
+    try {
+      if (typeof svc.startGroupVideoCmdRequestFromAVSDK === 'function') {
+        out.cmd = String(svc.startGroupVideoCmdRequestFromAVSDK({ cmd_type: cmdType | 0, pb_buf: buf }, function (code, msg) {
+          try {
+            rec.raw_code = Number(code) | 0;
+            rec.message = String(msg || '').slice(0, 300);
+            rec.state = 'failed';
+            globalThis.__bf_push('avsdk:callRsp', [bfCallView(rec)]);
+          } catch (e) { }
+        }));
+      } else {
+        out.cmd = 'missing';
+      }
+    } catch (e) {
+      out.cmd = 'err:' + String(e).slice(0, 160);
+    }
+    rec.native = out;
+    return out;
+  }
+
+  // Reads the login cookies the qun.qq.com honor endpoint requires. Build the
+  // string the same way the qzone path does: a ptlogin2 jump turns the client
+  // key into an skey, then the tip-off pskey completes the set.
+  function honorCookies(uin) {
+    uin = String(uin || globalThis.__bf_selfUin || (LOGIN.self && LOGIN.self.uin) || '');
+    if (!uin) { return Promise.resolve(''); }
+    return API.qzoneClientKey().then(function (clientKey) {
+      if (!clientKey) return '';
+      var path = '/jump?ptlang=1033&clientuin=' + encodeURIComponent(uin) + '&clientkey=' + encodeURIComponent(clientKey) + '&u1=' + encodeURIComponent('https://qun.qq.com/' + uin + '/infocenter') + '&keyindex=19';
+      return new Promise(function (resolve) {
+        var req = https.get({ hostname: 'ssl.ptlogin2.qq.com', path: path, headers: { 'User-Agent': 'Mozilla/5.0' } }, function (res) {
+          var skey = '', jumpUin = '';
+          var cookies = res.headers && res.headers['set-cookie'] || [];
+          for (var i = 0; i < cookies.length; i++) {
+            var mu = /^uin=([^;]+)/.exec(String(cookies[i]));
+            if (mu) jumpUin = mu[1];
+            var m = /^skey=([^;]+)/.exec(String(cookies[i]));
+            if (m) skey = m[1];
+          }
+          res.resume();
+          resolve({ jumpUin: jumpUin, skey: skey });
+        });
+        req.on('error', function () { resolve({}); });
+      }).then(function (got) {
+        return qunPSkey().then(function (pskey) {
+          var u = got.jumpUin || ('o0' + uin);
+          var parts = ['uin=' + u, 'p_uin=' + u];
+          if (got.skey) parts.push('skey=' + got.skey);
+          if (pskey) parts.push('p_skey=' + pskey);
+          var sk = got.skey || '';
+          var hash = 5381;
+          for (var i = 0; i < sk.length; i++) hash = hash + ((hash << 5) + sk.charCodeAt(i));
+          return { cookie: parts.join('; '), bkn: (hash & 0x7fffffff).toString() };
+        });
+      });
+    });
+  }
+
   var API = {
     // Qzone credentials stay inside QQ; Go receives only the requested value.
     qzoneClientKey: function () {
@@ -834,6 +1077,56 @@ function ser(v) {
       });
     },
 
+    // pttText transcribes one voice message over the pttTrans SSO. args is a
+    // resolved record: { isGroup, msgId, senderUin, peerUin, md5Hex, duration,
+    // size, format, uuid, fileId }. The reply is { result, errMsg, text }.
+    pttText: function (args) {
+      var a = args || {};
+      var m = msgs();
+      if (!m || typeof m.sendSsoCmdReqByContend !== 'function') {
+        throw new Error('sendSsoCmdReqByContend missing');
+      }
+      var isGroup = !!a.isGroup;
+      var item = [];
+      if (isGroup) {
+        item = item.concat(pbUint64(1, a.msgId));
+        item = item.concat(pbUint64(2, a.senderUin));
+        item = item.concat(pbUint64(3, a.peerUin));
+        if (a.fileId) item = item.concat(pbUint(4, a.fileId));
+        if (a.md5Hex) item = item.concat(pbStr(5, a.md5Hex));
+        if (a.duration) item = item.concat(pbUint(6, a.duration));
+        if (a.size) item = item.concat(pbUint(7, a.size));
+        if (a.format) item = item.concat(pbUint(8, a.format));
+        if (a.uuid) item = item.concat(pbStr(9, a.uuid));
+      } else {
+        item = item.concat(pbUint64(1, a.msgId));
+        item = item.concat(pbUint64(2, a.senderUin));
+        item = item.concat(pbUint64(3, a.peerUin));
+        if (a.uuid) item = item.concat(pbStr(4, a.uuid));
+        if (a.duration) item = item.concat(pbUint(5, a.duration));
+        if (a.size) item = item.concat(pbUint(6, a.size));
+        if (a.format) item = item.concat(pbUint(7, a.format));
+        if (a.md5Hex) item = item.concat(pbStr(9, a.md5Hex));
+      }
+      var body = pbUint(1, isGroup ? 1 : 2);
+      body = body.concat(pbBytes(isGroup ? 2 : 3, item));
+      var cmd = isGroup ? 'pttTrans.TransGroupPttReq' : 'pttTrans.TransC2CPttReq';
+      return Promise.resolve(m.sendSsoCmdReqByContend(cmd, Buffer.from(body))).then(function (r) {
+        var result = (r && typeof r.result === 'number') ? r.result : -1;
+        var errMsg = (r && r.errMsg) ? String(r.errMsg) : '';
+        var buf = (r && (r.respBuf || r.resp || r.data || r.pbContent || r.responseData)) || null;
+        var text = '';
+        if (buf) {
+          try {
+            var u8 = buf;
+            if (typeof Buffer !== 'undefined' && !Buffer.isBuffer(buf)) u8 = Buffer.from(buf);
+            text = decodePttResp(u8, isGroup).text;
+          } catch (e) { text = ''; }
+        }
+        return { result: result, errMsg: errMsg, text: text };
+      });
+    },
+
     sendNudge: function (chatType, peerUid, targetUid) {
       return msgs().sendNudge(peer(chatType, peerUid), targetUid, 1);
     },
@@ -846,9 +1139,14 @@ function ser(v) {
       var m = msgs();
       var p = peer(chatType, peerUid);
       var n = count || 5;
-      // getMsgsIncludeSelf's second argument is a message id, not a seq: passing
-      // an empty string makes it answer with a single record. The latest-N read
-      // is getAioFirstViewLatestMsgs, which is what a history page wants.
+      // getLatestDbMsgs reads the newest records straight from the local message
+      // database. getAioFirstViewLatestMsgs only replays the snapshot cached when
+      // the chat window was first opened, which goes stale as messages arrive and
+      // makes history answer with a few old rows. getMsgsIncludeSelf's second
+      // argument is a message id, not a seq, so it is only the last resort.
+      if (m && typeof m.getLatestDbMsgs === 'function') {
+        return m.getLatestDbMsgs(p, n);
+      }
       if (m && typeof m.getAioFirstViewLatestMsgs === 'function') {
         return m.getAioFirstViewLatestMsgs(p, n);
       }
@@ -952,6 +1250,26 @@ function ser(v) {
       }
       return mapToArray(r);
     },
+    // One stranger's nick, sex and age. The detail call answers a promise on
+    // every build; sex/age are coerced to numbers so Go decodes them cleanly.
+    strangerProfile: function (uin) {
+      var p = sess().getProfileService();
+      var r = p.getUserDetailInfoByUin(String(uin));
+      var norm = function (v) {
+        var d = (v && v.detail) || v || {};
+        var si = (d && d.simpleInfo) || {};
+        var core = si.coreInfo || {};
+        var base = si.baseInfo || {};
+        var info = (v && v.info) || {};
+        return {
+          nick: core.nick || core.nickName || d.nick || d.nickName || info.nick || '',
+          sex: Number(base.sex) || Number(d.sex) || Number(info.sex) || 0,
+          age: Number(base.age) || Number(d.age) || Number(info.age) || 0
+        };
+      };
+      if (r && typeof r.then === 'function') return r.then(norm);
+      return norm(r);
+    },
     // The group list arrives through a listener callback, not the return value,
     // so one temporary listener collects it and is removed right after.
     groupList: function (force) {
@@ -1000,11 +1318,163 @@ function ser(v) {
     groupMemberInfo: function (groupCode, uids, force) {
       return sess().getGroupService().getMemberInfo(String(groupCode), uids, force === true);
     },
+    // Group detail arrives on a listener callback, not the call's return value,
+    // so a temporary listener collects it the way groupList does. Source 2 is
+    // the data-card source the client itself uses for a group profile.
+    groupDetailInfo: function (groupCode) {
+      return new Promise(function (resolve) {
+        var svc = sess().getGroupService();
+        var done = false;
+        var listener = {
+          onGroupDetailInfoChange: function (info) {
+            if (done) return;
+            done = true;
+            try { svc.removeKernelGroupListener(lid); } catch (e) { }
+            resolve({ detail: info });
+          }
+        };
+        var lid = 0;
+        try {
+          lid = svc.addKernelGroupListener(listener);
+          svc.getGroupDetailInfo(String(groupCode), 2);
+        } catch (e) {
+          resolve({ detail: null, err: String(e).slice(0, 160) });
+          return;
+        }
+        setTimeout(function () {
+          if (done) return;
+          done = true;
+          try { svc.removeKernelGroupListener(lid); } catch (e) { }
+          resolve({ detail: null, err: 'timeout' });
+        }, 4000);
+      });
+    },
+    // getGroupRemainAtTimes answers the @all budget directly; the native field
+    // names are capitalised, so they are normalised here for Go to decode.
+    groupRemainAtTimes: function (groupCode) {
+      var g = groupService();
+      if (typeof g.getGroupRemainAtTimes !== 'function') throw new Error('getGroupRemainAtTimes unavailable');
+      var r = g.getGroupRemainAtTimes(String(groupCode));
+      var norm = function (v) {
+        var ai = (v && v.atInfo) || {};
+        return {
+          errCode: Number(v && v.errCode) || 0,
+          canAtAll: !!ai.canAtAll,
+          remainForUin: Number(ai.RemainAtAllCountForUin) || 0,
+          remainForGroup: Number(ai.RemainAtAllCountForGroup) || 0
+        };
+      };
+      return r && typeof r.then === 'function' ? r.then(norm) : norm(r);
+    },
+    // --- group notice --------------------------------------------------------
+    // The bulletin list answers on a group listener callback, not the call's
+    // return value, so a temporary listener collects it the way groupList does.
+    groupBulletinList: function (groupCode) {
+      return qunPSkey().then(function (psKey) {
+        return new Promise(function (resolve) {
+          var g = groupService();
+          if (typeof g.getGroupBulletinList !== 'function') {
+            resolve({ feeds: [], err: 'getGroupBulletinList unavailable' });
+            return;
+          }
+          var done = false;
+          var lid = 0;
+          var listener = {
+            onGetGroupBulletinListResult: function (groupCode, err, result) {
+              if (done) return;
+              done = true;
+              try { g.removeKernelGroupListener(lid); } catch (e) { }
+              var feeds = [];
+              if (result && result.feeds) { feeds = result.feeds; }
+              resolve({ feeds: feeds });
+            }
+          };
+          try {
+            lid = g.addKernelGroupListener(listener);
+            g.getGroupBulletinList(String(groupCode), psKey, '', {
+              startIndex: -1, num: 20, needInstructionsForJoinGroup: 1, needPublisherInfo: 1
+            });
+          } catch (e) {
+            resolve({ feeds: [], err: String(e).slice(0, 160) });
+            return;
+          }
+          setTimeout(function () {
+            if (done) return;
+            done = true;
+            try { g.removeKernelGroupListener(lid); } catch (e) { }
+            resolve({ feeds: [], err: 'timeout' });
+          }, 4000);
+        });
+      });
+    },
+    // Sends one notice. An image uploads first so the publish can carry its
+    // picInfo; the text is URL-encoded like the native client does.
+    publishGroupBulletin: function (groupCode, text, imagePath) {
+      return qunPSkey().then(function (psKey) {
+        var g = groupService();
+        var upload = function () {
+          if (!imagePath) return Promise.resolve(null);
+          if (typeof g.uploadGroupBulletinPic !== 'function') {
+            return Promise.reject(new Error('uploadGroupBulletinPic unavailable'));
+          }
+          return Promise.resolve(g.uploadGroupBulletinPic(String(groupCode), psKey, String(imagePath))).then(function (v) {
+            if (v && v.errCode !== 0) throw new Error('upload failed: ' + (v.errMsg || ('code=' + v.errCode)));
+            return (v && v.picInfo) || null;
+          });
+        };
+        return upload().then(function (picInfo) {
+          if (typeof g.publishGroupBulletin !== 'function') {
+            throw new Error('publishGroupBulletin unavailable');
+          }
+          var data = {
+            text: encodeURI(String(text || '')),
+            picInfo: picInfo,
+            oldFeedsId: '',
+            pinned: 0,
+            confirmRequired: 0
+          };
+          return Promise.resolve(g.publishGroupBulletin(String(groupCode), psKey, data)).then(function (v) {
+            return { result: Number((v && v.result) || 0), errMsg: String((v && v.errMsg) || '') };
+          });
+        });
+      });
+    },
     buddyNick: function (uid) {
       return sess().getBuddyService().getBuddyNick(uid);
     },
     buddyRemark: function (uid) {
       return sess().getBuddyService().getBuddyRemark(uid);
+    },
+    // Friend request answer takes the requester uid and the request time.
+    friendApply: function (friendUid, reqTime, accept) {
+      return sess().getBuddyService().approvalFriendRequest({
+        friendUid: String(friendUid), reqTime: String(reqTime), accept: !!accept
+      });
+    },
+    friendDelete: function (friendUid) {
+      return sess().getBuddyService().delBuddy({
+        friendUid: String(friendUid), tempBlock: false, tempBothDel: false
+      });
+    },
+    friendRemark: function (uid, remark) {
+      return sess().getBuddyService().setBuddyRemark({
+        uid: String(uid), remark: String(remark)
+      });
+    },
+    friendsWithCategory: function (pull) {
+      var r = sess().getBuddyService().getBuddyListV2('0', pull === true, 0);
+      if (r && typeof r.then === 'function') {
+        return r.then(function (v) {
+          if (!v || !v.data) return { result: -1, categories: [] };
+          var cats = [];
+          for (var i = 0; i < v.data.length; i++) {
+            var c = v.data[i];
+            cats.push({ id: c.categoryId, name: c.categroyName, uids: c.buddyUids || [] });
+          }
+          return { result: v.result, errMsg: v.errMsg, categories: cats };
+        });
+      }
+      return r;
     },
 
     // --- profile like -------------------------------------------------------
@@ -1103,6 +1573,85 @@ function ser(v) {
     getSingleScreenNotifies: function (doubt, startSeq, count) {
       return groupService().getSingleScreenNotifies(!!doubt, startSeq, count);
     },
+    // Doubt-friend requests arrive through a buddy listener, not the return
+    // value, so a temporary listener collects them the way groupList does.
+    getDoubtBuddyReq: function (count) {
+      return new Promise(function (resolve) {
+        var svc = buddyService();
+        var reqId = String(Date.now()) + '-' + Math.floor(Math.random() * 1e6);
+        var done = false;
+        var listener = {
+          onDoubtBuddyReqChange: function (data) {
+            if (done) return;
+            if (data && String(data.reqId) !== reqId) return;
+            done = true;
+            try { svc.removeKernelBuddyListener(lid); } catch (e) { }
+            resolve({ doubtList: (data && data.doubtList) || [] });
+          }
+        };
+        var lid = 0;
+        try {
+          lid = svc.addKernelBuddyListener(listener);
+          svc.getDoubtBuddyReq(reqId, Number(count) || 20, '');
+        } catch (e) {
+          resolve({ doubtList: [], err: String(e).slice(0, 160) });
+          return;
+        }
+        setTimeout(function () {
+          if (done) return;
+          done = true;
+          try { svc.removeKernelBuddyListener(lid); } catch (e) { }
+          resolve({ doubtList: [], err: 'timeout' });
+        }, 4000);
+      });
+    },
+    // Approve a doubt-friend request. The native API has no reject path, so the
+    // Go side decides how a false approve is handled.
+    approvalDoubtBuddyReq: function (uid, str1, str2) {
+      return buddyService().approvalDoubtBuddyReq(String(uid), String(str1 || ''), String(str2 || ''));
+    },
+    // One group honor leaderboard from qun.qq.com. type is the numeric category
+    // (1 talkative, 2 performer, 3 legend, 6 emotion); strong_newbie is empty.
+    groupHonorList: function (groupCode, type, uin) {
+      var numeric = Number(type) || 0;
+      var path = '', listKey = '';
+      if (numeric === 1) { path = '/cgi-bin/qunapp/honor_talkative?gc=' + encodeURIComponent(String(groupCode)) + '&num=3000'; listKey = 'talkative_list'; }
+      else if (numeric === 2 || numeric === 3) { path = '/cgi-bin/qunapp/honor_continuous?gc=' + encodeURIComponent(String(groupCode)) + '&num=3000&continuous_type=' + numeric; listKey = 'continuous_list'; }
+      else if (numeric === 6) { path = '/cgi-bin/qunapp/honor_emotion?gc=' + encodeURIComponent(String(groupCode)) + '&num=3000'; listKey = 'emotion_list'; }
+      else return { list: [] };
+      return honorCookies(uin).then(function (got) {
+        if (!got || !got.cookie) return { list: [] };
+        return new Promise(function (resolve) {
+          var req = https.get({
+            hostname: 'qun.qq.com', path: path + '&bkn=' + got.bkn,
+            headers: { 'User-Agent': 'Mozilla/5.0', 'Cookie': got.cookie }
+          }, function (res) {
+            var body = '';
+            res.setEncoding('utf8');
+            res.on('data', function (c) { if (body.length < (1 << 20)) body += c; });
+            res.on('end', function () {
+              try {
+                var j = JSON.parse(body);
+                var list = (j && j.data && j.data[listKey]) || [];
+                var out = [];
+                for (var i = 0; i < list.length; i++) {
+                  var e = list[i] || {};
+                  out.push({
+                    uin: Number(e.uin) || 0,
+                    name: String(e.nick || e.name || ''),
+                    avatar: String(e.avatar || ''),
+                    desc: String(e.desc || e.day_count || '')
+                  });
+                }
+                resolve({ list: out });
+              } catch (e) { resolve({ list: [] }); }
+            });
+          });
+          req.on('error', function () { resolve({ list: [] }); });
+          req.setTimeout(5000, function () { req.destroy(); resolve({ list: [] }); });
+        });
+      });
+    },
 
     // --- login QR ---------------------------------------------------------
     // Data only: a base64 PNG plus the kernel service state. Polling, caching,
@@ -1189,6 +1738,598 @@ function ser(v) {
       try { var b = pick(svc, ['setRemerberPwd']); if (b) out.remember = b(!!on); } catch (e) { out.rememberErr = String(e).slice(0, 120); }
       return out;
     },
+    // bfAvCallState reports whether QQ opened the AV call window for a request.
+    bfAvCallState: function () {
+      var out = { av_window: false, active: false, windows: 0, id: 0, wcid: 0, url: '', visible: false, text: '', errs: [] };
+      try {
+        var E = __rq('electron');
+        out.windows = E.BrowserWindow.getAllWindows().length;
+        var all = bfAvWins();
+        var av = null;
+        for (var i = 0; i < all.length; i++) { try { if (all[i].isVisible()) av = all[i]; } catch (e) { } }
+        if (!av && all.length) av = all[all.length - 1];
+        if (!av) return out;
+        out.av_window = true;
+        out.visible = !!av.isVisible();
+        out.active = out.visible;
+        out.id = av.id;
+        try { out.wcid = av.webContents.id; } catch (e) { }
+        try { out.url = String(av.webContents.getURL()).slice(0, 200); } catch (e) { }
+        try { out.text = String(globalThis.__bf_avText || ''); } catch (e) { }
+        try {
+          av.webContents.executeJavaScript(
+            "JSON.stringify({t: (document.body.innerText || '').replace(/\\n+/g, ' | ').slice(0, 200)})", true
+          ).then(function (v) { try { globalThis.__bf_avText = String(v); } catch (e) { } }, function () { });
+        } catch (e) { }
+      } catch (e) { out.errs.push(String(e).slice(0, 160)); }
+      return out;
+    },
+    // bfAvCallStart asks QQ's main process for an outgoing private call over the
+    // same AVApi channel the chat renderer uses, so the native AV path runs
+    // untouched (AV window, plugin, AVSDK invite).
+    bfAvCallStart: function (p) {
+      p = p || {};
+      var uin = Number(p.user_id) || 0;
+      var uid = String(p.uid || '').trim();
+      var media = String(p.media || 'audio');
+      var out = { call_id: String(p.call_id || ''), dispatched: false, errs: [], av_window: false };
+      var auth = {};
+      try { auth = globalThis.authData || {}; } catch (e) { }
+      var selfUid = String(auth.uid || globalThis.__bf_selfUid || '');
+      var selfUin = String(auth.uin || globalThis.__bf_selfUin || '');
+      var selfName = String(auth.nickName || '\u6211');
+      if (!uid) {
+        try {
+          var s = sess();
+          var ps = s && typeof s.getProfileService === 'function' ? s.getProfileService() : null;
+          if (ps && typeof ps.getUserDetailInfoByUin === 'function') {
+            var det = ps.getUserDetailInfoByUin(Number(uin));
+            var info = det && (det.info || det);
+            if (info && info.uid) uid = String(info.uid);
+          }
+          if (!uid && ps && typeof ps.getUserSimpleInfo === 'function') {
+            var simp = ps.getUserSimpleInfo(Number(uin));
+            var sinfo = simp && (simp.info || simp);
+            if (sinfo && sinfo.uid) uid = String(sinfo.uid);
+          }
+        } catch (e) { out.errs.push('uid lookup: ' + String(e).slice(0, 140)); }
+      }
+      if (!uid) { out.errs.push('peer uid unknown'); return out; }
+      var me = { uid: selfUid, uin: selfUin, name: selfName, isSelf: true, isInviter: true, memberRole: 2 };
+      var peer = { uid: uid, uin: String(uin), name: String(p.peer_name || '\u597d\u53cb'), memberRole: 2, isQiDianUser: false, chatType: 1 };
+      var payload = {
+        checkInCall: true,
+        userList: [me, peer],
+        type: media === 'video' ? 'video' : 'audio',
+        callType: 'calling'
+      };
+      var body = { cmdName: 'open', cmdType: 'invoke', payload: [payload] };
+      var callId = String(p.call_id || '');
+      var rec = bfCallStore()[callId] || null;
+      // Keep a record so the native AVSDK hangup can resolve the peer it must
+      // quit/close: the AVApi start path does not create one by itself.
+      if (!rec) {
+        rec = { call_id: callId, user_id: uin, uid: uid, state: 'dialing', raw_code: 0, message: '', started: Date.now() };
+        bfCallStore()[callId] = rec;
+      }
+      try {
+        var chat = bfAvChatWin();
+        if (!chat) { out.errs.push('no chat window'); return out; }
+        var d = bfAvDispatch(chat, 'AVApi', body);
+        out.dispatched = d.called > 0;
+        out.channel = d.channel;
+        out.listeners = d.listeners;
+        out.called = d.called;
+        out.entry = d.entry;
+        if (d.errs.length) out.errs = out.errs.concat(d.errs);
+        if (rec) {
+          rec.state = out.dispatched ? 'requested' : 'failed';
+          rec.verified = false;
+          rec.dispatch = { channel: d.channel, listeners: d.listeners, called: d.called };
+          rec.message = out.dispatched ? 'AVApi/open handed to QQ main; waiting for AV window' : 'no AVApi listener on ' + d.channel;
+          rec.raw_code = out.dispatched ? 0 : -1;
+        }
+      } catch (e) {
+        out.errs.push(String(e).slice(0, 200));
+        if (rec) { rec.state = 'failed'; rec.raw_code = -1; rec.message = String(e).slice(0, 200); }
+      }
+      return out;
+    },
+    // bfAvCallHangup asks the call's own AV window to end the call. 'hide' only
+    // collapses the window; the hangup button sends a quit/cancel command, so
+    // try those and fall back to hide.
+    bfAvCallHangup: function (p) {
+      p = p || {};
+      var callId = String(p.call_id || '');
+      var rec = bfCallStore()[callId] || null;
+      var out = { call_id: callId, dispatched: false, av_window: false, visible: false, channel: '', listeners: 0, called: 0, fallback: '', errs: [] };
+      try {
+        var av = bfAvWinAny();
+        if (!av) {
+          out.errs.push('no av window');
+          if (rec) { rec.message = 'no call window is open'; }
+          return out;
+        }
+        out.av_window = true;
+        out.visible = !!av.isVisible();
+        out.wcid = av.webContents.id;
+        // QQ's own hangup button sends AVApi/hide with an empty payload.
+        var d = bfAvDispatch(av, 'AVApi', { cmdName: 'hide', cmdType: 'invoke', payload: [] });
+        out.channel = d.channel;
+        out.listeners = d.listeners;
+        out.called = d.called;
+        out.cmdName = d.cmdName || '';
+        out.entry = d.entry;
+        if (d.errs && d.errs.length) out.errs = out.errs.concat(d.errs);
+        if (!out.called) out.errs.push('no listener on ' + out.channel);
+        out.dispatched = out.called > 0;
+        if (rec) {
+          rec.state = 'hangup';
+          rec.verified = out.dispatched;
+          rec.raw_code = out.dispatched ? 0 : -1;
+          rec.message = out.dispatched ? ('AVApi/' + out.cmdName + ' dispatched to the call window') : 'no AVApi listener for the call window';
+        }
+      } catch (e) {
+        out.errs.push(String(e).slice(0, 200));
+        if (rec) { rec.message = String(e).slice(0, 200); }
+      }
+      return out;
+    },
+    // Registers the AVSDK event listener so call evidence is observable.
+    avsdkListen: function () {
+      var svc = avsdkService();
+      if (typeof svc.addKernelAVSDKListener !== 'function') throw new Error('addKernelAVSDKListener missing');
+      var names = [
+        'onActionToAVSDK', 'OnInviteActionToAVSDK', 'OnGroupVideoActionToAVSDK',
+        'onPushInviteMemberEvent', 'onPushInvitedToSpeak', 'onPushAVRoomOptChange',
+        'OnModifyInviteStatus', 'onPushAudioChannelUserEnter', 'onPushAudioChannelUserExit',
+        'onPushAudioChannelUserPlatSwitch', 'onPushAVChannelAppMsg', 'OnPushAVChannelConfigUpdate',
+        'onPushAVChannelPlayListChange', 'OnPushAVHeartbeatRsp', 'onPushAVUserStateChange',
+        'onPushKickOutAudioChannel', 'OnPushLeaveChannel', 'onUserAVStateResetNotifyForAll',
+        'onUserLeaveListNotifyForAll', 'onGroupVideoInviteMemberUpdate',
+        'OnGroupVideoServerPushToAVSDK', 'enterRoomReply'
+      ];
+      var L = {};
+      for (var i = 0; i < names.length; i++) {
+        (function (nm) {
+          L[nm] = function () {
+            globalThis.__bf_avsdkEvents = (globalThis.__bf_avsdkEvents || 0) + 1;
+            globalThis.__bf_avsdkLast = { name: nm, t: Date.now(), argc: arguments.length };
+            try { globalThis.__bf_push('avsdk:' + nm, [].slice.call(arguments)); } catch (e) { }
+          };
+        })(names[i]);
+      }
+      var r = svc.addKernelAVSDKListener(L);
+      globalThis.__bf_avsdkListener = L;
+      return { addRet: String(r), registered: names.length };
+    },
+    avsdkUnlisten: function () {
+      var svc = avsdkService();
+      var L = globalThis.__bf_avsdkListener;
+      if (!L || typeof svc.removeKernelAVSDKListener !== 'function') return { removed: false };
+      var r = svc.removeKernelAVSDKListener(L);
+      globalThis.__bf_avsdkListener = null;
+      return { removed: true, ret: String(r) };
+    },
+    // bfCallStart invites one private friend to a voice call through the native
+    // AVSDK command channel (setActionFromAVSDK).
+    bfCallStart: function (p) {
+      if (globalThis.__bfCallTrpc) return globalThis.__bfCallTrpc.start(p);
+      p = p || {};
+      var callId = String(p.call_id || '').trim() || ('bf-' + (Number(p.user_id) || 0) + '-' + Date.now());
+      var uin = Number(p.user_id) || 0;
+      var rec = {
+        call_id: callId, user_id: uin, uid: String(p.uid || '').trim(),
+        state: 'calling', raw_code: 0, message: '', started: Date.now()
+      };
+      bfCallStore()[callId] = rec;
+      if (!rec.uid) {
+        try {
+          var s = sess();
+          var bud = s && typeof s.getBuddyService === 'function' ? s.getBuddyService() : null;
+          var b = null;
+          if (bud && typeof bud.getBuddy === 'function') b = bud.getBuddy(String(uin));
+          if (b && b.uid) rec.uid = String(b.uid);
+        } catch (e) {
+          rec.message = 'uid lookup: ' + String(e).slice(0, 140);
+        }
+      }
+      var selfUid = String(globalThis.__bf_selfUid || '');
+      var payload = {
+        scene: 1,
+        relation_id: String(uin),
+        peer_uid: rec.uid,
+        business_type: 1,
+        invite_count: 1,
+        invite_uids: [String(uin)],
+        self_uid: selfUid,
+        audio_scene: 0,
+        use_ntrtc_dsp: 0,
+        ntrtc_ai_denoise_update_model: 0,
+        invite_reason: 0,
+        invite_original: 0,
+        sub_business_type: 0,
+        c2c_params: {
+          chat_type: 1, temp_id: 0, temp_uin: 0, sign: '', sign_length: 0,
+          interesting_chat_buf: '', interesting_chat_buf_len: 0,
+          bind_id: '', bind_type: 0, dc_report_buf: '', dc_report_buf_len: 0,
+          sub_service_type: 0, session_id: '', open_id: '', open_key: ''
+        }
+      };
+      try {
+        bfCallSend(rec, BF_ACTION_START, payload, BF_ACTION_START);
+        rec.state = 'requested';
+        rec.verified = false;
+        rec.message = 'native action=' + rec.native.action + ' cmd=' + rec.native.cmd + '; unverified';
+      } catch (e) {
+        rec.state = 'failed';
+        rec.raw_code = -1;
+        rec.message = String(e).slice(0, 300);
+      }
+      return bfCallView(rec);
+    },
+    // bfCallHangup ends a call through the native AVSDK quit/close commands.
+    bfCallHangup: function (p) {
+      if (globalThis.__bfCallTrpc) return globalThis.__bfCallTrpc.hangup(p);
+      p = p || {};
+      var callId = String(p.call_id || '').trim();
+      var rec = bfCallStore()[callId];
+      if (!rec) return { found: false, call_id: callId };
+      if (rec.state === 'hangup' || rec.state === 'ended' || rec.state === 'failed') {
+        return bfCallView(rec);
+      }
+      var payload = {
+        scene: 1,
+        scene_id: 0,
+        relation_id: String(rec.user_id),
+        peer_uid: rec.uid,
+        reason: 0
+      };
+      try {
+        bfCallSend(rec, BF_ACTION_QUIT, payload, BF_ACTION_QUIT);
+        bfCallSend(rec, BF_ACTION_CLOSE, payload, BF_ACTION_CLOSE);
+        rec.state = 'hangup';
+        rec.verified = false;
+        rec.message = 'native action=' + rec.native.action + ' cmd=' + rec.native.cmd + '; unverified';
+      } catch (e) {
+        rec.message = String(e).slice(0, 300);
+      }
+      return bfCallView(rec);
+    },
+    // bfCallEvidence reports every locally observable sign that QQ really put a
+    // call on the wire: an AV window, a pepper/ppapi child process, or an AVSDK
+    // listener event.
+    bfCallEvidence: function () {
+      var out = { windows: [], hasAvWindow: false, pepper: 0, avsdkEvents: 0, checkDeps: '', errs: [] };
+      try {
+        var E = __rq('electron');
+        var wins = E.BrowserWindow && E.BrowserWindow.getAllWindows ? E.BrowserWindow.getAllWindows() : [];
+        for (var i = 0; i < wins.length && i < 32; i++) {
+          var w = wins[i], url = '';
+          try { url = w.webContents.getURL(); } catch (e) { }
+          var item = { id: w.id, url: String(url || '').slice(0, 200), visible: !!w.isVisible() };
+          out.windows.push(item);
+          if (/\/av(\?|#|\/)|avWindow|#\/av/.test(item.url)) out.hasAvWindow = true;
+        }
+      } catch (e) { out.errs.push('win:' + String(e).slice(0, 80)); }
+      try {
+        var app = __rq('electron').app;
+        var metrics = app && app.getAppMetrics ? app.getAppMetrics() : [];
+        for (var j = 0; j < metrics.length; j++) {
+          var m = metrics[j] || {};
+          var kind = String(m.type || m.name || '').toLowerCase();
+          if (kind.indexOf('pepper') >= 0 || kind.indexOf('plugin') >= 0 || kind.indexOf('ppapi') >= 0) out.pepper++;
+        }
+      } catch (e) { out.errs.push('metric:' + String(e).slice(0, 80)); }
+      out.avsdkEvents = globalThis.__bf_avsdkEvents || 0;
+      try {
+        var svc = avsdkService();
+        if (svc && typeof svc.checkDependencies === 'function') out.checkDeps = String(svc.checkDependencies());
+      } catch (e) { out.errs.push('dep:' + String(e).slice(0, 80)); }
+      return out;
+    },
+    bfCallState: function (p) {
+      p = p || {};
+      var callId = String(p.call_id || '').trim();
+      return bfCallView(bfCallStore()[callId]);
+    },
+
+    // --- custom face (saved stickers) -------------------------------------
+    // The saved-sticker list lives on the message service, not a profile or
+    // emoji service; all four calls ride msgs() like sendMsg does.
+    fetchFavEmoji: function (count) {
+      var m = msgs();
+      if (!m || typeof m.fetchFavEmojiList !== 'function') throw new Error('fetchFavEmojiList unavailable');
+      var n = Number(count);
+      if (!(n > 0)) n = 100;
+      return Promise.resolve(m.fetchFavEmojiList('', n, true, true)).then(function (r) {
+        var list = (r && r.emojiInfoList) || [];
+        return list.map(function (e) {
+          return {
+            emoId: Number(e.emoId) || 0,
+            resId: String(e.resId || ''),
+            md5: String(e.md5 || ''),
+            url: String(e.url || ''),
+            desc: String(e.desc || ''),
+            emoPath: String(e.emoPath || '')
+          };
+        });
+      });
+    },
+    addFavEmoji: function (arg) {
+      var m = msgs();
+      if (!m || typeof m.addFavEmoji !== 'function') throw new Error('addFavEmoji unavailable');
+      return Promise.resolve(m.addFavEmoji(arg || {})).then(function (v) {
+        if (!v || typeof v !== 'object') return { result: 0, errMsg: '' };
+        return { result: Number(v.result) || 0, errMsg: String(v.errMsg || '') };
+      });
+    },
+    deleteFavEmoji: function (ids) {
+      var m = msgs();
+      if (!m || typeof m.deleteFavEmoji !== 'function') throw new Error('deleteFavEmoji unavailable');
+      return Promise.resolve(m.deleteFavEmoji(ids || [])).then(function (v) {
+        if (!v || typeof v !== 'object') return { result: 0, errMsg: '' };
+        return { result: Number(v.result) || 0, errMsg: String(v.errMsg || '') };
+      });
+    },
+    modifyFavEmojiDesc: function (items) {
+      var m = msgs();
+      if (!m || typeof m.modifyFavEmojiDesc !== 'function') throw new Error('modifyFavEmojiDesc unavailable');
+      return Promise.resolve(m.modifyFavEmojiDesc(items || [])).then(function (v) {
+        if (!v || typeof v !== 'object') return { result: 0, errMsg: '' };
+        return { result: Number(v.result) || 0, errMsg: String(v.errMsg || '') };
+      });
+    },
+    // moveCustomFace reorders the saved-sticker list over OIDB: step 1 is 0x902f
+    // (order instruction), step 2 is 0x902e opType=2 (upload the new full order).
+    moveCustomFace: function (emojiId) {
+      var m = msgs();
+      if (!m || typeof m.sendSsoCmdReqByContend !== 'function') throw new Error('sendSsoCmdReqByContend missing');
+      var ver = '9.9.26';
+      return Promise.resolve(m.fetchFavEmojiList('', 500, true, true)).then(function (r) {
+        var list = (r && r.emojiInfoList) || [];
+        var entries = [];
+        var target = null;
+        for (var i = 0; i < list.length; i++) {
+          var it = list[i] || {};
+          var eid = String(it.emojiId || it.resId || '');
+          var md5 = String(it.md5 || '');
+          entries.push({ emojiId: eid, md5: md5 });
+          if (eid === String(emojiId) || md5.toUpperCase() === String(emojiId).toUpperCase()) {
+            target = { emojiId: eid, md5: md5 };
+          }
+        }
+        if (!target) throw new Error('custom face not found: ' + emojiId);
+        var ordered = [target];
+        for (var j = 0; j < entries.length; j++) {
+          if (entries[j].emojiId !== target.emojiId) ordered.push(entries[j]);
+        }
+        var env = pbBytes(1, pbUint(1, 1024).concat(pbStr(2, ver)).concat(pbStr(3, ver)));
+        var orderBody = env.concat(pbStr(2, target.emojiId)).concat(pbUint(3, 1));
+        return Promise.resolve(m.sendSsoCmdReqByContend('OidbSvcTrpcTcp.0x902f_1', Buffer.from(orderBody))).then(function () {
+          var moveBody = pbUint(1, 1).concat(pbStr(2, ver)).concat(pbUint(3, 2));
+          for (var k = 0; k < ordered.length; k++) {
+            var e = pbStr(1, ordered[k].emojiId).concat(pbStr(2, ordered[k].md5));
+            moveBody = moveBody.concat(pbBytes(4, e));
+          }
+          return Promise.resolve(m.sendSsoCmdReqByContend('OidbSvcTrpcTcp.0x902e_1', Buffer.from(moveBody))).then(function (r2) {
+            var res2 = (r2 && typeof r2.result === 'number') ? r2.result : null;
+            if (res2 !== 0 && res2 !== null) throw new Error(String((r2 && r2.errMsg) || ('result=' + res2)));
+            return { result: 0, errMsg: '' };
+          });
+        });
+      });
+    },
+
+    // --- presence and profile ----------------------------------------------
+    // getOnLineDev answers through a listener, not its return value, so a
+    // temporary message listener collects the snapshot the way groupList does.
+    getOnLineDev: function () {
+      var kindOf = function (ct) {
+        var t = Number(ct) & 0xff;
+        if (t === 1 || t === 5 || t === 15) return 'computer';
+        if (t === 2 || t === 3 || t === 4 || t === 6 || t === 7 || t === 12) return 'phone';
+        if (t === 8 || t === 9 || t === 10 || t === 11 || t === 13) return 'pad';
+        return 'unknown';
+      };
+      var normalize = function (list) {
+        var out = [];
+        if (!list || typeof list.length !== 'number') return out;
+        var seen = {};
+        var kindName = { computer: '电脑', phone: '手机', pad: '平板', unknown: '未知设备' };
+        for (var i = 0; i < list.length; i++) {
+          var d = list[i] || {};
+          var kind = kindOf(d.clientType);
+          if (seen[kind]) continue;
+          seen[kind] = true;
+          out.push({
+            app_id: Number(d.appId) || 0,
+            device_name: String(d.deviceName || d.appName || kindName[kind] || ''),
+            device_kind: kind
+          });
+        }
+        return out;
+      };
+      return new Promise(function (resolve) {
+        var m = null;
+        try { m = msgs(); } catch (e) { }
+        if (!m || typeof m.getOnLineDev !== 'function') { resolve({ clients: [], err: 'getOnLineDev unavailable' }); return; }
+        var done = false;
+        var listener = {
+          onLineDev: function (list) {
+            if (done) return;
+            done = true;
+            try { m.removeKernelMsgListener(lid); } catch (e) { }
+            resolve({ clients: normalize(list) });
+          }
+        };
+        var lid = 0;
+        try {
+          lid = m.addKernelMsgListener(listener);
+          m.getOnLineDev();
+        } catch (e) {
+          resolve({ clients: [], err: String(e).slice(0, 160) });
+          return;
+        }
+        setTimeout(function () {
+          if (done) return;
+          done = true;
+          try { m.removeKernelMsgListener(lid); } catch (e) { }
+          resolve({ clients: [], err: 'timeout' });
+        }, 15000);
+      });
+    },
+    // setStatus takes the three presence numbers QQ's own call expects.
+    setStatus: function (status, extStatus, batteryStatus) {
+      var m = msgs();
+      if (!m || typeof m.setStatus !== 'function') throw new Error('setStatus unavailable');
+      return Promise.resolve(m.setStatus({
+        status: Number(status) || 0,
+        extStatus: Number(extStatus) || 0,
+        batteryStatus: Number(batteryStatus) || 0
+      })).then(function (v) {
+        if (v && v.result !== undefined && Number(v.result) !== 0) throw new Error(String(v.errMsg || ('result=' + v.result)));
+        return v || null;
+      });
+    },
+    // sendShowInputStatusReq is fire-and-forget; args are chatType, event type
+    // and the peer uid (or group code).
+    sendShowInputStatusReq: function (chatType, eventType, peerUid) {
+      var m = msgs();
+      if (!m || typeof m.sendShowInputStatusReq !== 'function') throw new Error('sendShowInputStatusReq unavailable');
+      return m.sendShowInputStatusReq(Number(chatType), Number(eventType) || 1, String(peerUid));
+    },
+    setLongNick: function (longNick) {
+      var s = sess();
+      if (!s || typeof s.getProfileService !== 'function') throw new Error('profile service unavailable');
+      var p = s.getProfileService();
+      if (!p || typeof p.setLongNick !== 'function') throw new Error('setLongNick unavailable');
+      return Promise.resolve(p.setLongNick(String(longNick || ''))).then(function (v) {
+        if (v && v.result !== undefined && Number(v.result) !== 0) throw new Error(String(v.errMsg || ('result=' + v.result)));
+        return v || null;
+      });
+    },
+    // modifyProfile forwards the changed fields to modifyDesktopMiniProfile; the
+    // birthday sub-message uses QQ's snake_case string keys.
+    modifyProfile: function (arg) {
+      var s = sess();
+      if (!s || typeof s.getProfileService !== 'function') throw new Error('profile service unavailable');
+      var p = s.getProfileService();
+      if (!p || typeof p.modifyDesktopMiniProfile !== 'function') throw new Error('modifyDesktopMiniProfile unavailable');
+      var a = arg || {};
+      // Only pass fields that were actually changed: modifyDesktopMiniProfile
+      // rejects an empty longNick with "set longnick Fail".
+      var param = {};
+      if (a.nick) param.nick = String(a.nick);
+      if (a.longNick) param.longNick = String(a.longNick);
+      if (a.sex) param.sex = Number(a.sex);
+      var bd = a.birthday || {};
+      if (bd.year || bd.month || bd.day) {
+        param.birthday = {
+          birthday_year: String(bd.year || ''),
+          birthday_month: String(bd.month || ''),
+          birthday_day: String(bd.day || '')
+        };
+      }
+      return Promise.resolve(p.modifyDesktopMiniProfile(param)).then(function (v) {
+        if (v && v.result !== undefined && Number(v.result) !== 0) throw new Error(String(v.errMsg || ('result=' + v.result)));
+        return v || null;
+      });
+    },
+    // --- group files --------------------------------------------------------
+    // The list call answers through a listener callback, so a temp listener is
+    // registered and removed right after; one page per request, Go loops pages.
+    groupFileList: function (groupCode, folderId, startIndex) {
+      return new Promise(function (resolve) {
+        var s = sess();
+        var rm = s && typeof s.getRichMediaService === 'function' ? s.getRichMediaService() : null;
+        var m = msgs();
+        if (!rm || typeof rm.getGroupFileList !== 'function') { resolve({ err: 'rich media service unavailable' }); return; }
+        if (!m || typeof m.addKernelMsgListener !== 'function') { resolve({ err: 'msg service unavailable' }); return; }
+        var done = false;
+        var listener = {
+          onGroupFileInfoUpdate: function (payload) {
+            if (done) return;
+            var fi = payload;
+            if (!fi || !fi.item) return;
+            done = true;
+            try { m.removeKernelMsgListener(lid); } catch (e) { }
+            var files = [], folders = [];
+            var items = fi.item;
+            for (var i = 0; i < items.length; i++) {
+              var it = items[i] || {};
+              if (it.fileInfo) {
+                var f = it.fileInfo;
+                files.push({ file_id: String(f.fileId || ''), file_name: String(f.fileName || ''), busid: Number(f.busId) || 0, file_size: parseInt(String(f.fileSize), 10) || 0, upload_time: Number(f.uploadTime) || 0, dead_time: Number(f.deadTime) || 0, modify_time: Number(f.modifyTime) || 0, download_times: Number(f.downloadTimes) || 0, uploader: parseInt(String(f.uploaderUin), 10) || 0, uploader_name: String(f.uploaderName || '') });
+              } else if (it.folderInfo) {
+                var d = it.folderInfo;
+                folders.push({ folder_id: String(d.folderId || ''), folder_name: String(d.folderName || ''), create_time: Number(d.createTime) || 0, creator: parseInt(String(d.createUin), 10) || 0, create_name: String(d.creatorName || ''), total_file_count: Number(d.totalFileCount) || 0 });
+              }
+            }
+            resolve({ files: files, folders: folders, isEnd: !!fi.isEnd, nextIndex: Number(fi.nextIndex) || 0 });
+          }
+        };
+        var lid = 0;
+        try { lid = m.addKernelMsgListener(listener); } catch (e) { resolve({ err: String(e).slice(0, 160) }); return; }
+        var params = { sortType: 1, fileCount: 100, startIndex: Number(startIndex) || 0, sortOrder: 2, showOnlinedocFolder: 0 };
+        if (folderId && String(folderId) !== '/') params.folderId = String(folderId);
+        try {
+          var ret = rm.getGroupFileList(String(groupCode), params);
+          if (ret && typeof ret.then === 'function') {
+            ret.then(function () {}, function (e) { if (!done) { done = true; try { m.removeKernelMsgListener(lid); } catch (e2) { } resolve({ err: String(e).slice(0, 160) }); } });
+          }
+        } catch (e) {
+          if (!done) { done = true; try { m.removeKernelMsgListener(lid); } catch (e2) { } resolve({ err: String(e).slice(0, 160) }); }
+        }
+        setTimeout(function () {
+          if (done) return;
+          done = true;
+          try { m.removeKernelMsgListener(lid); } catch (e) { }
+          resolve({ err: 'timeout' });
+        }, 4000);
+      });
+    },
+    // Create and move answer directly (no listener), unlike the list call.
+    groupFileCreateFolder: function (groupCode, folderName) {
+      var s = sess();
+      var rm = s && typeof s.getRichMediaService === 'function' ? s.getRichMediaService() : null;
+      if (!rm || typeof rm.createGroupFolder !== 'function') throw new Error('createGroupFolder unavailable');
+      return Promise.resolve(rm.createGroupFolder(String(groupCode), String(folderName))).then(function (v) {
+        var out = { retCode: 0, retMsg: '', folderId: '', folderName: '' };
+        var g = v && (v.resultWithGroupItem || v);
+        if (g && g.result) { out.retCode = Number(g.result.retCode) || 0; out.retMsg = String(g.result.retMsg || ''); }
+        var items = (g && g.groupItem) || [];
+        if (items && typeof items.length === 'number') {
+          for (var i = 0; i < items.length; i++) {
+            var it = items[i] || {};
+            var fi = it.folderInfo || it;
+            if (fi && (fi.folderId || fi.folderName)) {
+              out.folderId = String(fi.folderId || '');
+              out.folderName = String(fi.folderName || '');
+              break;
+            }
+          }
+        }
+        return out;
+      });
+    },
+    groupFileMove: function (groupCode, busIds, fileIds, currentDir, targetDir) {
+      var s = sess();
+      var rm = s && typeof s.getRichMediaService === 'function' ? s.getRichMediaService() : null;
+      if (!rm || typeof rm.moveGroupFile !== 'function') throw new Error('moveGroupFile unavailable');
+      var bus = [];
+      if (busIds && typeof busIds.length === 'number') for (var i = 0; i < busIds.length; i++) bus.push(Number(busIds[i]) || 0);
+      var files = [];
+      if (fileIds && typeof fileIds.length === 'number') for (var j = 0; j < fileIds.length; j++) files.push(String(fileIds[j]));
+      return Promise.resolve(rm.moveGroupFile(String(groupCode), bus, files, String(currentDir || '/'), String(targetDir || '/'))).then(function (v) {
+        var mr = v && v.moveGroupFileResult;
+        var r = (mr && mr.result) || (v && v.result) || {};
+        var code = -1;
+        try { code = Number(r.retCode); } catch (e) { code = -1; }
+        if (r.retCode === undefined || r.retCode === null) code = -1;
+        return { retCode: code, retMsg: String(r.retMsg || '') };
+      });
+    },
   };
 
   globalThis.__bf_call = function (name, args) {
@@ -1199,17 +2340,19 @@ function ser(v) {
 
   // --- event delivery -------------------------------------------------------
   // HTTP push with the file as fallback, so a dead receiver loses nothing.
-  var logFd = -1;
-  try { logFd = fs.openSync(LOG_PATH, 'a'); } catch (e) { logFd = -1; }
-
+  // The file append is async: a sync write on the UI thread is exactly what
+  // made the feed lag behind QQ's own render.
   function appendLine(line) {
     try {
-      if (logFd >= 0) fs.writeSync(logFd, line);
-      else fs.appendFileSync(LOG_PATH, line);
+      fs.appendFile(LOG_PATH, line, function () { });
     } catch (e) { }
   }
 
-  globalThis.__bf_push = function (name, args) {
+  // Reuse one keep-alive connection instead of opening a fresh TCP socket per
+  // event, which is the other half of the push latency.
+  var httpAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+
+  function pushLine(name, args) {
     var line = name + '\t' + ser(args) + '\n';
     // Always append to the file first: the runtime tails it, so a lost HTTP
     // push still reaches the projector exactly once (ids deduplicate).
@@ -1218,17 +2361,74 @@ function ser(v) {
     try {
       req = http.request({
         host: '127.0.0.1', port: EVENT_PORT, path: '/event', method: 'POST',
+        agent: httpAgent,
         headers: { 'content-type': 'text/plain', 'content-length': Buffer.byteLength(line) }
       });
       req.end(line);
     } catch (e) { }
+  }
+
+  globalThis.__bf_push = function (name, args) {
+    // List-update callbacks replay the whole history and would swell the heap,
+    // so only the records carrying a revokeElement are forwarded (a recall's
+    // gray tip rides them and carries the operator); the rest is dropped.
+    if (name === 'onMsgInfoListUpdate' || name === 'onMsgInfoListAdd') {
+      // A recall's gray tip rides the list update and carries the operator, but
+      // the list is the whole history. Scan only the tail (a recall is fresh),
+      // forward the first revokeElement, and drop the rest of the replay.
+      var list = args && args[0];
+      if (list && Object.prototype.toString.call(list) === '[object Array]') {
+        var limit = Math.min(list.length, 50);
+        for (var i = list.length - 1; i >= list.length - limit; i--) {
+          var rec = list[i];
+          var els = rec && rec.elements;
+          if (!els || Object.prototype.toString.call(els) !== '[object Array]') continue;
+          for (var j = 0; j < els.length; j++) {
+            var g = els[j] && els[j].grayTipElement;
+            if (g && g.revokeElement) {
+              pushLine('onRecvMsg', [rec]);
+              return;
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (name === 'onMsgBoxChanged' || name === 'onMsgAbstractUpdate') {
+      return;
+    }
+    pushLine(name, args);
+  };
+
+  // Set calls whose native promise can stay unsettled: the side effect already
+  // ran, so the server answers "accepted" instead of stalling the full 20s.
+  var FIRE_AND_FORGET = {
+    setGroupShutUp: true, setMemberShutUp: true, kickMember: true,
+    modifyGroupName: true, modifyMemberCardName: true, modifyMemberRole: true,
+    quitGroup: true, destroyGroup: true, operateSysNotify: true,
+    approvalDoubtBuddyReq: true, friendApply: true, friendDelete: true,
+    friendRemark: true, buddyLike: true, setStatus: true,
+    sendShowInputStatusReq: true, setLongNick: true, modifyProfile: true,
+    publishGroupBulletin: true
   };
 
   // --- call server ----------------------------------------------------------
-  if (!globalThis.__bf_srv) {
+  // Rebuild on every install: the token gate must update in a live QQ, and a
+  // stale srv would keep serving with an old (or absent) check.
+  if (globalThis.__bf_srv) {
+    try { globalThis.__bf_srv.close(); } catch (e) { }
+  }
+  {
     var srv = http.createServer(function (req, res) {
       if (req.method !== 'POST' || req.url !== '/call') {
         res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      // Loopback is reachable by any local process, so gate every call behind
+      // the shared token; a foreign caller cannot drive QQ's send path.
+      if (req.headers['x-bf-token'] !== BRIDGE_TOKEN) {
+        res.statusCode = 401;
         res.end('{}');
         return;
       }
@@ -1239,9 +2439,49 @@ function ser(v) {
         try {
           var j = JSON.parse(body || '{}');
           var v = globalThis.__bf_call(j.name, j.args);
+          if (FIRE_AND_FORGET[j.name]) {
+            if (v && typeof v.then === 'function') {
+              var ffDone = false;
+              var ffTimer = setTimeout(function () {
+                if (ffDone) return;
+                ffDone = true;
+                out.ok = true; out.json = ser({ result: 0, accepted: true });
+                res.end(JSON.stringify(out));
+              }, 3000);
+              v.then(function (r) {
+                if (ffDone) return;
+                ffDone = true; clearTimeout(ffTimer);
+                out.ok = true; out.json = ser(r); res.end(JSON.stringify(out));
+              }, function (e) {
+                if (ffDone) return;
+                ffDone = true; clearTimeout(ffTimer);
+                out.err = String(e).slice(0, 300); res.end(JSON.stringify(out));
+              });
+              return;
+            }
+            out.ok = true; out.json = ser(v === undefined || v === null ? { result: 0, accepted: true } : v);
+            res.end(JSON.stringify(out));
+            return;
+          }
           if (v && typeof v.then === 'function') {
-            v.then(function (r) { out.ok = true; out.json = ser(r); res.end(JSON.stringify(out)); },
-              function (e) { out.err = String(e).slice(0, 300); res.end(JSON.stringify(out)); });
+            var settled = false;
+            var timer = setTimeout(function () {
+              if (settled) return;
+              settled = true;
+              out.err = 'bridge call timeout';
+              res.end(JSON.stringify(out));
+            }, 20000);
+            v.then(function (r) {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              out.ok = true; out.json = ser(r); res.end(JSON.stringify(out));
+            }, function (e) {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              out.err = String(e).slice(0, 300); res.end(JSON.stringify(out));
+            });
             return;
           }
           out.ok = true;
@@ -1402,6 +2642,54 @@ function ser(v) {
         globalThis.__bf_ptimer = null;
       }
     }, 2000);
+  }
+
+  // --- buddy listener -------------------------------------------------------
+  // Friend requests ride the buddy service, not the message one, so they need
+  // their own listener and retry window. Without it a friend_request event never
+  // fires.
+  function tryBuddyListener() {
+    if (globalThis.__bf_buddyListener) return true;
+    var s = sess();
+    if (!s || typeof s.getBuddyService !== 'function') return false;
+    var b = null;
+    try { b = s.getBuddyService(); } catch (e) { return false; }
+    if (!b || typeof b.addKernelBuddyListener !== 'function') return false;
+    var L = {
+      onBuddyReqChange: function (req) { try { globalThis.__bf_push('buddyReqChange', [req]); } catch (e) {} }
+    };
+    var target = L;
+    try {
+      if (typeof Proxy === 'function') {
+        target = new Proxy(L, {
+          get: function (t, k) {
+            if (typeof t[k] === 'undefined') return function () {};
+            return t[k];
+          }
+        });
+      }
+    } catch (e) {}
+    try {
+      var lid = b.addKernelBuddyListener(target);
+      if (lid === -1) { globalThis.__bf_buddyErr = 'add returned -1'; return false; }
+      globalThis.__bf_buddyLid = lid;
+      globalThis.__bf_buddyListener = true;
+    } catch (e) {
+      globalThis.__bf_buddyErr = String(e).slice(0, 160);
+      return false;
+    }
+    return true;
+  }
+  tryBuddyListener();
+  if (!globalThis.__bf_buddyListener && !globalThis.__bf_btimer) {
+    var btries = 0;
+    globalThis.__bf_btimer = setInterval(function () {
+      btries++;
+      if (tryBuddyListener() || btries > 120) {
+        clearInterval(globalThis.__bf_btimer);
+        globalThis.__bf_btimer = null;
+      }
+    }, 1000);
   }
 
   return 'bridge ok';

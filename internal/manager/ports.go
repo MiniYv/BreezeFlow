@@ -131,6 +131,10 @@ type qqLink struct {
 	msgRefs          map[int64]msgRef
 	msgRefsByID      map[string]int64
 	msgRefsByRuntime map[int32]msgRef
+	// lastInput* dedupes QQ's occasional double dispatch of onInputStatusPush.
+	lastInputUin  int64
+	lastInputType int64
+	lastInputTS   string
 	// cache holds originals by content hash, so a consumer never depends on the
 	// client having finished its own download.
 	cache *mediaCache
@@ -144,6 +148,9 @@ type qqLink struct {
 	qrPage atomic.Bool
 	reader *qqsrc.Reader
 	svc    *qq.Service
+	// call owns the voice-call control plane; callEmit is its event sink.
+	call    *qq.CallManager
+	callEmit func(model.CallState)
 	// seenMsgs holds the message ids already reported: QQ delivers one message
 	// through several callbacks, and only the server id is common to all of them.
 	seenMsgs map[string]struct{}
@@ -167,6 +174,15 @@ type qqLink struct {
 // inside the quote box. It also carries the conversation, because a recall of
 // somebody else's message needs the same three fields a send reply never
 // provides.
+type pttMeta struct {
+	MD5      string
+	Size     int64
+	Duration int64
+	Format   int64
+	UUID     string
+	FileID   int64
+}
+
 type msgRef struct {
 	Seq        int64
 	MsgID      string
@@ -177,10 +193,11 @@ type msgRef struct {
 	Time       int64
 	PeerUID    string
 	Chat       int
+	Ptt        pttMeta
 }
 
 // rememberMsgRef records one message for future reply lookups and recalls.
-func (l *qqLink) rememberMsgRef(runtimeID int32, seq int64, msgID, senderNick, senderUin, senderUID, text string, unix int64, peerUID string, chat int) {
+func (l *qqLink) rememberMsgRef(runtimeID int32, seq int64, msgID, senderNick, senderUin, senderUID, text string, unix int64, peerUID string, chat int, ptt pttMeta) {
 	if seq == 0 || msgID == "" {
 		return
 	}
@@ -199,7 +216,7 @@ func (l *qqLink) rememberMsgRef(runtimeID int32, seq int64, msgID, senderNick, s
 		l.msgRefs = make(map[int64]msgRef)
 		l.msgRefsByID = make(map[string]int64)
 	}
-	ref := msgRef{Seq: seq, MsgID: msgID, SenderNick: senderNick, SenderUin: senderUin, SenderUID: senderUID, Text: text, Time: unix, PeerUID: peerUID, Chat: chat}
+	ref := msgRef{Seq: seq, MsgID: msgID, SenderNick: senderNick, SenderUin: senderUin, SenderUID: senderUID, Text: text, Time: unix, PeerUID: peerUID, Chat: chat, Ptt: ptt}
 	l.msgRefs[seq] = ref
 	l.msgRefsByID[msgID] = seq
 	if runtimeID != 0 {
@@ -807,14 +824,16 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 		case model.ElemText:
 			out = append(out, qq.OutElement{Type: "text", Text: el.Text})
 		case model.ElemAt:
-			out = append(out, qq.OutElement{Type: "at", UIN: el.UIN, Name: el.Text})
+			out = append(out, qq.OutElement{Type: "at", UIN: el.UIN, Name: el.AtName})
 		case model.ElemFace:
 			out = append(out, qq.OutElement{Type: "face", FaceID: el.FaceID, Text: el.Text})
 		case model.ElemReply:
 			out = append(out, qq.OutElement{Type: "reply", ReplySeq: el.ReplySeq})
 		case model.ElemImage:
 			out = append(out, qq.OutElement{Type: "image",
-				File: el.FileID, URL: el.URL, Summary: el.Summary})
+				File: el.FileID, URL: el.URL, Summary: el.Summary, SubType: el.SubType, MD5: el.MD5})
+		case model.ElemMface:
+			out = append(out, qq.OutElement{Type: "mface", EmojiID: el.EmojiID, Summary: el.Summary, File: el.FileID})
 		case model.ElemRecord:
 			out = append(out, qq.OutElement{Type: "record",
 				File: el.FileID, URL: el.URL})
@@ -947,6 +966,61 @@ func (l *qqLink) Delete(ctx context.Context, req model.DeleteRequest) error {
 	}
 	peer := qq.Peer{ChatType: ref.Chat, PeerUID: ref.PeerUID}
 	return svc.RecallMsg(peer, ref.MsgID)
+}
+
+// CallStart places one outbound voice call through the QQ bridge.
+func (l *qqLink) CallStart(ctx context.Context, userID int64, opts model.CallOptions) (model.CallState, error) {
+	mgr, err := l.callManager()
+	if err != nil {
+		return model.CallState{}, err
+	}
+	return mgr.Start(ctx, userID, opts)
+}
+
+// CallHangup ends one call. It is idempotent: a finished call keeps its state.
+func (l *qqLink) CallHangup(ctx context.Context, callID string) (model.CallState, error) {
+	mgr, err := l.callManager()
+	if err != nil {
+		return model.CallState{}, err
+	}
+	return mgr.Hangup(ctx, callID)
+}
+
+// CallState reads one call without changing it.
+func (l *qqLink) CallState(ctx context.Context, callID string) (model.CallState, error) {
+	mgr, err := l.callManager()
+	if err != nil {
+		return model.CallState{}, err
+	}
+	return mgr.State(ctx, callID)
+}
+
+// setCallEmitter installs the event sink used by every call transition.
+func (l *qqLink) setCallEmitter(fn func(model.CallState)) {
+	l.mu.Lock()
+	l.callEmit = fn
+	mgr := l.call
+	l.mu.Unlock()
+	if mgr != nil {
+		mgr.SetEmitter(fn)
+	}
+}
+
+// callManager returns the call manager bound to the currently attached bridge,
+// creating it on first use and rebinding it when a new pipe attaches.
+func (l *qqLink) callManager() (*qq.CallManager, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.svc == nil {
+		return nil, fmt.Errorf("qq link: pipe not attached")
+	}
+	if l.call == nil {
+		l.call = qq.NewCallManager(l.svc)
+		if l.callEmit != nil {
+			l.call.SetEmitter(l.callEmit)
+		}
+	}
+	return l.call, nil
 }
 
 // Poke nudges somebody through QQ's message service.
@@ -1265,6 +1339,106 @@ func sexName(v string) string {
 	return "unknown"
 }
 
+// StrangerInfo reads one stranger's profile so get_stranger_info can report a
+// real sex instead of a fixed "unknown". A source without the capability never
+// reaches this method, and a failed fetch falls back to the empty record.
+func (l *qqLink) StrangerInfo(ctx context.Context, uin int64) (model.StrangerInfo, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return model.StrangerInfo{}, err
+	}
+	p, err := svc.StrangerProfile(ctx, uin)
+	if err != nil {
+		return model.StrangerInfo{}, err
+	}
+	return model.StrangerInfo{
+		Nickname: p.Nick,
+		Sex:      sexName(strconv.FormatInt(int64(p.Sex), 10)),
+		Age:      p.Age,
+	}, nil
+}
+
+// GroupHonor reads a group's honor leaderboards so get_group_honor_info can
+// answer with real entries instead of empty lists.
+func (l *qqLink) GroupHonor(ctx context.Context, groupID int64, honorType string) (model.GroupHonorInfo, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return model.GroupHonorInfo{}, err
+	}
+	return svc.GroupHonor(ctx, groupID, honorType, l.selfUIN)
+}
+
+// GroupInfo returns one group's profile including the full native detail.
+func (l *qqLink) GroupInfo(ctx context.Context, groupID int64, force bool) (model.GroupInfo, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return model.GroupInfo{}, err
+	}
+	detail, err := svc.GroupDetail(ctx, groupID)
+	if err != nil {
+		return model.GroupInfo{}, err
+	}
+	return groupInfoFrom(detail), nil
+}
+
+// GroupAtAllRemain returns one group's @all budget.
+func (l *qqLink) GroupAtAllRemain(ctx context.Context, groupID int64) (model.GroupAtAllRemain, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return model.GroupAtAllRemain{}, err
+	}
+	r, err := svc.GroupAtAllRemain(ctx, groupID)
+	if err != nil {
+		return model.GroupAtAllRemain{}, err
+	}
+	return model.GroupAtAllRemain{CanAtAll: r.CanAtAll, RemainGroup: r.RemainGroup, RemainUin: r.RemainUin}, nil
+}
+
+// groupInfoFrom projects the native detail map into the runtime shape. Numbers
+// arrive as float64 and ids as strings, so each field is read defensively.
+func groupInfoFrom(detail map[string]any) model.GroupInfo {
+	g := model.GroupInfo{Detail: detail}
+	g.GroupID = detailInt(detail, "groupCode")
+	g.GroupName = detailStr(detail, "groupName")
+	g.GroupRemark = detailStr(detail, "remarkName")
+	g.MemberCount = detailInt(detail, "memberNum")
+	g.MaxMemberCount = detailInt(detail, "maxMemberNum")
+	g.OwnerID = detailInt(detail, "ownerUin")
+	g.CreateTime = detailInt(detail, "groupCreateTime")
+	g.GroupLevel = detailInt(detail, "groupGrade")
+	g.GroupMemo = detailStr(detail, "groupMemo")
+	g.GroupDescription = detailStr(detail, "richFingerMemo")
+	g.ShutUpAllTimestamp = detailInt(detail, "shutUpAllTimestamp")
+	g.ActiveMemberCount = detailInt(detail, "activeMemberNum")
+	g.IsFreeze = detailInt(detail, "isGroupFreeze") != 0
+	g.IsTop = detailBool(detail, "isTop")
+	return g
+}
+
+func detailInt(m map[string]any, key string) int64 {
+	switch v := m[key].(type) {
+	case float64:
+		return int64(v)
+	case string:
+		return parseNumericID(strings.TrimSpace(v))
+	}
+	return 0
+}
+
+func detailStr(m map[string]any, key string) string {
+	if s, ok := m[key].(string); ok {
+		return s
+	}
+	return ""
+}
+
+func detailBool(m map[string]any, key string) bool {
+	if b, ok := m[key].(bool); ok {
+		return b
+	}
+	return detailInt(m, key) != 0
+}
+
 // roleName maps QQ's role code: 4 is owner, 3 admin, everything else member.
 func roleName(code int32) string {
 	switch code {
@@ -1333,3 +1507,208 @@ func (a pipeConnAdapter) Close() error               { return a.Conn.Close() }
 
 // indexSent is gone: the listener reports this account's own messages, so the
 // server id is learned from the event instead of a poll that guessed by text.
+
+func (l *qqLink) HandleFriendRequest(ctx context.Context, flag string, approve bool, remark string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.HandleFriendRequest(ctx, flag, approve, remark)
+}
+
+func (l *qqLink) DeleteFriend(ctx context.Context, userID int64, uid string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.DeleteFriend(ctx, userID, uid)
+}
+
+func (l *qqLink) SetFriendRemark(ctx context.Context, userID int64, remark string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.SetFriendRemark(ctx, userID, remark)
+}
+
+func (l *qqLink) FriendsWithCategory(ctx context.Context) ([]map[string]any, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return nil, err
+	}
+	return svc.FriendsWithCategory(ctx)
+}
+
+func (l *qqLink) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string) (string, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return "", err
+	}
+	return svc.UploadGroupFile(ctx, groupID, file, name, folder)
+}
+
+func (l *qqLink) UploadPrivateFile(ctx context.Context, userID int64, file, name string) (string, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return "", err
+	}
+	return svc.UploadPrivateFile(ctx, userID, file, name)
+}
+
+func (l *qqLink) GroupRootFiles(ctx context.Context, groupID int64) (model.GroupFileListing, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return model.GroupFileListing{}, err
+	}
+	return svc.GroupRootFiles(ctx, groupID)
+}
+
+func (l *qqLink) GroupFilesByFolder(ctx context.Context, groupID int64, folderID string) (model.GroupFileListing, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return model.GroupFileListing{}, err
+	}
+	return svc.GroupFilesByFolder(ctx, groupID, folderID)
+}
+
+func (l *qqLink) CreateGroupFolder(ctx context.Context, groupID int64, name, parentID string) (model.GroupFolderInfo, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return model.GroupFolderInfo{}, err
+	}
+	return svc.CreateGroupFolder(ctx, groupID, name, parentID)
+}
+
+func (l *qqLink) MoveGroupFile(ctx context.Context, groupID int64, fileID, targetFolderID string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.MoveGroupFile(ctx, groupID, fileID, targetFolderID)
+}
+
+func (l *qqLink) GroupSystemMsg(ctx context.Context, status string, count int32) ([]map[string]any, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return nil, err
+	}
+	return svc.GroupSystemMsg(ctx, status, count)
+}
+
+func (l *qqLink) DoubtFriendsAddRequest(ctx context.Context, count int32) ([]map[string]any, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return nil, err
+	}
+	return svc.DoubtFriendsAddRequest(ctx, count)
+}
+
+func (l *qqLink) SetDoubtFriendsAddRequest(ctx context.Context, flag string, approve bool, remark string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.SetDoubtFriendsAddRequest(ctx, flag, approve, remark)
+}
+
+func (l *qqLink) OnlineClients(ctx context.Context) ([]map[string]any, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return nil, err
+	}
+	return svc.OnlineClients(ctx)
+}
+
+func (l *qqLink) SetOnlineStatus(ctx context.Context, status, extStatus, batteryStatus int) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.SetOnlineStatus(ctx, status, extStatus, batteryStatus)
+}
+
+func (l *qqLink) SetInputStatus(ctx context.Context, chatType int, toUID int64, eventType int) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.SetInputStatus(ctx, chatType, toUID, eventType)
+}
+
+func (l *qqLink) SetSelfLongNick(ctx context.Context, longNick string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.SetSelfLongNick(ctx, longNick)
+}
+
+func (l *qqLink) SetQQProfile(ctx context.Context, nickname, personalNote string, sex int, birthday string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.SetQQProfile(ctx, nickname, personalNote, sex, birthday)
+}
+
+func (l *qqLink) GroupShutList(ctx context.Context, groupID int64) ([]map[string]any, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return nil, err
+	}
+	return svc.GroupShutList(ctx, groupID)
+}
+
+func (l *qqLink) GroupNotice(ctx context.Context, groupID int64) ([]map[string]any, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return nil, err
+	}
+	return svc.GroupNotice(ctx, groupID)
+}
+
+func (l *qqLink) SendGroupNotice(ctx context.Context, groupID int64, content, image string) error {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return err
+	}
+	return svc.SendGroupNotice(ctx, groupID, content, image)
+}
+
+func (l *qqLink) PttText(ctx context.Context, messageID int64) (string, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return "", err
+	}
+	l.mu.Lock()
+	ref, ok := l.msgRefsByRuntime[int32(messageID)]
+	l.mu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("ptt text: message not found: %d", messageID)
+	}
+	if ref.Ptt.MD5 == "" {
+		return "", fmt.Errorf("ptt text: message %d has no voice metadata", messageID)
+	}
+	peerUin := int64(0)
+	if ref.Chat == qq.ChatGroup {
+		if u, rerr := svc.ResolveUin(ref.PeerUID); rerr == nil {
+			peerUin = parseNumericID(u)
+		}
+	} else {
+		peerUin = l.selfUIN
+	}
+	in := qq.PttTransInput{
+		IsGroup:   ref.Chat == qq.ChatGroup,
+		MsgID:     ref.MsgID,
+		SenderUin: parseNumericID(ref.SenderUin),
+		PeerUin:   peerUin,
+		MD5Hex:    ref.Ptt.MD5,
+		Duration:  ref.Ptt.Duration,
+		Size:      ref.Ptt.Size,
+		Format:    ref.Ptt.Format,
+		UUID:      ref.Ptt.UUID,
+		FileID:    ref.Ptt.FileID,
+	}
+	return svc.PttTrans(ctx, in)
+}

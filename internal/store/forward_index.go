@@ -3,16 +3,23 @@ package store
 import (
 	"encoding/binary"
 	"encoding/json"
+	"regexp"
+	"strconv"
 	"strings"
 
 	bolt "go.etcd.io/bbolt"
 
 	"obrt/internal/model"
-	"obrt/internal/onebot/msgparse"
 )
 
 var bucketForwards = []byte("forwards_v1")
 
+var cqForwardID = regexp.MustCompile(`\[CQ:forward,id=([^,\]]+)\]`)
+
+// forwardReferences extracts forward segment ids from a OneBot message. It
+// parses only the fields this index needs so the store never imports the
+// onebot/msgparse renderer (layering: storage knows only model). Both the array
+// segment form and the legacy CQ string form are accepted.
 func forwardReferences(payload json.RawMessage) []string {
 	var body struct {
 		Message json.RawMessage `json:"message"`
@@ -20,20 +27,58 @@ func forwardReferences(payload json.RawMessage) []string {
 	if json.Unmarshal(payload, &body) != nil {
 		return nil
 	}
-	elements, err := msgparse.ParseMessage(body.Message, false)
-	if err != nil {
-		return nil
-	}
 	seen := make(map[string]bool)
 	var refs []string
-	for _, el := range elements {
-		ref := strings.TrimSpace(el.FileID)
-		if el.Type == model.ElemForward && ref != "" && !seen[ref] && len(ref) <= bolt.MaxKeySize {
+	add := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref != "" && !seen[ref] && len(ref) <= bolt.MaxKeySize {
 			seen[ref] = true
 			refs = append(refs, ref)
 		}
 	}
+
+	var segs []struct {
+		Type string         `json:"type"`
+		Data map[string]any `json:"data"`
+	}
+	if json.Unmarshal(body.Message, &segs) == nil {
+		for _, seg := range segs {
+			if seg.Type == string(model.ElemForward) {
+				add(idOf(seg.Data))
+			}
+		}
+		return refs
+	}
+
+	var msg string
+	if json.Unmarshal(body.Message, &msg) != nil {
+		return nil
+	}
+	for _, m := range cqForwardID.FindAllStringSubmatch(msg, -1) {
+		add(m[1])
+	}
 	return refs
+}
+
+// idOf reads the "id" field of a forward segment, accepting the string and
+// numeric spellings the wire can carry.
+func idOf(data map[string]any) string {
+	if data == nil {
+		return ""
+	}
+	v, ok := data["id"]
+	if !ok {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return t
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	case json.Number:
+		return t.String()
+	}
+	return ""
 }
 
 func forwardIndexKey(rec model.MessageRecord) []byte {

@@ -52,7 +52,9 @@ func (p *Projector) notice(ev model.Event) (map[string]any, error) {
 
 	case model.KindGroupMute:
 		sub := "lift_ban"
-		if ev.Duration > 0 {
+		// A positive duration is a per-member ban; a negative one marks the
+		// whole-group ban (user 0). Either is still a ban, not an unban.
+		if ev.Duration != 0 {
 			sub = "ban"
 		}
 		return fill(p.envelope(ev, "notice"), map[string]any{
@@ -96,12 +98,12 @@ func (p *Projector) notice(ev model.Event) (map[string]any, error) {
 
 	case model.KindPoke:
 		fields := map[string]any{
-			"notice_type": "notify",
-			"sub_type":    "poke",
-			"user_id":     ev.UserID,
-			"target_id":   ev.TargetID,
-			"action":      ev.Action,
-			"suffix":      ev.Suffix,
+			"notice_type":    "notify",
+			"sub_type":       "poke",
+			"user_id":        ev.UserID,
+			"target_id":      ev.TargetID,
+			"action":         ev.Action,
+			"suffix":         ev.Suffix,
 			"action_img_url": ev.ActionImg,
 		}
 		if ev.GroupID > 0 {
@@ -216,6 +218,39 @@ func (p *Projector) notice(ev model.Event) (map[string]any, error) {
 			"user_id":     p.selfID,
 			"tag":         ev.Tag,
 			"message":     ev.Text,
+		}), nil
+
+	case model.KindFriendDelete:
+		return fill(p.envelope(ev, "notice"), map[string]any{
+			"notice_type": "friend_delete",
+			"user_id":     ev.UserID,
+		}), nil
+
+	case model.KindDeviceOnline:
+		return fill(p.envelope(ev, "notice"), map[string]any{
+			"notice_type": "notify",
+			"sub_type":    "device_online",
+			"user_id":     ev.UserID,
+			"device_name": ev.DeviceName,
+			"device_type": ev.DeviceType,
+		}), nil
+
+	case model.KindDeviceOffline:
+		return fill(p.envelope(ev, "notice"), map[string]any{
+			"notice_type": "notify",
+			"sub_type":    "device_offline",
+			"user_id":     ev.UserID,
+			"device_name": ev.DeviceName,
+			"device_type": ev.DeviceType,
+		}), nil
+
+	case model.KindGroupAnnouncement:
+		return fill(p.envelope(ev, "notice"), map[string]any{
+			"notice_type": "notify",
+			"sub_type":    "group_announcement",
+			"group_id":    ev.GroupID,
+			"user_id":     ev.OperatorID,
+			"text":        ev.Text,
 		}), nil
 	}
 	return nil, nil
