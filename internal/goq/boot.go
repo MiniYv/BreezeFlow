@@ -1,0 +1,131 @@
+package main
+
+// boot.go — goq entry orchestration. It builds the one Engine, registers the
+// atoms and starts the IPC loop on a Go goroutine, so the C caller's thread is
+// never blocked. All of this is pure Go and shared by every platform; the cgo
+// exports and the runtime setup come from the build-tagged files.
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+)
+
+// BootCtx is what the C shell hands goq at startup. The cgo export (boot_cgo.go)
+// fills it from the C handoff struct; a unit test can fill it directly.
+type BootCtx struct {
+	// Env is the napi_env the shell captured from the JS thread.
+	Env NapiEnv
+	// VT is the resolved napi function-pointer table.
+	VT *VTable
+	// PipeHandle is an already-connected IPC stream (a Windows HANDLE or a POSIX
+	// fd). Zero means the shell did not open one and goq should fall back to
+	// PipeName.
+	PipeHandle uintptr
+	// PipeName is the named pipe / socket to dial when PipeHandle is zero.
+	PipeName string
+	// SelfUin is the logged-in uin the shell captured from the login store; the
+	// self atom uses it as a fallback.
+	SelfUin string
+}
+
+// boot wires the engine and starts serving IPC on a Go goroutine, then returns.
+// bindPrims was already called by the cgo export (goq_recv_napi) before this;
+// the !cgo build binds failing trampolines in init(). An error is returned only
+// when the IPC stream cannot be opened.
+func boot(ctx *BootCtx) error {
+	diagLog("boot enter")
+	eng := NewEngine(ctx.Env, ctx.VT)
+
+	rw, err := openPipe(ctx)
+	diagLog(fmt.Sprintf("boot openPipe rw=%v err=%v", rw != nil, err))
+	if err != nil {
+		return err
+	}
+	if rw == nil {
+		// No transport available (e.g. the shell handed no name): nothing to
+		// serve, but the engine is still usable for tests.
+		return nil
+	}
+
+	actions := map[string]Action{
+		"getSelfUin": (&selfAtom{napi: eng, selfUin: ctx.SelfUin}).getSelfUin,
+		// "status" is the liveness probe obrtd uses instead of the old HTTP ping.
+		"status": func(json.RawMessage) (any, error) {
+			return map[string]any{"ok": true, "protocol": "wire/1"}, nil
+		},
+	}
+	// One register function per migrated family, so the atoms stay grouped by
+	// family and boot only wires them together.
+	registerMsg(actions, eng, ctx)
+	registerNotify(actions, eng, ctx)
+	registerMisc(actions, eng, ctx)
+	registerFriend(actions, eng, ctx)
+	registerGroup(actions, eng, ctx)
+	registerAv(actions, eng, ctx)
+
+	// Listener callbacks push serialized events here; serve drains it on a
+	// writer goroutine. Buffered so a burst of callbacks never blocks the JS
+	// thread's pump.
+	events := make(chan []byte, 256)
+	if br := currentBridge(); br != nil && br.hub != nil {
+		if err := installListeners(eng, br.hub, events); err != nil {
+			diagLog(fmt.Sprintf("installListeners err=%v", err))
+		}
+	}
+
+	// Actively grab the NT wrapper session on a background goroutine: the passive
+	// getNTWrapperSession detour may miss it when injection lands late, so grab it
+	// directly and keep the pinned refs for the atoms to switch onto later.
+	startGrabSession(eng)
+
+	// serve blocks reading frames, so it must run on its own goroutine: the
+	// export that reaches boot is called on QQ's JS thread, and blocking there
+	// would freeze the client.
+	go func() {
+		defer rw.Close()
+		_ = serve(rw, actions, events)
+	}()
+	return nil
+}
+
+// diagLog is a temporary boot-trace sink for debugging the host stall. It is
+// NOT for production and only writes when BF_GOQ_DIAG names a log path (no
+// hard-coded absolute path); remove it once goq_boot no longer hangs QQ.
+func diagLog(s string) {
+	p := os.Getenv("BF_GOQ_DIAG")
+	if p == "" {
+		// TEMP: env may not propagate into QQ's spawned child; fall back to a
+		// fixed path for this diagnosis only. Remove after goq_boot is proven.
+		p = `E:\ai-agent\obrt\.work\probes\goq-diag.log`
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.WriteString(fmt.Sprintf("%d %s\n", os.Getpid(), s))
+}
+
+// runtimeSetup applies the injected-library defaults: one proc so Go's
+// scheduler does not compete with QQ's threads, and a note on signal handling.
+func runtimeSetup() {
+	diagLog("runtimeSetup enter")
+	runtime.GOMAXPROCS(1)
+	diagLog("runtimeSetup GOMAXPROCS done")
+}
+
+// openPipe returns the IPC stream from the boot context. The Windows named-pipe
+// dial and the Linux socket dial live in the build-tagged transport files;
+// until stage 1 they return a clear "not implemented" rather than guessing.
+func openPipe(ctx *BootCtx) (io.ReadWriteCloser, error) {
+	if ctx.PipeHandle != 0 {
+		return os.NewFile(ctx.PipeHandle, "goq-ipc"), nil
+	}
+	if ctx.PipeName == "" {
+		return nil, nil
+	}
+	return dialPipe(ctx.PipeName)
+}

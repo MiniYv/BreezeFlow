@@ -13,7 +13,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(120% 120% at 50% 0%, #fdf2f8 0%, #f5f3ff 45%, #eef2ff 100%);
+  background:
+    radial-gradient(1100px 520px at 12% -8%, #f6e7d6 0%, transparent 62%),
+    radial-gradient(900px 460px at 88% 6%, #dcebe8 0%, transparent 58%),
+    #fbf9f6;
   transition: opacity 0.6s ease;
 }
 

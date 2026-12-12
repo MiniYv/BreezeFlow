@@ -10,6 +10,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -111,7 +112,34 @@ func isNotReady(err error) bool {
 		strings.Contains(s, "msg service is nullptr")
 }
 
+// do routes one atomic call: goq IPC first, the loopback HTTP bridge as the
+// fallback while the goq pipe is not connected yet.
 func (c *Call) do(ctx context.Context, out any) error {
+	if c.svc != nil && c.svc.goq != nil {
+		if err := c.doGoq(ctx, out); err == nil || !errors.Is(err, errGoqUnavailable) {
+			return err
+		}
+		// goq is switched on but nothing has connected yet; keep serving over
+		// HTTP until it does.
+	}
+	return c.doHTTP(ctx, out)
+}
+
+// doGoq runs one atomic call over the goq IPC channel. The ack body carries the
+// result as raw JSON (single-encoded), unlike the HTTP bridge's double-encoded
+// string, so it is decoded straight into out.
+func (c *Call) doGoq(ctx context.Context, out any) error {
+	data, err := c.svc.goq.Call(ctx, c.name, c.args)
+	if err != nil {
+		return err
+	}
+	if out != nil && len(data) > 0 {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}
+
+func (c *Call) doHTTP(ctx context.Context, out any) error {
 	body, err := json.Marshal(map[string]any{"name": c.name, "args": c.args})
 	if err != nil {
 		return err

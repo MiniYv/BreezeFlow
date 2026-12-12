@@ -1,0 +1,363 @@
+package main
+
+// napi.go — the single call point for every napi operation.
+//
+// The C shell resolves the napi C ABI at runtime (GetProcAddress on wrapper.node
+// on Windows, dlsym on Linux) and hands goq a VTable of function pointers plus
+// the env. All atoms reach the native layer through Engine methods here; no
+// atom constructs a call by hand.
+//
+// The thread-safe synchronous primitives (GetGlobal, GetNamedProperty,
+// SetNamedProperty, CallFunction, String, ReadString, Object, Int32, ReadInt32,
+// Undefined, Null) route through the invoke bridge (bridge.go): they post a
+// request and block for the JS thread to run it, because a direct call from the
+// serve goroutine crashes QQ. The remaining primitives still use the direct
+// trampolines below (assigned by bindPrims / the !cgo stub); they are bridged
+// in later stages.
+
+import (
+	"fmt"
+	"time"
+)
+
+// VTable holds the napi C function pointers the shell resolved. Every field is
+// one napi_* export; the names match the node C ABI. The listener-related ones
+// (CreateFunction, DefineClass, GetCbInfo) are unused in stage 0 but declared
+// now so the shell's handoff struct does not change shape later.
+type VTable struct {
+	GetGlobal         uintptr
+	GetNamedProperty  uintptr
+	SetNamedProperty  uintptr
+	CallFunction      uintptr
+	CreateStringUTF8  uintptr
+	CreateArray       uintptr
+	SetElement        uintptr
+	GetStringUTF8     uintptr
+	CreateObject      uintptr
+	CreateInt32       uintptr
+	GetUndefined      uintptr
+	GetNull           uintptr
+	CreateReference   uintptr
+	GetReferenceValue uintptr
+	OpenHandleScope   uintptr
+	CloseHandleScope  uintptr
+	CreateFunction    uintptr
+	DefineClass       uintptr
+	GetCbInfo         uintptr
+}
+
+// The primitive trampolines. Concrete implementations are assigned once by
+// bindPrims (cgo build) or by the stub init (!cgo build). They take Go types
+// and return NapiStatus so the engine methods read naturally.
+var (
+	pGetGlobal        func(env NapiEnv, out *NapiValue) NapiStatus
+	pGetNamedProperty func(env NapiEnv, obj NapiValue, name string, out *NapiValue) NapiStatus
+	pSetNamedProperty func(env NapiEnv, obj NapiValue, name string, val NapiValue) NapiStatus
+	pCallFunction     func(env NapiEnv, recv, fn NapiValue, argv []NapiValue, out *NapiValue) NapiStatus
+	pCreateStringUTF8 func(env NapiEnv, s string, out *NapiValue) NapiStatus
+	pCreateArray      func(env NapiEnv, n int, out *NapiValue) NapiStatus
+	pSetElement       func(env NapiEnv, arr NapiValue, idx uint32, val NapiValue) NapiStatus
+	pGetStringUTF8    func(env NapiEnv, v NapiValue, out *string) NapiStatus
+	pCreateObject     func(env NapiEnv, out *NapiValue) NapiStatus
+	pCreateInt32      func(env NapiEnv, v int32, out *NapiValue) NapiStatus
+	pGetUndefined     func(env NapiEnv, out *NapiValue) NapiStatus
+	pGetNull          func(env NapiEnv, out *NapiValue) NapiStatus
+	pCreateRef        func(env NapiEnv, v NapiValue, count uint32, out *NapiValue) NapiStatus
+	pGetRefValue      func(env NapiEnv, ref NapiValue, out *NapiValue) NapiStatus
+	pOpenScope        func(env NapiEnv, out *NapiValue) NapiStatus
+	pCloseScope       func(env NapiEnv, scope NapiValue) NapiStatus
+)
+
+// ErrNoCgo is returned by every engine call when the library was built without
+// cgo. The stub trampolines exist only so the pure-Go half compiles and can be
+// unit-tested outside QQ.
+var ErrNoCgo = fmt.Errorf("napi: built without cgo")
+
+// Engine wraps one napi_env plus its VTable. There is a single napi env in the
+// QQ process, so boot constructs exactly one Engine and hands it to every atom.
+type Engine struct {
+	env NapiEnv
+	vt  *VTable
+}
+
+// NewEngine builds the engine the atoms share.
+func NewEngine(env NapiEnv, vt *VTable) *Engine {
+	return &Engine{env: env, vt: vt}
+}
+
+// Env returns the env handle, for atoms that must pass it on unchanged.
+func (e *Engine) Env() NapiEnv { return e.env }
+
+// GetGlobal returns the global object (window/globalThis).
+func (e *Engine) GetGlobal() (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.getGlobal()
+	}
+	return 0, ErrNoBridge
+}
+
+// GetSession returns the C-held napi_ref to QQ's session object. Atoms use this
+// instead of reading globalThis.__bf_sess, whose value is a raw handle that dies
+// when the detour's handle scope closes.
+func (e *Engine) GetSession() (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.getSession()
+	}
+	return 0, ErrNoBridge
+}
+
+// GetMsgs returns the C-held napi_ref to QQ's message service.
+func (e *Engine) GetMsgs() (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.getMsgs()
+	}
+	return 0, ErrNoBridge
+}
+
+// GetWrapperPath returns the filesystem path of wrapper.node resolved by the C
+// shell from its module handle.
+func (e *Engine) GetWrapperPath() (string, error) {
+	if br := currentBridge(); br != nil {
+		return br.getWrapperPath()
+	}
+	return "", ErrNoBridge
+}
+
+// LiveSession prefers the actively-grabbed session (getMsgService-verified live
+// session) over the C-held g_session_ref, which is the early bootstrap session
+// whose services may not be wired yet. It waits briefly for the background grab
+// to finish so the first atom call does not race it onto the early session.
+func (e *Engine) LiveSession() (NapiValue, error) {
+	if sess, ok := e.waitGrabbed(); ok {
+		return sess, nil
+	}
+	return e.GetSession()
+}
+
+// LiveMsgs prefers the actively-grabbed message service over the C-held ref.
+func (e *Engine) LiveMsgs() (NapiValue, error) {
+	if _, msgs, err := grabbedSession(); err == nil && msgs != 0 {
+		return msgs, nil
+	}
+	return e.GetMsgs()
+}
+
+// waitGrabbed blocks until the background grab finishes (success or failure) or
+// a short deadline passes, then reports the grabbed session if one exists.
+func (e *Engine) waitGrabbed() (NapiValue, bool) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sess, _, err := grabbedSession()
+		if err == nil && sess != 0 {
+			return sess, true
+		}
+		if err != nil && err != errGrabPending {
+			return 0, false
+		}
+		if time.Now().After(deadline) {
+			return 0, false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// GetNamedProperty reads one property of an object.
+func (e *Engine) GetNamedProperty(obj NapiValue, name string) (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.getNamedProperty(obj, name)
+	}
+	return 0, ErrNoBridge
+}
+
+// SetNamedProperty sets one property on an object.
+func (e *Engine) SetNamedProperty(obj NapiValue, name string, val NapiValue) error {
+	if br := currentBridge(); br != nil {
+		return br.setNamedProperty(obj, name, val)
+	}
+	return ErrNoBridge
+}
+
+// CallFunction invokes fn with recv as this and the given arguments.
+func (e *Engine) CallFunction(recv, fn NapiValue, argv []NapiValue) (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.callFunction(recv, fn, argv)
+	}
+	return 0, ErrNoBridge
+}
+
+// CallMethod is the single call point atoms use: look a method up on obj, then
+// call it with obj as receiver. This mirrors bridge.js fn.call(obj, ...).
+func (e *Engine) CallMethod(obj NapiValue, method string, argv ...NapiValue) (NapiValue, error) {
+	fn, err := e.GetNamedProperty(obj, method)
+	if err != nil {
+		return 0, err
+	}
+	return e.CallFunction(obj, fn, argv)
+}
+
+// String builds a JS string value.
+func (e *Engine) String(s string) (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.createString(s)
+	}
+	return 0, ErrNoBridge
+}
+
+// Array builds a JS array of the given length. The value is a pinned reference,
+// usable across bridge calls until the C side releases it.
+func (e *Engine) Array(n int) (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.createArray(n)
+	}
+	return 0, ErrNoBridge
+}
+
+// SetElement writes one index of an array. arr and val must be pinned
+// references (the C side dereferences both before napi_set_element).
+func (e *Engine) SetElement(arr NapiValue, idx uint32, val NapiValue) error {
+	if br := currentBridge(); br != nil {
+		return br.setElement(arr, idx, val)
+	}
+	return ErrNoBridge
+}
+
+// ReadString reads a JS string value as UTF-8.
+func (e *Engine) ReadString(v NapiValue) (string, error) {
+	if br := currentBridge(); br != nil {
+		return br.readString(v)
+	}
+	return "", ErrNoBridge
+}
+
+// Object builds a plain JS object.
+func (e *Engine) Object() (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.createObject()
+	}
+	return 0, ErrNoBridge
+}
+
+// Int32 builds a JS number from an int32.
+func (e *Engine) Int32(v int32) (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.createInt32(v)
+	}
+	return 0, ErrNoBridge
+}
+
+// ReadInt32 reads a JS number value as int32.
+func (e *Engine) ReadInt32(v NapiValue) (int32, error) {
+	if br := currentBridge(); br != nil {
+		return br.readInt32(v)
+	}
+	return 0, ErrNoBridge
+}
+
+// Undefined returns the undefined value.
+func (e *Engine) Undefined() (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.getUndefined()
+	}
+	return 0, ErrNoBridge
+}
+
+// Null returns the null value.
+func (e *Engine) Null() (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.getNull()
+	}
+	return 0, ErrNoBridge
+}
+
+// CreateFunction registers a native callback under name and pins it as a
+// reference. cbID is the callback id the C shell reports back in the callback
+// event channel when QQ invokes it. The returned NapiValue is the pinned
+// reference; pass it to CallFunction (which dereferences it) to register it,
+// e.g. as a Promise then-callback or a listener.
+func (e *Engine) CreateFunction(name string, cbID int32) (NapiValue, error) {
+	if br := currentBridge(); br != nil {
+		return br.createFunction(name, cbID)
+	}
+	return 0, ErrNoBridge
+}
+
+// GetPropertyString is a convenience for reading one string property.
+func (e *Engine) GetPropertyString(obj NapiValue, name string) (string, error) {
+	v, err := e.GetNamedProperty(obj, name)
+	if err != nil {
+		return "", err
+	}
+	return e.ReadString(v)
+}
+
+// MakeMap builds a real JS Map from the given entries. QQ's message atoms pass
+// Map arguments (sendMsg's 4th arg, multiForwardMsgWithComment's extra map), and
+// bridge.js converts plain objects to `new Map()` because the native layer
+// checks `instanceof Map` — a plain object is NOT accepted. There is no
+// napi_new_instance pointer in the VTable, so this builds the Map through the
+// JS global Reflect.construct: Reflect.construct(Map, [entriesArray]) ===
+// new Map(entriesArray). entries are [key, value] pairs; pass an empty slice
+// for an empty Map. All values must be pinned references (String/Object/Array
+// results already are).
+func (e *Engine) MakeMap(entries [][2]NapiValue) (NapiValue, error) {
+	br := currentBridge()
+	if br == nil {
+		return 0, ErrNoBridge
+	}
+	return e.makeMap(br, entries)
+}
+
+func (e *Engine) makeMap(br *Bridge, entries [][2]NapiValue) (NapiValue, error) {
+	global, err := br.getGlobal()
+	if err != nil {
+		return 0, err
+	}
+	mapCtor, err := br.getNamedProperty(global, "Map")
+	if err != nil {
+		return 0, err
+	}
+	reflectObj, err := br.getNamedProperty(global, "Reflect")
+	if err != nil {
+		return 0, err
+	}
+	constructFn, err := br.getNamedProperty(reflectObj, "construct")
+	if err != nil {
+		return 0, err
+	}
+
+	entriesArr, err := br.createArray(len(entries))
+	if err != nil {
+		return 0, err
+	}
+	for i, kv := range entries {
+		pair, err := br.createArray(2)
+		if err != nil {
+			return 0, err
+		}
+		if err := br.setElement(pair, 0, kv[0]); err != nil {
+			return 0, err
+		}
+		if err := br.setElement(pair, 1, kv[1]); err != nil {
+			return 0, err
+		}
+		if err := br.setElement(entriesArr, uint32(i), pair); err != nil {
+			return 0, err
+		}
+	}
+
+	// Reflect.construct(Map, [entriesArr]) — the single-argument list wraps the
+	// entries array so the constructor receives it as its one argument.
+	argList, err := br.createArray(1)
+	if err != nil {
+		return 0, err
+	}
+	if err := br.setElement(argList, 0, entriesArr); err != nil {
+		return 0, err
+	}
+	return br.callFunction(reflectObj, constructFn, []NapiValue{mapCtor, argList})
+}
+
+// statusErr wraps a napi status into an error.
+func statusErr(op string, st NapiStatus) error {
+	return fmt.Errorf("napi %s: status %d", op, st)
+}

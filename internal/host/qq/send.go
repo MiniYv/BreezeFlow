@@ -46,7 +46,9 @@ type Service struct {
 	rpc *RPC
 	// http talks to the bridge inside QQ. One client, reused: a new connection
 	// per call would defeat the point of moving off the file queue.
-	http     *http.Client
+	http *http.Client
+	// goq drives the goq IPC channel when enabled; nil means HTTP-only.
+	goq      *goqClient
 	bridgeOK bool
 	mu       sync.Mutex
 	uidCache map[string]string
@@ -115,6 +117,7 @@ func NewService(rpc *RPC) *Service {
 		// back-to-back sends fail with "context deadline exceeded" while the
 		// upload was still running.
 		http:     &http.Client{Timeout: 120 * time.Second},
+		goq:      newServiceGoq(),
 		uidCache: make(map[string]string),
 	}
 	s.loadUIDCache()
@@ -122,7 +125,17 @@ func NewService(rpc *RPC) *Service {
 }
 
 // SetLogger attaches the shared logger used for quality diagnostics.
-func (s *Service) SetLogger(l *obs.Logger) { s.log = l }
+func (s *Service) SetLogger(l *obs.Logger) {
+	s.log = l
+	if s.goq != nil {
+		s.goq.SetLogger(l)
+		if l != nil {
+			l.Infof("goq ipc: enabled (pipe %s)", PipePrefix+goqPipeBase)
+		}
+	} else if l != nil {
+		l.Infof("goq ipc: disabled (useGoqIPC=%v supported=%v)", useGoqIPC, goqSupported)
+	}
+}
 
 // SetQQAvatar changes the current account avatar using QQ's profile service.
 func (s *Service) SetQQAvatar(ctx context.Context, path string) error {
