@@ -3,7 +3,7 @@ package main
 // types.go — data shapes shared by the napi engine, the atoms and the IPC
 // layer.
 //
-// Field names mirror the JSON bridge.js produced, so a value that left as a JS
+// Field names mirror the JSON goq produced, so a value that left as a JS
 // object arrives as the same JSON on the Go side and the OneBot layer never
 // notices the switch. No file in this package imports C outside the
 // build-tagged primitives: napi handles are opaque uintptr values handed over
@@ -27,7 +27,7 @@ const (
 	NapiPendingException NapiStatus = 10
 )
 
-// Peer mirrors bridge.js peer(chatType, peerUid). guildId is always "" for the
+// Peer mirrors goq peer(chatType, peerUid). guildId is always "" for the
 // current build; it is kept so the shape matches the native call exactly.
 type Peer struct {
 	ChatType int    `json:"chatType"`
@@ -46,7 +46,7 @@ const (
 	ChatGroup   = 2
 )
 
-// SelfInfo is the logged-in account identity bridge.js selfInfoCore returned.
+// SelfInfo is the logged-in account identity goq selfInfoCore returned.
 // Uin is what stage 0 must prove round-trips; the rest come later with the
 // profile detail call.
 type SelfInfo struct {
@@ -59,10 +59,10 @@ type SelfInfo struct {
 
 // Element is one message element. QQ's shape is a flat object carrying exactly
 // one element-type key; the Go side keeps them as maps so an unknown kind is
-// never dropped. The keys below are the ones bridge.js built.
+// never dropped. The keys below are the ones goq built.
 type Element map[string]any
 
-// Element-type keys, matching bridge.js field names.
+// Element-type keys, matching goq field names.
 const (
 	ElementText   = "textElement"
 	ElementFace   = "faceElement"

@@ -19,7 +19,7 @@ package main
 // Inline string budget: stage-1 property names and UTF-8 string values are
 // short; call_function argv is bounded to a small fixed maximum. The Go side
 // uses len() on the arrays below, so no matching Go constant can drift.
-#define GOQ_BRIDGE_STR   4096
+#define GOQ_BRIDGE_STR   65536
 #define GOQ_BRIDGE_ARGC  16
 
 // fn indices — MUST match the Go BridgeFn enum in bridge.go one-for-one.
@@ -129,6 +129,7 @@ typedef struct goq_bridge {
 import "C"
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -168,12 +169,13 @@ func newBridge(b *C.goq_bridge) *Bridge {
 	br := &Bridge{timeout: timeout, hub: newCallbackHub()}
 	// The bridge is a single slot shared by every goroutine (serve dispatch,
 	// grab session, listener retry). Serialize submits so two callers cannot
-	// clobber each other's request/results and time out.
+	// clobber each other's request/results and time out. A submit uses the short
+	// submitTimeout (one primitive); promise awaits use the longer br.timeout.
 	var submitMu sync.Mutex
 	br.submit = func(fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
 		submitMu.Lock()
 		defer submitMu.Unlock()
-		return submitC(state, req, res, timeout, fn, a)
+		return submitC(state, req, res, submitTimeout, fn, a)
 	}
 	br.readEvent = func() (*CallbackEvent, error) {
 		return readEventC(evt)
@@ -187,18 +189,24 @@ func newBridge(b *C.goq_bridge) *Bridge {
 func submitC(state *int32, req *C.goq_bridge_req, res *C.goq_bridge_res, timeout time.Duration, fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
 	deadline := time.Now().Add(timeout)
 
-	// Acquire the single slot, clearing any leftover from a timed-out call.
+	// Acquire the single slot. A previous submit that timed out leaves its call
+	// in flight (pending or running); it must be left alone until the JS thread
+	// finishes it (done), then the stale result is dropped here. Resetting the
+	// slot while the JS thread may still write its result clobbers that write
+	// and crashes V8, so an in-flight slot is only ever waited on, never reset.
 	for {
 		switch atomic.LoadInt32(state) {
 		case bridgeIdle:
 			goto acquired
-		case bridgeDone, bridgePending:
-			// Leftover: a previous submit timed out or was reclaimed. Drop it.
+		case bridgeDone:
+			// A previous call finished after its caller gave up. Drop the stale
+			// result without reading it: it is not this caller's answer.
+			clearRes(res)
 			atomic.StoreInt32(state, bridgeIdle)
 			continue
-		case bridgeRunning:
-			// A previous call is still executing on the JS thread; never clobber
-			// a live napi call. Wait for it to finish, then reuse the slot.
+		case bridgePending, bridgeRunning:
+			// A previous call is still queued or executing on the JS thread.
+			// Never reset it; wait for it to reach done.
 			if time.Now().After(deadline) {
 				return bridgeRes{}, errBridgeTimeout
 			}
@@ -213,21 +221,41 @@ acquired:
 	}
 	// Publish: the request bytes must be visible before state 0->1.
 	atomic.StoreInt32(state, bridgePending)
+	waitStart := time.Now()
 
 	for {
 		if atomic.LoadInt32(state) == bridgeDone {
+			if dt := time.Since(waitStart); dt > 50*time.Millisecond {
+				diagLog(fmt.Sprintf("submitC wait=%dms fn=%d", dt.Milliseconds(), int(fn)))
+			}
 			out := readRes(res)
+			// Clear the result slot as soon as it is consumed: the C side clears
+			// it again on the next claim, but leaving a stale result word here
+			// lets any reader that observes done before that claim see the old
+			// value. Reset state only after the slot is empty.
+			clearRes(res)
 			atomic.StoreInt32(state, bridgeIdle)
 			return out, nil
 		}
 		if time.Now().After(deadline) {
-			// Reclaim only a still-pending slot; a running napi call is left to
-			// the JS thread and its leftover is dropped by the next acquire.
-			atomic.CompareAndSwapInt32(state, bridgePending, bridgeIdle)
+			// Do not reclaim the slot: the request may already be running on the
+			// JS thread (or about to start). Resetting it would race its result
+			// write; the next acquire waits for done and drops the stale result.
+			diagLog(fmt.Sprintf("submitC timeout state=%d fn=%d", atomic.LoadInt32(state), int(fn)))
 			return bridgeRes{}, errBridgeTimeout
 		}
 		time.Sleep(bridgePollInterval)
 	}
+}
+
+// clearRes zeroes one result struct so a stale result word is never observable
+// between a completed call and the C side's next claim.
+func clearRes(r *C.goq_bridge_res) {
+	r.value = 0
+	r.status = 0
+	r.i32 = 0
+	r.str_len = 0
+	r.str[0] = 0
 }
 
 // fillReq writes the Go arguments into the C request struct. It reports false
@@ -288,6 +316,9 @@ func readEventC(evt *C.goq_evt_chan) (*CallbackEvent, error) {
 		if w != r {
 			ev := decodeSlot(&evt.slots[r&mask])
 			atomic.StoreUint32(readSeq, r+1)
+			if ev != nil {
+				diagLog(fmt.Sprintf("readEvent got cb_id=%d argc=%d r=%d w=%d", ev.CallbackID, len(ev.Args), r, w))
+			}
 			return ev, nil
 		}
 		time.Sleep(bridgePollInterval)

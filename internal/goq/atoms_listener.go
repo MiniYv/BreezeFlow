@@ -1,7 +1,7 @@
 package main
 
 // atoms_listener.go — persistent kernel-listener registration and event
-// normalization, migrated from bridge.js's tryListener / tryGroupListener /
+// normalization, migrated to goq's tryListener / tryGroupListener /
 // tryBuddyListener plus __bf_push.
 //
 // Each listener is a plain JS object whose methods are native callbacks
@@ -11,16 +11,17 @@ package main
 // retries, unlike the one-shot promise callbacks.
 //
 // Serialization reuses msgAtom.serValue, the cycle-safe walk that is the Go
-// port of bridge.js's ser(). jsStringify (plain JSON.stringify) is deliberately
+// port of goq's ser(). jsStringify (plain JSON.stringify) is deliberately
 // NOT used: QQ's message records are cyclic, so JSON.stringify throws, and the
 // callback bridge has no way to clear the pending exception it leaves behind.
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
-// msgListenerNames are the 17 message-service callbacks bridge.js registered.
+// msgListenerNames are the 17 message-service callbacks goq registered.
 // onMsgInfoListUpdate / onMsgInfoListAdd replay the whole history, so __bf_push
 // scanned only their tail for a recall's gray tip instead of forwarding it all.
 var msgListenerNames = []string{
@@ -44,7 +45,7 @@ var msgListenerNames = []string{
 }
 
 const (
-	// listenerMaxTries matches bridge.js's 120-attempt retry window.
+	// listenerMaxTries matches goq's 120-attempt retry window.
 	listenerMaxTries = 120
 	listenerRetry    = time.Second
 	// listTailScan is how many history records __bf_push walked from the end
@@ -53,7 +54,7 @@ const (
 )
 
 // listenerEventBody is the event frame body obrtd reads: the callback name plus
-// the JSON-serialized argument array (bridge.js pushLine's "name + ser(args)").
+// the JSON-serialized argument array (goq pushLine's "name + ser(args)").
 type listenerEventBody struct {
 	Name    string          `json:"name"`
 	Payload json.RawMessage `json:"payload"`
@@ -64,16 +65,19 @@ type listenerAtom struct {
 	napi   *Engine
 	hub    *callbackHub
 	events chan<- []byte
-	ser    *msgAtom // cycle-safe serValue / jsTag reuse (bridge.js ser())
+	ser    *msgAtom // cycle-safe serValue / jsTag reuse (goq ser())
 
 	msgIDs  map[string]uint32 // reserved handler id per msg callback name
 	groupID uint32
 	buddyID uint32
+	loginID uint32
+	// buddyListID handles onBuddyListChange(/V2): invalidate the friend caches.
+	buddyListID uint32
 }
 
 // installListeners registers the three kernel listeners (msg + group + buddy).
 // Registration is attempted immediately and then retried on a timer, exactly
-// like bridge.js, because early injection runs before the client builds its
+// like goq, because early injection runs before the client builds its
 // services. It returns immediately: the retries run on their own goroutines so
 // boot never blocks on a service that has not appeared yet.
 func installListeners(eng *Engine, hub *callbackHub, events chan<- []byte) error {
@@ -92,15 +96,18 @@ func installListeners(eng *Engine, hub *callbackHub, events chan<- []byte) error
 	}
 	l.groupID = hub.registerHandler(l.groupHandler())
 	l.buddyID = hub.registerHandler(l.buddyHandler())
+	l.buddyListID = hub.registerHandler(l.buddyListHandler())
+	l.loginID = hub.registerHandler(l.loginHandler())
 
 	go l.retry(l.tryMsgListener)
 	go l.retry(l.tryGroupListener)
 	go l.retry(l.tryBuddyListener)
+	go l.retry(l.tryLoginListener)
 	return nil
 }
 
 // retry runs one registration attempt per second until it succeeds or the
-// window closes, the same bound bridge.js's setInterval used.
+// window closes, the same bound goq's setInterval used.
 func (l *listenerAtom) retry(try func() bool) {
 	for tries := 0; tries < listenerMaxTries; tries++ {
 		if try() {
@@ -110,14 +117,14 @@ func (l *listenerAtom) retry(try func() bool) {
 	}
 }
 
-// --- service objects (bridge.js sess()/msgs()/groupService()/buddyService()) ---
+// --- service objects (goq sess()/msgs()/groupService()/buddyService()) ---
 
 func (l *listenerAtom) session() (NapiValue, error) {
 	return l.napi.LiveSession()
 }
 
 func (l *listenerAtom) msgService() (NapiValue, error) {
-	// bridge.js msgs(): prefer the live session's getMsgService(); the captured
+	// goq msgs(): prefer the live session's getMsgService(); the captured
 	// __bf_msgs may be the startup instance, which rejects a listener.
 	if s, err := l.session(); err == nil {
 		if m, merr := l.napi.CallMethod(s, "getMsgService"); merr == nil {
@@ -143,7 +150,56 @@ func (l *listenerAtom) buddyService() (NapiValue, error) {
 	return l.napi.CallMethod(s, "getBuddyService")
 }
 
-// --- registration attempts (bridge.js tryListener / tryGroup / tryBuddy) -----
+// loginService resolves the kernel login service via the wrapper module's
+// NodeIKernelLoginService class (the session has no getLoginService getter).
+// It reuses the grab path's resolveRequire + requireWrapper (the __bf_rq global
+// can be undefined in the goq C shell), which already require wrapper.node
+// successfully.
+func (l *listenerAtom) loginService() (NapiValue, error) {
+	g, err := l.napi.GetGlobal()
+	if err != nil {
+		return 0, err
+	}
+	defer release(g)
+	fn, recv, err := resolveRequire(l.napi, g)
+	if err != nil {
+		return 0, fmt.Errorf("login service: require: %v", err)
+	}
+	base, err := l.napi.GetWrapperPath()
+	if err != nil || base == "" {
+		return 0, fmt.Errorf("login service: wrapper path: %v", err)
+	}
+	diagLog(fmt.Sprintf("loginService wrapperPath=%q", base))
+	w, err := requireWrapper(l.napi, fn, recv, base)
+	if err != nil {
+		return 0, fmt.Errorf("login service: require(wrapper) failed: %v", err)
+	}
+	defer release(w)
+	cls, err := l.napi.GetNamedProperty(w, "NodeIKernelLoginService")
+	if err != nil {
+		return 0, fmt.Errorf("login service: NodeIKernelLoginService missing: %v", err)
+	}
+	defer release(cls)
+	svc, err := l.napi.CallMethod(cls, "get")
+	if err != nil {
+		return 0, fmt.Errorf("login service: NodeIKernelLoginService.get() failed: %v", err)
+	}
+	return svc, nil
+}
+
+// loginHandler re-grabs the session when login completes: the C++ kernel group
+// service (IKernelGroupService) is created only after login, so the shell
+// session grabbed at boot must be replaced once onLoginFinish fires.
+func (l *listenerAtom) loginHandler() func(*CallbackEvent) {
+	return func(ev *CallbackEvent) {
+		diagLog("loginHandler: onLoginFinish, re-grab session")
+		if _, err := reGrabSession(l.napi); err != nil {
+			diagLog(fmt.Sprintf("loginHandler re-grab err=%v", err))
+		}
+	}
+}
+
+// --- registration attempts (goq tryListener / tryGroup / tryBuddy) -----
 
 func (l *listenerAtom) tryMsgListener() bool {
 	svc, err := l.msgService()
@@ -157,23 +213,28 @@ func (l *listenerAtom) tryMsgListener() bool {
 	if err != nil {
 		return false
 	}
+	defer release(listener)
 	for _, name := range msgListenerNames {
 		cb, err := l.napi.CreateFunction(name, int32(l.msgIDs[name]))
 		if err != nil {
 			return false
 		}
 		if err := l.napi.SetNamedProperty(listener, name, cb); err != nil {
+			release(cb)
 			return false
 		}
+		release(cb)
 	}
 	ret, err := l.napi.CallMethod(svc, "addKernelMsgListener", listener)
 	if err != nil {
 		return false
 	}
+	defer release(ret)
 	n, err := l.napi.ReadInt32(ret)
 	if err != nil {
 		return false
 	}
+	diagLog(fmt.Sprintf("tryMsgListener ret=%d", n))
 	return n != -1
 }
 
@@ -189,17 +250,21 @@ func (l *listenerAtom) tryGroupListener() bool {
 	if err != nil {
 		return false
 	}
+	defer release(listener)
 	cb, err := l.napi.CreateFunction("onGroupNotifiesUpdated", int32(l.groupID))
 	if err != nil {
 		return false
 	}
 	if err := l.napi.SetNamedProperty(listener, "onGroupNotifiesUpdated", cb); err != nil {
+		release(cb)
 		return false
 	}
+	release(cb)
 	ret, err := l.napi.CallMethod(svc, "addKernelGroupListener", listener)
 	if err != nil {
 		return false
 	}
+	defer release(ret)
 	n, err := l.napi.ReadInt32(ret)
 	if err != nil {
 		return false
@@ -219,22 +284,128 @@ func (l *listenerAtom) tryBuddyListener() bool {
 	if err != nil {
 		return false
 	}
+	defer release(listener)
 	cb, err := l.napi.CreateFunction("onBuddyReqChange", int32(l.buddyID))
 	if err != nil {
 		return false
 	}
 	if err := l.napi.SetNamedProperty(listener, "onBuddyReqChange", cb); err != nil {
+		release(cb)
 		return false
+	}
+	release(cb)
+	// onBuddyListChange(/V2) is how the kernel reports a friend add/delete; both
+	// names are registered because builds differ on which one they fire.
+	for _, name := range []string{"onBuddyListChange", "onBuddyListChangeV2"} {
+		cb, err := l.napi.CreateFunction(name, int32(l.buddyListID))
+		if err != nil {
+			return false
+		}
+		if err := l.napi.SetNamedProperty(listener, name, cb); err != nil {
+			release(cb)
+			return false
+		}
+		release(cb)
 	}
 	ret, err := l.napi.CallMethod(svc, "addKernelBuddyListener", listener)
 	if err != nil {
 		return false
 	}
+	defer release(ret)
 	n, err := l.napi.ReadInt32(ret)
 	if err != nil {
 		return false
 	}
 	return n != -1
+}
+
+func (l *listenerAtom) tryLoginListener() bool {
+	diagLog("tryLoginListener enter")
+	svc, err := l.loginService()
+	if err != nil {
+		diagLog(fmt.Sprintf("tryLoginListener loginService err=%v", err))
+		return false
+	}
+	diagLog(fmt.Sprintf("tryLoginListener svc=%d", uintptr(svc)))
+	if l.ser.hasMethod(svc, "addKernelLoginListener") != nil {
+		diagLog("tryLoginListener hasMethod addKernelLoginListener failed")
+		return false
+	}
+	listener, err := l.napi.Object()
+	if err != nil {
+		diagLog(fmt.Sprintf("tryLoginListener Object err=%v", err))
+		return false
+	}
+	defer release(listener)
+	cb, err := l.napi.CreateFunction("onLoginFinish", int32(l.loginID))
+	if err != nil {
+		diagLog(fmt.Sprintf("tryLoginListener CreateFunction err=%v", err))
+		return false
+	}
+	if err := l.napi.SetNamedProperty(listener, "onLoginFinish", cb); err != nil {
+		release(cb)
+		diagLog(fmt.Sprintf("tryLoginListener SetNamedProperty err=%v", err))
+		return false
+	}
+	release(cb)
+	diagLog("tryLoginListener calling addKernelLoginListener")
+	ret, err := l.napi.CallMethod(svc, "addKernelLoginListener", listener)
+	if err != nil {
+		diagLog(fmt.Sprintf("tryLoginListener addKernelLoginListener err=%v", err))
+		return false
+	}
+	defer release(ret)
+	// Registration already succeeded; this build's addKernelLoginListener answers
+	// a non-numeric value (undefined/object), so the listener-id read is
+	// best-effort only — a failed read must not abort the login probe.
+	if n, rerr := l.napi.ReadInt32(ret); rerr != nil {
+		diagLog(fmt.Sprintf("tryLoginListener addKernelLoginListener ret not int32 err=%v (registered anyway)", rerr))
+	} else {
+		diagLog(fmt.Sprintf("tryLoginListener addKernelLoginListener ret=%d", n))
+	}
+	// onLoginFinish only fires on a fresh login; an auto-logged-in client never
+	// fires it again. Probe the current login state; already logged in means the
+	// kernel services (incl. IKernelGroupService) have wired, so re-grab now.
+	if l.isLoggedIn() {
+		diagLog("tryLoginListener already logged in, re-grab")
+		if _, rerr := reGrabSession(l.napi); rerr != nil {
+			diagLog(fmt.Sprintf("tryLoginListener re-grab err=%v", rerr))
+		}
+	}
+	return true
+}
+
+// isLoggedIn reports whether the client is already logged in. The shell session
+// has no getSelfUin (status 1), and neither does getProfileService; the uin the
+// selfAtom reads comes from globalThis.authData (the login identity), so probe
+// that instead.
+func (l *listenerAtom) isLoggedIn() bool {
+	g, err := l.napi.GetGlobal()
+	if err != nil {
+		diagLog(fmt.Sprintf("isLoggedIn global err=%v", err))
+		return false
+	}
+	defer release(g)
+	auth, err := l.napi.GetNamedProperty(g, "authData")
+	if err != nil || auth == 0 {
+		diagLog(fmt.Sprintf("isLoggedIn authData err=%v", err))
+		return false
+	}
+	defer release(auth)
+	for _, name := range []string{"uin", "Uin", "uinStr"} {
+		v, err := l.napi.GetNamedProperty(auth, name)
+		if err != nil || v == 0 {
+			continue
+		}
+		s, err := l.napi.ReadString(v)
+		release(v)
+		if err == nil && s != "" {
+			diagLog(fmt.Sprintf("isLoggedIn authData.%s=%q", name, s))
+			return true
+		}
+	}
+	diagLog("isLoggedIn authData has no uin")
+	return false
 }
 
 // --- handlers (run on the pump goroutine; every napi call goes through the
@@ -249,7 +420,7 @@ func (l *listenerAtom) msgHandler(name string) func(*CallbackEvent) {
 func (l *listenerAtom) groupHandler() func(*CallbackEvent) {
 	return func(ev *CallbackEvent) {
 		// onGroupNotifiesUpdated(doubt, notifies): forward only the notifies
-		// array (bridge.js pushNotifies → __bf_push('groupNotify', [list])).
+		// array (goq pushNotifies → __bf_push('groupNotify', [list])).
 		if len(ev.Args) < 2 {
 			return
 		}
@@ -262,6 +433,7 @@ func (l *listenerAtom) groupHandler() func(*CallbackEvent) {
 			return
 		}
 		raw, err := l.serializeValue(list)
+		release(list)
 		if err != nil {
 			return
 		}
@@ -275,12 +447,22 @@ func (l *listenerAtom) groupHandler() func(*CallbackEvent) {
 
 func (l *listenerAtom) buddyHandler() func(*CallbackEvent) {
 	return func(ev *CallbackEvent) {
-		// onBuddyReqChange(req): bridge.js __bf_push('buddyReqChange', [req]).
+		// onBuddyReqChange(req): goq __bf_push('buddyReqChange', [req]).
 		payload, err := l.serializeArgs(ev.Args)
 		if err != nil {
 			return
 		}
 		l.push("buddyReqChange", payload)
+	}
+}
+
+func (l *listenerAtom) buddyListHandler() func(*CallbackEvent) {
+	return func(ev *CallbackEvent) {
+		// onBuddyListChange(/V2): drop the friend-list caches so the next
+		// get_friend_list reflects an added/removed friend.
+		if friendCacheInvalidate != nil {
+			friendCacheInvalidate()
+		}
 	}
 }
 
@@ -302,7 +484,7 @@ func (l *listenerAtom) routeMsg(name string, args []CallbackArg) {
 
 // routeListUpdate replays history only when its tail carries a recall gray tip:
 // scan the last listTailScan records for a revokeElement and forward that one
-// record as onRecvMsg, otherwise drop the replay (bridge.js __bf_push).
+// record as onRecvMsg, otherwise drop the replay (goq __bf_push).
 func (l *listenerAtom) routeListUpdate(args []CallbackArg) {
 	if len(args) == 0 {
 		return
@@ -312,6 +494,7 @@ func (l *listenerAtom) routeListUpdate(args []CallbackArg) {
 		return
 	}
 	gv, err := l.ser.serValue(list, 0, map[uintptr]bool{})
+	release(list)
 	if err != nil {
 		return
 	}
@@ -331,7 +514,7 @@ func (l *listenerAtom) routeListUpdate(args []CallbackArg) {
 }
 
 // notifyList unwraps a group-notify reply into its array, the same keys
-// bridge.js notifyList() tried when the value is a wrapped object.
+// goq notifyList() tried when the value is a wrapped object.
 func (l *listenerAtom) notifyList(v NapiValue) NapiValue {
 	if l.ser.jsTag(v) == "[object Array]" {
 		return v
@@ -349,7 +532,7 @@ func (l *listenerAtom) notifyList(v NapiValue) NapiValue {
 }
 
 // serializeArgs turns one callback's argument array into its JSON, the shape
-// bridge.js pushLine produced (ser(args)).
+// goq pushLine produced (ser(args)).
 func (l *listenerAtom) serializeArgs(args []CallbackArg) (json.RawMessage, error) {
 	out := make([]any, 0, len(args))
 	for _, a := range args {
@@ -358,6 +541,7 @@ func (l *listenerAtom) serializeArgs(args []CallbackArg) (json.RawMessage, error
 			return nil, err
 		}
 		gv, err := l.ser.serValue(v, 0, map[uintptr]bool{})
+		release(v)
 		if err != nil {
 			return nil, err
 		}
@@ -380,6 +564,7 @@ func (l *listenerAtom) serializeValue(v NapiValue) (json.RawMessage, error) {
 // promise awaits); a full queue drops the event, the same loss the ring already
 // tolerates.
 func (l *listenerAtom) push(name string, payload json.RawMessage) {
+	diagLog("push " + name)
 	raw, err := buildEventFrame(name, payload)
 	if err != nil {
 		return

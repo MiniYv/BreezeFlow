@@ -85,6 +85,24 @@ func (l *qqLink) runNickFill(ctx context.Context) {
 		}
 	}
 }
+// resolvePeerNick is the fallback behind peerNickFor on a cache miss: the uid
+// route first (friends and group members), then the by-uin stranger route for a
+// deleted friend the friend list no longer reports. A hit fills friendNicks so
+// the next render is instant.
+func (l *qqLink) resolvePeerNick(svc *qq.Service, uin string, peerID int64) string {
+	if nick := l.nickForUin(svc, uin); nick != "" {
+		return nick
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	p, err := svc.StrangerProfile(ctx, peerID)
+	if err != nil || p.Nick == "" {
+		return ""
+	}
+	l.learnFriendNick(uin, p.Nick)
+	return p.Nick
+}
+
 // peerNickSync resolves a nickname synchronously (profile service, 3s cap),
 // caching the result so the feed shows real names on the first event.
 func (l *qqLink) peerNickSync(svc *qq.Service, uid, uin string) string {

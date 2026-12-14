@@ -18,7 +18,7 @@ import (
 )
 
 // gfHostBridge is a fake of the loopback bridge server. It serves /call the way
-// bridge.js does and records which group-file atoms were hit, so the host
+// goq does and records which group-file atoms were hit, so the host
 // methods are tested without a live QQ.
 type gfHostBridge struct {
 	mu         sync.Mutex
@@ -29,7 +29,7 @@ type gfHostBridge struct {
 }
 
 // gfHostRespond wraps v into the bridge's {ok, json} envelope, where json is a
-// JSON string of the value (the same double-encode bridge.js emits).
+// JSON string of the value (the same double-encode goq emits).
 func gfHostRespond(w http.ResponseWriter, v any) {
 	b, _ := json.Marshal(v)
 	s, _ := json.Marshal(string(b))

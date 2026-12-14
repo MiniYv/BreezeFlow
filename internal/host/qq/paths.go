@@ -18,11 +18,9 @@ import (
 const DataDirEnv = "BREEZEFLOW_DATA_DIR"
 
 var (
-	// RPCDir holds the job files the file RPC answers with. Installing the bridge
-	// fails without it, so it is created eagerly.
+	// RPCDir holds the job files the file RPC answers with. Installing the goq
+	// bridge fails without it, so it is created eagerly.
 	RPCDir string
-	// InboxPath is the record file the JS listener appends to.
-	InboxPath string
 	// UIDCachePath holds the account-number to uid pairs learned from events.
 	UIDCachePath string
 	// GroupNamesPath holds the group-code to title cache, learned from events.
@@ -54,7 +52,6 @@ func EnsurePaths() error {
 		return err
 	}
 	RPCDir = filepath.Join(root, "rpc")
-	InboxPath = filepath.Join(root, "qt-events.log")
 	UIDCachePath = filepath.Join(root, "uid-cache.json")
 	GroupNamesPath = filepath.Join(root, "group-names.json")
 	TempDir = filepath.Join(root, "tmp")

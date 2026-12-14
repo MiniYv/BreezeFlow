@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 )
 
 // selfAtom holds the deps the self-identity atom needs.
@@ -23,50 +24,197 @@ type selfAtom struct {
 // the selfUin boot argument, so that is the primary source. The __bf_sess
 // global-read path stays as a fallback for when selfUin is still empty.
 func (a *selfAtom) getSelfUin(params json.RawMessage) (any, error) {
+	// authData is the authoritative login identity (uin); the profile store fills
+	// nickname/avatar when authData leaves them empty. readProfileSelf awaits
+	// getUserDetailInfoByUin, which is fast now that the 10ms heartbeat removes
+	// the submitC stall that once made it a 15s timeout.
+	for i := 0; i < 10; i++ {
+		if uin, nick, avatar := a.readAuthData(); uin != "" {
+			if nick == "" || avatar == "" {
+				if n, av := a.readProfileSelf(uin); n != "" || av != "" {
+					if nick == "" {
+						nick = n
+					}
+					if avatar == "" {
+						avatar = av
+					}
+				}
+			}
+			return SelfInfo{OK: true, Uin: uin, Nickname: nick, Avatar: avatar}, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if a.selfUin != "" {
-		diagLog(fmt.Sprintf("getSelfUin: selfUin param=%q", a.selfUin))
 		return SelfInfo{OK: true, Uin: a.selfUin}, nil
 	}
 	uin := ""
-	g, gerr := a.napi.GetGlobal()
-	if gerr != nil {
-		diagLog(fmt.Sprintf("getSelfUin: GetGlobal err=%v", gerr))
-	} else {
-		diagLog("getSelfUin: global ok")
-	}
-	if gerr == nil {
-		sess, err := a.napi.GetNamedProperty(g, "__bf_sess")
-		diagLog(fmt.Sprintf("getSelfUin: __bf_sess err=%v sess=%d", err, uintptr(sess)))
-		if err == nil {
-			uin = a.readSessionUin(sess)
-		}
-	}
-	diagLog(fmt.Sprintf("getSelfUin: session path uin=%q", uin))
-	if uin == "" {
-		uin = a.selfUin
-		if gerr == nil {
-			if v, err := a.napi.GetNamedProperty(g, "__bf_selfUin"); err == nil {
-				if s, err := a.napi.ReadString(v); err == nil && s != "" {
-					uin = s
-				}
+	if g, gerr := a.napi.GetGlobal(); gerr == nil {
+		defer release(g)
+		if v, err := a.napi.GetNamedProperty(g, "__bf_selfUin"); err == nil {
+			defer release(v)
+			if s, err := a.napi.ReadString(v); err == nil && s != "" {
+				uin = s
 			}
 		}
 	}
-	diagLog(fmt.Sprintf("getSelfUin: final uin=%q ok=%v", uin, uin != ""))
 	return SelfInfo{OK: uin != "", Uin: uin}, nil
+}
+
+// readAuthData reads the QQ login identity from globalThis.authData.
+func (a *selfAtom) readAuthData() (uin, nick, avatar string) {
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return
+	}
+	defer release(g)
+	auth, err := a.napi.GetNamedProperty(g, "authData")
+	if err != nil || auth == 0 {
+		return
+	}
+	defer release(auth)
+	uin = a.readAnyStr(auth, "uin", "Uin", "uinStr")
+	nick = a.readAnyStr(auth, "nick", "nickName", "nickname")
+	avatar = a.readAnyStr(auth, "avatar", "faceUrl", "avatarUrl", "header")
+	return
+}
+
+func (a *selfAtom) readAnyStr(o NapiValue, names ...string) string {
+	for _, n := range names {
+		if s := a.readStr(o, n); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// readProfileSelf fills nickname/avatar from the profile store. getUserDetailInfoByUin
+// takes a uin (not a uid) and returns detail.simpleInfo.{coreInfo,baseInfo}, the
+// same shape normStranger walks; getCoreAndBaseInfo wanted a uid and answered an
+// empty Map for a uin.
+func (a *selfAtom) readProfileSelf(uin string) (nick, avatar string) {
+	diagLog(fmt.Sprintf("readProfileSelf start uin=%s", uin))
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return
+	}
+	defer release(g)
+	sess, err := a.napi.GetNamedProperty(g, "__bf_sess")
+	if err != nil || sess == 0 {
+		diagLog("readProfileSelf: __bf_sess missing")
+		return
+	}
+	defer release(sess)
+	ps, err := a.napi.CallMethod(sess, "getProfileService")
+	if err != nil || ps == 0 {
+		diagLog(fmt.Sprintf("readProfileSelf: getProfileService err=%v", err))
+		return
+	}
+	defer release(ps)
+	uv, err := a.napi.String(uin)
+	if err != nil {
+		return
+	}
+	defer release(uv)
+	r, err := a.napi.CallMethod(ps, "getUserDetailInfoByUin", uv)
+	if err != nil || r == 0 {
+		diagLog(fmt.Sprintf("readProfileSelf: getUserDetailInfoByUin err=%v", err))
+		return
+	}
+	defer release(r)
+	if rv, aerr := a.napi.AwaitPromise(r); aerr == nil && rv != 0 {
+		r = rv
+	}
+	diagLog(fmt.Sprintf("readProfileSelf: result value=%d", uintptr(r)))
+	// detail.simpleInfo.coreInfo holds nick; detail.simpleInfo.baseInfo holds the
+	// avatar. Fall back to detail itself for both.
+	d := r
+	if dd, derr := a.napi.GetNamedProperty(r, "detail"); derr == nil && dd != 0 {
+		d = dd
+		defer release(dd)
+	}
+	si := d
+	if ss, serr := a.napi.GetNamedProperty(d, "simpleInfo"); serr == nil && ss != 0 {
+		si = ss
+		defer release(ss)
+	}
+	a.dumpSelfJSON("readProfileSelf: simpleInfo", si)
+	if core, cerr := a.napi.GetNamedProperty(si, "coreInfo"); cerr == nil && core != 0 {
+		defer release(core)
+		nick = a.readAnyStr(core, "nick", "nickName", "nickname")
+	}
+	if base, berr := a.napi.GetNamedProperty(si, "baseInfo"); berr == nil && base != 0 {
+		defer release(base)
+		avatar = a.readAnyStr(base, "avatar", "faceUrl", "avatarUrl", "header")
+	}
+	if nick == "" {
+		nick = a.readAnyStr(d, "nick", "nickName", "nickname")
+	}
+	if avatar == "" {
+		avatar = a.readAnyStr(d, "avatar", "faceUrl", "avatarUrl", "header")
+	}
+	diagLog(fmt.Sprintf("readProfileSelf: done nick=%q avatar=%q", nick, avatar))
+	return
+}
+
+// dumpSelfJSON serializes a value via __bf_ser and logs the head, so field names
+// are visible without guessing.
+func (a *selfAtom) dumpSelfJSON(label string, v NapiValue) {
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return
+	}
+	defer release(g)
+	ser, err := a.napi.GetNamedProperty(g, "__bf_ser")
+	if err != nil || ser == 0 {
+		return
+	}
+	defer release(ser)
+	r, err := a.napi.CallFunction(ser, ser, []NapiValue{v})
+	if err != nil {
+		return
+	}
+	defer release(r)
+	s, err := a.napi.ReadString(r)
+	if err != nil {
+		return
+	}
+	diagLog(fmt.Sprintf("%s len=%d head=%s", label, len(s), truncateRunes(s, 300)))
+}
+
+func (a *selfAtom) readStr(o NapiValue, name string) string {
+	if o == 0 {
+		return ""
+	}
+	v, err := a.napi.GetNamedProperty(o, name)
+	if err != nil || v == 0 {
+		return ""
+	}
+	s, err := a.napi.ReadString(v)
+	release(v)
+	if err != nil {
+		return ""
+	}
+	return s
 }
 
 // readSessionUin pulls the logged-in uin from a session object, trying the
 // synchronous methods in order and stopping at the first that yields a value.
 func (a *selfAtom) readSessionUin(sess NapiValue) string {
-	if v, err := a.napi.CallMethod(sess, "getSelfUin"); err == nil {
-		diagLog("getSelfUin: session.getSelfUin() ok")
-		if s := a.readUinValue(v); s != "" {
-			return s
+	// session.getSelfUin can lag behind the grab at boot and can resolve via a
+	// promise; retry briefly and await the promise before reading the value.
+	for i := 0; i < 10; i++ {
+		v, err := a.napi.CallMethod(sess, "getSelfUin")
+		if err == nil {
+			if s := a.readUinValue(v); s != "" {
+				return s
+			}
+			if rv, aerr := a.napi.AwaitPromise(v); aerr == nil {
+				if s := a.readUinValue(rv); s != "" {
+					return s
+				}
+			}
 		}
-		diagLog(fmt.Sprintf("getSelfUin: session.getSelfUin() empty value=%d", uintptr(v)))
-	} else {
-		diagLog(fmt.Sprintf("getSelfUin: session.getSelfUin() err=%v", err))
+		time.Sleep(100 * time.Millisecond)
 	}
 	if ps, err := a.napi.CallMethod(sess, "getProfileService"); err == nil {
 		diagLog("getSelfUin: getProfileService() ok")

@@ -109,8 +109,10 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 	if len(uids) == 0 {
 		return out
 	}
-	// One oversized batch times out on QQ's side, so it is split.
-	const batch = 100
+	// One oversized batch times out on QQ's side, so it is split. The goq
+	// bridge serializes each uid through individual napi calls, so keep the
+	// batch small enough that one coreInfo call stays well under the ack timeout.
+	const batch = 20
 	for start := 0; start < len(uids); start += batch {
 		end := start + batch
 		if end > len(uids) {

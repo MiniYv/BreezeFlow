@@ -10,7 +10,9 @@ package main
 // callbacks reuse the same channel with persistent handlers in a later stage.
 
 import (
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,16 +52,42 @@ type CallbackEvent struct {
 // handlers (the 17 msg listeners, group/buddy notify listeners) that run on
 // every invocation for the life of the process.
 type callbackHub struct {
-	mu       sync.Mutex
-	waiters  map[uint32]chan *CallbackEvent
-	handlers map[uint32]func(*CallbackEvent)
-	nextID   uint32
+	mu         sync.Mutex
+	waiters    map[uint32]chan *CallbackEvent
+	handlers   map[uint32]func(*CallbackEvent)
+	nextID     uint32
+	listenerCh chan *CallbackEvent // serialized listener handler queue
 }
 
 func newCallbackHub() *callbackHub {
-	return &callbackHub{
-		waiters:  make(map[uint32]chan *CallbackEvent),
-		handlers: make(map[uint32]func(*CallbackEvent)),
+	h := &callbackHub{
+		waiters:    make(map[uint32]chan *CallbackEvent),
+		handlers:   make(map[uint32]func(*CallbackEvent)),
+		listenerCh: make(chan *CallbackEvent, 256),
+	}
+	go h.listenerLoop()
+	return h
+}
+
+// listenerLoop runs every persistent handler on one goroutine, serialized so
+// handlers that bridge napi calls never fan out into concurrent submits that
+// would queue on the single bridge slot and time out.
+// dispatchMode counts in-flight atom dispatches. While non-zero the listener
+// worker yields so a listener handler's bridge call never competes with — and
+// starves — an atom's bridge call under a message storm.
+var dispatchMode atomic.Int32
+
+func (h *callbackHub) listenerLoop() {
+	for ev := range h.listenerCh {
+		for dispatchMode.Load() > 0 {
+			time.Sleep(time.Millisecond)
+		}
+		h.mu.Lock()
+		fn := h.handlers[ev.CallbackID]
+		h.mu.Unlock()
+		if fn != nil {
+			fn(ev)
+		}
 	}
 }
 
@@ -101,9 +129,15 @@ func (h *callbackHub) deliver(ev *CallbackEvent) {
 	h.mu.Lock()
 	fn := h.handlers[ev.CallbackID]
 	ch := h.waiters[ev.CallbackID]
+	diagLog(fmt.Sprintf("deliver cb_id=%d fn=%v ch=%v", ev.CallbackID, fn != nil, ch != nil))
 	h.mu.Unlock()
 	if fn != nil {
-		fn(ev)
+		// Queue for the serialized listener worker: never block the pump, and
+		// never fan out into concurrent bridge submits.
+		select {
+		case h.listenerCh <- ev:
+		default:
+		}
 		return
 	}
 	if ch == nil {
@@ -111,7 +145,9 @@ func (h *callbackHub) deliver(ev *CallbackEvent) {
 	}
 	select {
 	case ch <- ev:
+		diagLog(fmt.Sprintf("deliver sent cb_id=%d to waiter", ev.CallbackID))
 	default:
+		diagLog(fmt.Sprintf("deliver dropped cb_id=%d (waiter buffer full)", ev.CallbackID))
 	}
 }
 
@@ -148,31 +184,44 @@ func (e *Engine) AwaitPromise(promise NapiValue) (NapiValue, error) {
 }
 
 func (e *Engine) awaitPromise(br *Bridge, promise NapiValue) (NapiValue, error) {
-	id, ch := br.hub.register()
-	defer br.hub.unregister(id)
+	resID, resCh := br.hub.register()
+	defer br.hub.unregister(resID)
+	rejID, rejCh := br.hub.register()
+	defer br.hub.unregister(rejID)
 
-	cb, err := br.createFunction("goq_then", int32(id))
-	if err != nil {
+	// One bridge call does resolve/reject CreateFunction + then lookup + then
+	// call (FNAwait), so a promise await is a single submitC instead of four.
+	if r, err := br.submitOne(FNAwait, bridgeArgs{v0: promise, i32: int32(resID), v1: NapiValue(rejID)}); err != nil {
+		diagLog(fmt.Sprintf("awaitPromise await err=%v", err))
 		return 0, err
+	} else {
+		release(r.value)
 	}
-	thenFn, err := br.getNamedProperty(promise, "then")
-	if err != nil {
-		return 0, err
-	}
-	if _, err := br.callFunction(promise, thenFn, []NapiValue{cb}); err != nil {
-		return 0, err
-	}
+	diagLog(fmt.Sprintf("awaitPromise id=%d then registered, waiting", resID))
+	t0 := time.Now()
 
 	var ev *CallbackEvent
 	select {
-	case ev = <-ch:
+	case ev = <-resCh:
+		diagLog(fmt.Sprintf("awaitPromise id=%d got event argc=%d after=%dms", resID, len(ev.Args), time.Since(t0).Milliseconds()))
+	case ev = <-rejCh:
+		if len(ev.Args) > 0 {
+			if rv, rerr := e.argToValue(ev.Args[0]); rerr == nil && rv != 0 {
+				release(rv)
+			}
+		}
+		diagLog(fmt.Sprintf("awaitPromise id=%d rejected after=%dms", resID, time.Since(t0).Milliseconds()))
+		return 0, errPromiseRejected
 	case <-time.After(br.timeout):
+		diagLog(fmt.Sprintf("awaitPromise id=%d timeout after=%dms", resID, time.Since(t0).Milliseconds()))
 		return 0, errBridgeTimeout
 	}
 	if len(ev.Args) == 0 {
 		return e.Undefined()
 	}
-	return e.argToValue(ev.Args[0])
+	v, err := e.argToValue(ev.Args[0])
+	diagLog(fmt.Sprintf("awaitPromise id=%d argToValue done err=%v", resID, err))
+	return v, err
 }
 
 // argToValue turns a decoded callback argument back into a napi value usable

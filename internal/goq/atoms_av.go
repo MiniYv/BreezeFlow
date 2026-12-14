@@ -1,9 +1,9 @@
 package main
 
-// atoms_av.go — the voice/AV-call atom family, migrated from bridge.js.
+// atoms_av.go — the voice/AV-call atom family, migrated to goq.
 //
 // The AVSDK service (sess.getAVSDKService) is the one napi-reachable half of
-// bridge.js's AV support: the call atoms drive it through setActionFromAVSDK +
+// goq's AV support: the call atoms drive it through setActionFromAVSDK +
 // startGroupVideoCmdRequestFromAVSDK exactly like the JS did. The AV-window
 // atoms (bfAvCallState/Start/Hangup) and bfCallEvidence's window enumeration
 // reach Electron (BrowserWindow/ipcMain/app) through the hook's injected __bf_rq
@@ -18,14 +18,14 @@ import (
 	"time"
 )
 
-// AVSDK action ids transcribed from bridge.js's command table (start/quit/close).
+// AVSDK action ids transcribed from goq's command table (start/quit/close).
 const (
 	bfActionStart = 4
 	bfActionQuit  = 8
 	bfActionClose = 10
 )
 
-// avCallRec is one in-flight call record (bridge.js globalThis.__bf_calls value).
+// avCallRec is one in-flight call record (goq globalThis.__bf_calls value).
 type avCallRec struct {
 	CallID   string `json:"call_id"`
 	UserID   int64  `json:"user_id"`
@@ -44,7 +44,7 @@ type avLast struct {
 	Argc int    `json:"argc"`
 }
 
-// avsdkListenerNames are the 22 AVSDK callbacks bridge.js registered.
+// avsdkListenerNames are the 22 AVSDK callbacks goq registered.
 var avsdkListenerNames = []string{
 	"onActionToAVSDK", "OnInviteActionToAVSDK", "OnGroupVideoActionToAVSDK",
 	"onPushInviteMemberEvent", "onPushInvitedToSpeak", "onPushAVRoomOptChange",
@@ -56,14 +56,14 @@ var avsdkListenerNames = []string{
 	"OnGroupVideoServerPushToAVSDK", "enterRoomReply",
 }
 
-// avAtom holds the deps the AV atoms share plus the cross-call state bridge.js
+// avAtom holds the deps the AV atoms share plus the cross-call state goq
 // kept on globalThis (__bf_calls, __bf_avsdkEvents, __bf_avsdkLast, the
 // listener). Field ownership: calls map and listener* are touched only by the
 // serve goroutine; avsdkEvents/avsdkLast and a call record's state fields are
 // also written by the callback goroutines, so those are guarded by mu.
 type avAtom struct {
 	napi *Engine
-	ser  *msgAtom // goToJS / jsStringify / hasMethod (bridge.js helpers)
+	ser  *msgAtom // goToJS / jsStringify / hasMethod (goq helpers)
 
 	mu          sync.Mutex
 	calls       map[string]*avCallRec
@@ -73,6 +73,11 @@ type avAtom struct {
 	avsdkEvents int64
 	avsdkLast   *avLast
 	noopReply   NapiValue // pinned no-op fn for the synthetic ipc event.reply
+
+	// mcache / fillInFlight serve slow AV setup (listener registration, call
+	// dispatch) through the cache+background-fill pattern.
+	mcache       sync.Map
+	fillInFlight sync.Map
 }
 
 // registerAv wires the AV family into the action table. boot.go calls it once;
@@ -96,7 +101,7 @@ func (a *avAtom) sess() (NapiValue, error) {
 	return a.napi.LiveSession()
 }
 
-// avsdkService looks the AVSDK service up on every call, like bridge.js did,
+// avsdkService looks the AVSDK service up on every call, like goq did,
 // because QQ rebuilds it on relogin and a cached object answers on a dead session.
 func (a *avAtom) avsdkService() (NapiValue, error) {
 	s, err := a.sess()
@@ -107,10 +112,12 @@ func (a *avAtom) avsdkService() (NapiValue, error) {
 		return 0, fmt.Errorf("getAVSDKService missing")
 	}
 	svc, err := a.napi.CallMethod(s, "getAVSDKService")
-	if err != nil {
+	if err != nil || svc == 0 {
 		return 0, fmt.Errorf("AVSDK service not ready")
 	}
-	if svc == 0 {
+	switch a.ser.jsTag(svc) {
+	case "[object Null]", "[object Undefined]":
+		release(svc)
 		return 0, fmt.Errorf("AVSDK service not ready")
 	}
 	return svc, nil
@@ -129,10 +136,12 @@ func (a *avAtom) selfUidGlobal() string {
 	if err != nil {
 		return ""
 	}
+	defer release(g)
 	v, err := a.napi.GetNamedProperty(g, "__bf_selfUid")
 	if err != nil {
 		return ""
 	}
+	defer release(v)
 	s, _ := a.napi.ReadString(v)
 	return s
 }
@@ -140,7 +149,7 @@ func (a *avAtom) selfUidGlobal() string {
 // --- value helpers ----------------------------------------------------------
 
 // strOf reproduces String(x): a string passes through, a number renders as its
-// decimal form, everything unreadable answers "" (bridge.js's "undefined").
+// decimal form, everything unreadable answers "" (goq's "undefined").
 func (a *avAtom) strOf(v NapiValue) string {
 	if v == 0 {
 		return ""
@@ -162,6 +171,7 @@ func (a *avAtom) readStrField(obj NapiValue, name string) string {
 	if err != nil {
 		return ""
 	}
+	defer release(pv)
 	if s, err := a.napi.ReadString(pv); err == nil {
 		return s
 	}
@@ -172,24 +182,28 @@ func (a *avAtom) readStrField(obj NapiValue, name string) string {
 }
 
 // bufferFromString builds Buffer.from(s, 'utf8'), the payload the AVSDK methods
-// expect (bridge.js bfCallBuf's B.from(JSON.stringify(obj), 'utf8')).
+// expect (goq bfCallBuf's B.from(JSON.stringify(obj), 'utf8')).
 func (a *avAtom) bufferFromString(s string) (NapiValue, error) {
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return 0, err
 	}
+	defer release(g)
 	bufCtor, err := a.napi.GetNamedProperty(g, "Buffer")
 	if err != nil {
 		return 0, err
 	}
+	defer release(bufCtor)
 	sv, err := a.napi.String(s)
 	if err != nil {
 		return 0, err
 	}
+	defer release(sv)
 	enc, err := a.napi.String("utf8")
 	if err != nil {
 		return 0, err
 	}
+	defer release(enc)
 	return a.napi.CallMethod(bufCtor, "from", sv, enc)
 }
 
@@ -210,7 +224,7 @@ func (a *avAtom) getCall(id string) *avCallRec {
 	return a.calls[id]
 }
 
-// callView maps a record to the JSON bridge.js bfCallView produced. The record's
+// callView maps a record to the JSON goq bfCallView produced. The record's
 // state fields are shared with the async reply goroutine, so they are snapshotted
 // under mu.
 func (a *avAtom) callView(rec *avCallRec) map[string]any {
@@ -240,7 +254,7 @@ func (a *avAtom) callView(rec *avCallRec) map[string]any {
 // --- AVSDK native command channel -------------------------------------------
 
 // callSend runs both native entry points and remembers what each said, exactly
-// like bridge.js bfCallSend. It returns an error only when the AVSDK service or
+// like goq bfCallSend. It returns an error only when the AVSDK service or
 // the payload buffer cannot be built; the per-method failures are captured as
 // "missing"/"err:..." strings in rec.native like the JS did.
 func (a *avAtom) callSend(rec *avCallRec, actionID int, payload any, cmdType int) error {
@@ -289,7 +303,7 @@ func (a *avAtom) callSend(rec *avCallRec, actionID int, payload any, cmdType int
 
 // callCmdRequest wires the {cmd_type, pb_buf} request and its reply callback. The
 // reply arrives asynchronously through the callback channel, so it is handled on
-// its own goroutine (bridge.js's closure did the same via __bf_push).
+// its own goroutine (goq's closure did the same via __bf_push).
 func (a *avAtom) callCmdRequest(svc NapiValue, rec *avCallRec, cmdType int, buf NapiValue) (NapiValue, error) {
 	argObj, err := a.napi.Object()
 	if err != nil {
@@ -350,7 +364,7 @@ func (a *avAtom) applyCallRsp(hub *callbackHub, id uint32, ch chan *CallbackEven
 	}
 }
 
-// --- uid lookups (bridge.js's buddy/profile best-effort reads) --------------
+// --- uid lookups (goq's buddy/profile best-effort reads) --------------
 
 func (a *avAtom) lookupBuddyUid(uin int64) (string, string) {
 	s, err := a.sess()
@@ -397,9 +411,11 @@ func (a *avAtom) lookupProfileUid(uin int64) (string, []any) {
 	if a.ser.hasMethod(ps, "getUserDetailInfoByUin") == nil {
 		det, err := a.napi.CallMethod(ps, "getUserDetailInfoByUin", uinV)
 		if err == nil {
+			defer release(det)
 			info := det
 			if sub, serr := a.napi.GetNamedProperty(det, "info"); serr == nil {
 				info = sub
+				defer release(sub)
 			}
 			if uid := a.readStrField(info, "uid"); uid != "" {
 				return uid, nil
@@ -409,9 +425,11 @@ func (a *avAtom) lookupProfileUid(uin int64) (string, []any) {
 	if a.ser.hasMethod(ps, "getUserSimpleInfo") == nil {
 		simp, err := a.napi.CallMethod(ps, "getUserSimpleInfo", uinV)
 		if err == nil {
+			defer release(simp)
 			sinfo := simp
 			if sub, serr := a.napi.GetNamedProperty(simp, "info"); serr == nil {
 				sinfo = sub
+				defer release(sub)
 			}
 			if uid := a.readStrField(sinfo, "uid"); uid != "" {
 				return uid, nil
@@ -423,7 +441,7 @@ func (a *avAtom) lookupProfileUid(uin int64) (string, []any) {
 
 // --- AVSDK listener ---------------------------------------------------------
 
-// avsdkHandler builds one persistent AVSDK callback handler. bridge.js's closure
+// avsdkHandler builds one persistent AVSDK callback handler. goq's closure
 // counted the event and recorded the last name/timestamp/argc, then pushed
 // 'avsdk:'+name; goq keeps the counters (what bfCallEvidence reports) and skips
 // the push because no outbound event channel is wired yet.
@@ -437,19 +455,27 @@ func (a *avAtom) avsdkHandler(nm string) func(*CallbackEvent) {
 }
 
 // avsdkListen registers the 22 AVSDK event callbacks on the kernel listener,
-// mirroring bridge.js's avsdkListen: one native callback per name, all bound to
+// mirroring goq's avsdkListen: one native callback per name, all bound to
 // persistent handlers reserved once and reused across re-registration.
 func (a *avAtom) avsdkListen(params json.RawMessage) (any, error) {
+	const key = "avsdkListen"
+	if v := asyncCache(&a.mcache, &a.fillInFlight, key, func() any { return a.avsdkListenSync() }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"addRet": "", "registered": 0, "pending": true}, nil
+}
+
+func (a *avAtom) avsdkListenSync() any {
 	svc, err := a.avsdkService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	if a.ser.hasMethod(svc, "addKernelAVSDKListener") != nil {
-		return nil, fmt.Errorf("addKernelAVSDKListener missing")
+		return nil
 	}
 	hub := a.hub()
 	if hub == nil {
-		return nil, ErrNoBridge
+		return nil
 	}
 	if len(a.listenerIDs) != len(avsdkListenerNames) {
 		ids := make([]uint32, len(avsdkListenerNames))
@@ -460,24 +486,30 @@ func (a *avAtom) avsdkListen(params json.RawMessage) (any, error) {
 	}
 	listener, err := a.napi.Object()
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	for i, nm := range avsdkListenerNames {
-		cb, err := a.napi.CreateFunction(nm, int32(a.listenerIDs[i]))
+		// Anonymous fn name like goq's L[nm] = function() {}; a non-empty
+		// utf8name can make addKernelAVSDKListener reject the object (status 1).
+		cb, err := a.napi.CreateFunction("", int32(a.listenerIDs[i]))
 		if err != nil {
-			return nil, err
+			return nil
 		}
 		if err := a.napi.SetNamedProperty(listener, nm, cb); err != nil {
-			return nil, err
+			release(cb)
+			return nil
 		}
+		release(cb)
 	}
 	r, err := a.napi.CallMethod(svc, "addKernelAVSDKListener", listener)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	addRet := a.strOf(r)
+	release(r)
 	a.listener = listener
 	a.listenerOK = true
-	return map[string]any{"addRet": a.strOf(r), "registered": len(avsdkListenerNames)}, nil
+	return map[string]any{"addRet": addRet, "registered": len(avsdkListenerNames)}
 }
 
 // avsdkUnlisten removes the AVSDK listener object registered by avsdkListen.
@@ -501,7 +533,7 @@ func (a *avAtom) avsdkUnlisten(params json.RawMessage) (any, error) {
 // --- call atoms -------------------------------------------------------------
 
 // tryTrpc delegates to globalThis.__bfCallTrpc.<method>(p) when the flag is
-// installed, mirroring bridge.js's feature-flag branch. It reports handled=false
+// installed, mirroring goq's feature-flag branch. It reports handled=false
 // when the flag is absent or the delegation fails so the caller falls through to
 // the native AVSDK path.
 func (a *avAtom) tryTrpc(method string, p map[string]any) (bool, any) {
@@ -513,6 +545,7 @@ func (a *avAtom) tryTrpc(method string, p map[string]any) (bool, any) {
 	if err != nil {
 		return false, nil
 	}
+	defer release(trpc)
 	if a.ser.hasMethod(trpc, method) != nil {
 		return false, nil
 	}
@@ -520,10 +553,12 @@ func (a *avAtom) tryTrpc(method string, p map[string]any) (bool, any) {
 	if err != nil {
 		return false, nil
 	}
+	defer release(pv)
 	r, err := a.napi.CallMethod(trpc, method, pv)
 	if err != nil {
 		return false, nil
 	}
+	defer release(r)
 	raw, err := a.ser.jsStringify(r)
 	if err != nil || raw == "" || raw == "undefined" {
 		return true, nil
@@ -673,7 +708,7 @@ func (a *avAtom) bfCallState(params json.RawMessage) (any, error) {
 //
 // These four atoms reach Electron (BrowserWindow / ipcMain / app) through the
 // hook's injected __bf_rq require, the same route qzoneCookies and loginService
-// use. bridge.js did the same via __rq('electron'); there is no napi primitive
+// use. goq did the same via __rq('electron'); there is no napi primitive
 // for require, array iteration, or executeJavaScript, so each is spelled out
 // below with the primitives the engine does expose (GetNamedProperty /
 // CallFunction / index-keyed array reads / AwaitPromise).
@@ -684,14 +719,17 @@ func (a *avAtom) electron() (NapiValue, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer release(g)
 	rq, err := a.napi.GetNamedProperty(g, "__bf_rq")
 	if err != nil {
 		return 0, fmt.Errorf("electron: __bf_rq not injected")
 	}
+	defer release(rq)
 	mod, err := a.napi.String("electron")
 	if err != nil {
 		return 0, err
 	}
+	defer release(mod)
 	return a.napi.CallFunction(g, rq, []NapiValue{mod})
 }
 
@@ -706,6 +744,7 @@ func (a *avAtom) arrayElems(arr NapiValue) ([]NapiValue, error) {
 		return nil, err
 	}
 	n, err := a.napi.ReadInt32(lv)
+	release(lv)
 	if err != nil {
 		return nil, err
 	}
@@ -730,6 +769,7 @@ func (a *avAtom) browserWindows() ([]NapiValue, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(bw)
 	if a.ser.hasMethod(bw, "getAllWindows") != nil {
 		return nil, fmt.Errorf("BrowserWindow.getAllWindows missing")
 	}
@@ -737,6 +777,7 @@ func (a *avAtom) browserWindows() ([]NapiValue, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(arr)
 	return a.arrayElems(arr)
 }
 
@@ -755,6 +796,7 @@ func (a *avAtom) wcID(wc NapiValue) int64 {
 	if err != nil {
 		return 0
 	}
+	defer release(v)
 	n, err := a.napi.ReadInt32(v)
 	if err != nil {
 		return 0
@@ -768,10 +810,12 @@ func (a *avAtom) windowURL(w NapiValue) string {
 	if wc == 0 || a.ser.hasMethod(wc, "getURL") != nil {
 		return ""
 	}
+	defer release(wc)
 	u, err := a.napi.CallMethod(wc, "getURL")
 	if err != nil {
 		return ""
 	}
+	defer release(u)
 	return a.strOf(u)
 }
 
@@ -784,6 +828,7 @@ func (a *avAtom) windowVisible(w NapiValue) bool {
 	if err != nil {
 		return false
 	}
+	defer release(v)
 	n, err := a.napi.ReadInt32(v)
 	return err == nil && n != 0
 }
@@ -794,6 +839,7 @@ func (a *avAtom) windowID(w NapiValue) int64 {
 	if err != nil {
 		return 0
 	}
+	defer release(v)
 	n, err := a.napi.ReadInt32(v)
 	if err != nil {
 		return 0
@@ -806,7 +852,7 @@ func (a *avAtom) windowWCID(w NapiValue) int64 {
 	return a.wcID(a.windowWebContents(w))
 }
 
-// avWins mirrors bridge.js bfAvWins: windows whose URL contains "#/av".
+// avWins mirrors goq bfAvWins: windows whose URL contains "#/av".
 func (a *avAtom) avWins() ([]NapiValue, error) {
 	wins, err := a.browserWindows()
 	if err != nil {
@@ -853,18 +899,21 @@ func (a *avAtom) avChatWin() (NapiValue, error) {
 }
 
 // selfUid / selfUin / selfName read authData then the __bf_selfUid/Uin globals,
-// like bridge.js's auth.uid || globalThis.__bf_selfUid fallback chain.
+// like goq's auth.uid || globalThis.__bf_selfUid fallback chain.
 func (a *avAtom) selfUid() string {
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return ""
 	}
+	defer release(g)
 	if auth, err := a.napi.GetNamedProperty(g, "authData"); err == nil && auth != 0 {
+		defer release(auth)
 		if s := a.readStrField(auth, "uid"); s != "" {
 			return s
 		}
 	}
 	if v, err := a.napi.GetNamedProperty(g, "__bf_selfUid"); err == nil {
+		defer release(v)
 		return a.strOf(v)
 	}
 	return ""
@@ -875,12 +924,15 @@ func (a *avAtom) selfUin() string {
 	if err != nil {
 		return ""
 	}
+	defer release(g)
 	if auth, err := a.napi.GetNamedProperty(g, "authData"); err == nil && auth != 0 {
+		defer release(auth)
 		if s := a.readStrField(auth, "uin"); s != "" {
 			return s
 		}
 	}
 	if v, err := a.napi.GetNamedProperty(g, "__bf_selfUin"); err == nil {
+		defer release(v)
 		return a.strOf(v)
 	}
 	return ""
@@ -891,7 +943,9 @@ func (a *avAtom) selfName() string {
 	if err != nil {
 		return ""
 	}
+	defer release(g)
 	if auth, err := a.napi.GetNamedProperty(g, "authData"); err == nil && auth != 0 {
+		defer release(auth)
 		if s := a.readStrField(auth, "nickName"); s != "" {
 			return s
 		}
@@ -899,7 +953,7 @@ func (a *avAtom) selfName() string {
 	return "我"
 }
 
-// avDispatchResult is bridge.js bfAvDispatch's out shape (channel/listeners/called/errs).
+// avDispatchResult is goq bfAvDispatch's out shape (channel/listeners/called/errs).
 type avDispatchResult struct {
 	Channel   string
 	Listeners int
@@ -907,7 +961,7 @@ type avDispatchResult struct {
 	Errs      []any
 }
 
-// replyFunc lazily builds the pinned no-op function bridge.js used as
+// replyFunc lazily builds the pinned no-op function goq used as
 // event.reply inside the synthetic ipc event; one per process, not per call.
 func (a *avAtom) replyFunc() (NapiValue, error) {
 	if a.noopReply != 0 {
@@ -924,7 +978,7 @@ func (a *avAtom) replyFunc() (NapiValue, error) {
 	return a.napi.Undefined()
 }
 
-// buildIpcEvent reproduces the synthetic ipcMain event bridge.js handed to the
+// buildIpcEvent reproduces the synthetic ipcMain event goq handed to the
 // RM_IPCFROM_RENDERER handler: sender/senderFrame/processId + a no-op reply.
 func (a *avAtom) buildIpcEvent(wc NapiValue) (NapiValue, error) {
 	ev, err := a.napi.Object()
@@ -957,7 +1011,7 @@ func (a *avAtom) buildIpcEvent(wc NapiValue) (NapiValue, error) {
 	return ev, nil
 }
 
-// buildIpcMeta reproduces bridge.js's synthetic ipc meta:
+// buildIpcMeta reproduces goq's synthetic ipc meta:
 // {type:'request', callbackId:'bf'+now, eventName, peerId:wc.id}.
 func (a *avAtom) buildIpcMeta(wcid int64, eventName string) (NapiValue, error) {
 	meta, err := a.napi.Object()
@@ -969,6 +1023,7 @@ func (a *avAtom) buildIpcMeta(wcid int64, eventName string) (NapiValue, error) {
 		if jerr != nil {
 			return jerr
 		}
+		defer release(jv)
 		return a.napi.SetNamedProperty(meta, k, jv)
 	}
 	if err := set("type", "request"); err != nil {
@@ -986,7 +1041,7 @@ func (a *avAtom) buildIpcMeta(wcid int64, eventName string) (NapiValue, error) {
 	return meta, nil
 }
 
-// avDispatch reproduces bridge.js bfAvDispatch: find the ipcMain listener on
+// avDispatch reproduces goq bfAvDispatch: find the ipcMain listener on
 // channel RM_IPCFROM_RENDERER+wc.id and call it with the synthetic event/meta/body.
 func (a *avAtom) avDispatch(win NapiValue, eventName string, body map[string]any) avDispatchResult {
 	out := avDispatchResult{}
@@ -1006,18 +1061,22 @@ func (a *avAtom) avDispatch(win NapiValue, eventName string, body map[string]any
 		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
 		return out
 	}
+	defer release(E)
 	ipcMain, err := a.napi.GetNamedProperty(E, "ipcMain")
 	if err != nil {
 		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
 		return out
 	}
+	defer release(ipcMain)
 	events, err := a.napi.GetNamedProperty(ipcMain, "_events")
 	if err != nil {
 		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
 		return out
 	}
+	defer release(events)
 	var entry []NapiValue
 	if ev, err := a.napi.GetNamedProperty(events, out.Channel); err == nil && ev != 0 {
+		defer release(ev)
 		switch {
 		case a.ser.isFunction(ev):
 			entry = []NapiValue{ev}
@@ -1058,10 +1117,12 @@ func (a *avAtom) appMetrics() ([]NapiValue, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(E)
 	app, err := a.napi.GetNamedProperty(E, "app")
 	if err != nil {
 		return nil, err
 	}
+	defer release(app)
 	if a.ser.hasMethod(app, "getAppMetrics") != nil {
 		return nil, fmt.Errorf("getAppMetrics missing")
 	}
@@ -1069,11 +1130,12 @@ func (a *avAtom) appMetrics() ([]NapiValue, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(arr)
 	return a.arrayElems(arr)
 }
 
 // metricKind reads a metric's type (falling back to name), lowercased, matching
-// bridge.js's String(m.type || m.name || '').toLowerCase().
+// goq's String(m.type || m.name || '').toLowerCase().
 func (a *avAtom) metricKind(m NapiValue) string {
 	s := a.readStrField(m, "type")
 	if s == "" {
@@ -1083,7 +1145,7 @@ func (a *avAtom) metricKind(m NapiValue) string {
 }
 
 // avWindowText runs executeJavaScript on the AV window to scrape the visible
-// body text. bridge.js did this fire-and-forget and reported the previous call's
+// body text. goq did this fire-and-forget and reported the previous call's
 // value; goq awaits the promise so the current text lands on this call.
 func (a *avAtom) avWindowText(win NapiValue) string {
 	wc := a.windowWebContents(win)
@@ -1105,8 +1167,10 @@ func (a *avAtom) avWindowText(win NapiValue) string {
 	}
 	v, err := a.napi.AwaitPromise(p)
 	if err != nil {
+		release(p)
 		return ""
 	}
+	defer release(v)
 	return a.strOf(v)
 }
 
@@ -1223,9 +1287,10 @@ func (a *avAtom) bfAvCallState(params json.RawMessage) (any, error) {
 	return out, nil
 }
 
-// bfAvCallStart resolves the peer uid (the napi-reachable prefix bridge.js did),
+// bfAvCallStart resolves the peer uid (the napi-reachable prefix goq did),
 // records the call, then dispatches an AVApi/open command to the chat window's
-// main process over ipcMain, returning the real dispatch result.
+// main process over ipcMain, returning the real dispatch result. The whole walk
+// (uid lookup + window list + dispatch) is slow, so it runs in the background.
 func (a *avAtom) bfAvCallStart(params json.RawMessage) (any, error) {
 	args, err := parseArgs(params)
 	if err != nil {
@@ -1235,13 +1300,21 @@ func (a *avAtom) bfAvCallStart(params json.RawMessage) (any, error) {
 	if p == nil {
 		p = map[string]any{}
 	}
+	callID := argStringField(p, "call_id")
+	key := "avcall:" + callID
+	if v := asyncCache(&a.mcache, &a.fillInFlight, key, func() any { return a.avCallStartSync(p, callID) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"call_id": callID, "dispatched": false, "pending": true}, nil
+}
+
+func (a *avAtom) avCallStartSync(p map[string]any, callID string) any {
 	uin := int64(argUintField(p, "user_id"))
 	uid := strings.TrimSpace(argStringField(p, "uid"))
 	media := argStringField(p, "media")
 	if media == "" {
 		media = "audio"
 	}
-	callID := argStringField(p, "call_id")
 	out := map[string]any{
 		"call_id": callID, "dispatched": false, "errs": []any{}, "av_window": false,
 	}
@@ -1254,7 +1327,7 @@ func (a *avAtom) bfAvCallStart(params json.RawMessage) (any, error) {
 	if uid == "" {
 		errs = append(errs, "peer uid unknown")
 		out["errs"] = errs
-		return out, nil
+		return out
 	}
 	me := map[string]any{
 		"uid": a.selfUid(), "uin": a.selfUin(), "name": a.selfName(),
@@ -1290,12 +1363,12 @@ func (a *avAtom) bfAvCallStart(params json.RawMessage) (any, error) {
 	if err != nil {
 		errs = append(errs, truncateRunes(err.Error(), 200))
 		out["errs"] = errs
-		return out, nil
+		return out
 	}
 	if chat == 0 {
 		errs = append(errs, "no chat window")
 		out["errs"] = errs
-		return out, nil
+		return out
 	}
 	d := a.avDispatch(chat, "AVApi", body)
 	out["dispatched"] = d.Called > 0
@@ -1318,7 +1391,7 @@ func (a *avAtom) bfAvCallStart(params json.RawMessage) (any, error) {
 	rec.Verified = false
 	a.mu.Unlock()
 	out["errs"] = errs
-	return out, nil
+	return out
 }
 
 // bfAvCallHangup ends a call through its own AV window: it dispatches an
@@ -1378,7 +1451,7 @@ func (a *avAtom) bfAvCallHangup(params json.RawMessage) (any, error) {
 		rec.Verified = d.Called > 0
 		if d.Called > 0 {
 			rec.RawCode = 0
-			// bridge.js reads d.cmdName (undefined in bfAvDispatch), so the
+			// goq reads d.cmdName (undefined in bfAvDispatch), so the
 			// message renders "AVApi/" — reproduced faithfully here.
 			rec.Message = "AVApi/ dispatched to the call window"
 		} else {
@@ -1393,7 +1466,7 @@ func (a *avAtom) bfAvCallHangup(params json.RawMessage) (any, error) {
 
 // --- package-level small helpers --------------------------------------------
 
-// truncateRunes slices a string to at most n runes (bridge.js's String().slice),
+// truncateRunes slices a string to at most n runes (goq's String().slice),
 // keeping valid UTF-8 in the reply.
 func truncateRunes(s string, n int) string {
 	if len(s) <= n {

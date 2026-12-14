@@ -6,6 +6,7 @@
 
 - [上手指南](上手指南.md)
 - [配置](配置指南.md)
+- [API 动作清单](api.md)
 - [OneBot v11 动作](contract/onebot-api.md)
 - [OneBot v11 事件](contract/onebot-events.md)
 - [WebUI API](contract/webui.md)

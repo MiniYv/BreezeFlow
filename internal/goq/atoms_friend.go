@@ -1,9 +1,9 @@
 package main
 
-// atoms_friend.go — the uid + friend atom family, migrated from bridge.js.
+// atoms_friend.go — the uid + friend atom family, migrated to goq.
 //
 // The five uid resolvers answer one string (uid or uin) with the same
-// map-shaped service replies bridge.js read. The buddy-service calls answer the
+// map-shaped service replies goq read. The buddy-service calls answer the
 // raw native reply via callAndSer. The two list calls reshape getBuddyListV2
 // into flat uid + category arrays, and coreInfo unwraps a JS Map into
 // {key, value} pairs because JSON.stringify renders a Map as {}.
@@ -12,6 +12,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
 // friendAtom carries the deps the uid + friend atoms share. ser reuses the
@@ -20,12 +23,36 @@ import (
 type friendAtom struct {
 	napi *Engine
 	ser  *msgAtom
+	// profileCache is keyed by the comma-joined uid batch and holds the
+	// [{key,value}] reply. coreInfo fills it in the background and returns the
+	// cached entry, so the slow QQ getter walk never blocks the caller.
+	profileCache sync.Map
+	// fillInFlight dedups concurrent background fills for the same key, so a
+	// repeated command does not pile up goroutines (and napi refs) that leak.
+	fillInFlight sync.Map
+	// services caches the session service getters (getBuddyService etc). They
+	// are long-lived session objects; a per-call lookup costs submit round-trips
+	// that queue when QQ's JS thread is busy. The cached refs are never released
+	// (same as the C-held session/msgs refs).
+	services sync.Map
 }
+
+// fillSem limits concurrent background fills to a small number. The bridge is
+// single-slot, so unbounded concurrent fills only contend and stall each other;
+// a bounded semaphore keeps each fill fast without a global mutex deadlock.
+var fillSem = make(chan struct{}, 2)
+
+// friendCacheInvalidate drops the buddyList/coreInfo caches when QQ reports a
+// buddy-list change. registerFriend wires it to the friendAtom; the buddy
+// listener (atoms_listener.go) calls it from onBuddyListChange so the next
+// get_friend_list reflects an added/removed friend.
+var friendCacheInvalidate func()
 
 // registerFriend wires the uid + friend family into the action table. boot.go
 // calls it once (or the summary wiring does); this file never edits boot.go.
 func registerFriend(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	a := &friendAtom{napi: eng, ser: &msgAtom{napi: eng}}
+	friendCacheInvalidate = a.invalidateBuddyCaches
 	actions["uidFromConverter"] = a.uidFromConverter
 	actions["uidFromFriends"] = a.uidFromFriends
 	actions["uidFromGroups"] = a.uidFromGroups
@@ -49,24 +76,25 @@ func (a *friendAtom) sess() (NapiValue, error) {
 	return a.napi.LiveSession()
 }
 
-// service looks a session service up on every call, like bridge.js did, because
-// QQ rebuilds them on relogin and a cached object answers on a dead session.
+// service looks a session service up once and caches it. QQ rebuilds services
+// on relogin, but a full relogin also re-boots goq (fresh friendAtom + empty
+// cache), so a per-process cache is safe and avoids the per-call submit round
+// trips that queue when QQ's JS thread is busy.
 func (a *friendAtom) service(getter string) (NapiValue, error) {
-	s, err := a.sess()
-	if err != nil {
-		return 0, fmt.Errorf("session not ready")
+	if v, ok := a.services.Load(getter); ok {
+		return v.(NapiValue), nil
 	}
-	diagLog(fmt.Sprintf("friend.service %s sess=%d", getter, uintptr(s)))
-	fn, ferr := a.napi.GetNamedProperty(s, getter)
-	diagLog(fmt.Sprintf("friend.service %s fn=%d ferr=%v isFn=%v", getter, uintptr(fn), ferr, a.ser.isFunction(fn)))
-	if a.ser.hasMethod(s, getter) != nil {
-		return 0, fmt.Errorf("%s missing", getter)
+	for i := 0; i < 10; i++ {
+		s, err := a.sess()
+		if err == nil {
+			if svc, cerr := a.napi.CallMethod(s, getter); cerr == nil && svc != 0 {
+				a.services.Store(getter, svc)
+				return svc, nil
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	svc, err := a.napi.CallMethod(s, getter)
-	if err != nil || svc == 0 {
-		return 0, fmt.Errorf("%s failed", getter)
-	}
-	return svc, nil
+	return 0, fmt.Errorf("%s missing", getter)
 }
 
 func (a *friendAtom) buddyService() (NapiValue, error)   { return a.service("getBuddyService") }
@@ -79,24 +107,26 @@ func (a *friendAtom) uixConvertService() (NapiValue, error) { return a.service("
 
 // --- map + array reads ------------------------------------------------------
 
-// mapGet reads one entry from a JS Map the way bridge.js's mapGet did: empty
+// mapGet reads one entry from a JS Map the way goq's mapGet did: empty
 // string when the map or the key is missing, String(value) otherwise.
 func (a *friendAtom) mapGet(m NapiValue, key string) string {
-	if m == 0 || a.ser.hasMethod(m, "get") != nil {
+	if m == 0 {
 		return ""
 	}
 	kv, err := a.napi.String(key)
 	if err != nil {
 		return ""
 	}
+	defer release(kv)
+	// CallMethod's own lookup reports a missing "get" as an error, so the
+	// hasMethod guard is redundant (and costs a submit round-trip).
 	v, err := a.napi.CallMethod(m, "get", kv)
 	if err != nil || v == 0 {
 		return ""
 	}
-	switch a.ser.jsTag(v) {
-	case "[object Null]", "[object Undefined]":
-		return ""
-	}
+	defer release(v)
+	// ReadString answers an error/empty for a null/undefined value, so the jsTag
+	// null check is redundant (and costs a CallFunction + ReadString).
 	s, err := a.napi.ReadString(v)
 	if err != nil {
 		return ""
@@ -105,27 +135,43 @@ func (a *friendAtom) mapGet(m NapiValue, key string) string {
 }
 
 // mapToArray flattens a JS Map into [{key, value}] pairs. It drives Array.from
-// (which yields [key, value] entries) instead of bridge.js's forEach callback,
+// (which yields [key, value] entries) instead of goq's forEach callback,
 // so no JS callback object has to cross the bridge.
 func (a *friendAtom) mapToArray(m NapiValue) ([]any, error) {
+	diagLog(fmt.Sprintf("mapToArray enter m=%d", uintptr(m)))
 	if m == 0 || a.ser.hasMethod(m, "forEach") != nil {
+		diagLog("mapToArray early return (m==0 or no forEach)")
 		return nil, nil
 	}
+	diagLog("mapToArray forEach ok")
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return nil, err
 	}
+	defer release(g)
 	arrCtor, err := a.napi.GetNamedProperty(g, "Array")
 	if err != nil {
 		return nil, err
 	}
+	defer release(arrCtor)
 	fromFn, err := a.napi.GetNamedProperty(arrCtor, "from")
 	if err != nil {
 		return nil, err
 	}
+	defer release(fromFn)
 	r, err := a.napi.CallFunction(arrCtor, fromFn, []NapiValue{m})
 	if err != nil {
 		return nil, err
+	}
+	defer release(r)
+	// Prefer __bf_pick: one JS-side pass that extracts uid/uin/nick/remark and
+	// serializes, instead of per-field bridge calls (slow) or full JSON.stringify
+	// of the value graph (slow).
+	if s, perr := a.jsPick(r); perr == nil && s != "" {
+		var picked []any
+		if json.Unmarshal([]byte(s), &picked) == nil {
+			return picked, nil
+		}
 	}
 	raw, err := a.ser.serValue(r, 0, map[uintptr]bool{})
 	if err != nil {
@@ -141,6 +187,55 @@ func (a *friendAtom) mapToArray(m NapiValue) ([]any, error) {
 		out = append(out, map[string]any{"key": scalarStr(pair[0]), "value": pair[1]})
 	}
 	return out, nil
+}
+
+// jsPick runs the C shell's __bf_pick (field-extract + serialize in JS) over v.
+func (a *friendAtom) jsPick(v NapiValue) (string, error) {
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return "", err
+	}
+	defer release(g)
+	pick, err := a.napi.GetNamedProperty(g, "__bf_pick")
+	if err != nil || pick == 0 {
+		return "", fmt.Errorf("__bf_pick missing")
+	}
+	defer release(pick)
+	r, err := a.napi.CallFunction(pick, pick, []NapiValue{v})
+	if err != nil {
+		return "", err
+	}
+	defer release(r)
+	return a.napi.ReadString(r)
+}
+
+// jsPickBuddy runs the C shell's __bf_pickBuddy (buddy-list field extraction).
+func (a *friendAtom) jsPickBuddy(v NapiValue) (string, error) {
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		diagLog(fmt.Sprintf("jsPickBuddy GetGlobal err=%v", err))
+		return "", err
+	}
+	defer release(g)
+	pick, err := a.napi.GetNamedProperty(g, "__bf_pickBuddy")
+	if err != nil || pick == 0 {
+		diagLog(fmt.Sprintf("jsPickBuddy __bf_pickBuddy missing err=%v", err))
+		return "", fmt.Errorf("__bf_pickBuddy missing")
+	}
+	defer release(pick)
+	r, err := a.napi.CallFunction(pick, pick, []NapiValue{v})
+	if err != nil {
+		diagLog(fmt.Sprintf("jsPickBuddy call err=%v", err))
+		return "", err
+	}
+	defer release(r)
+	s, err := a.napi.ReadString(r)
+	if err != nil {
+		diagLog(fmt.Sprintf("jsPickBuddy ReadString err=%v", err))
+		return "", err
+	}
+	diagLog(fmt.Sprintf("jsPickBuddy ok len=%d head=%s", len(s), truncateRunes(s, 120)))
+	return s, nil
 }
 
 func scalarStr(v any) string {
@@ -168,6 +263,7 @@ func (a *friendAtom) readAny(obj NapiValue, name string) any {
 		return nil
 	}
 	v, err := a.ser.serValue(pv, 0, map[uintptr]bool{})
+	release(pv)
 	if err != nil {
 		return nil
 	}
@@ -180,7 +276,9 @@ func (a *friendAtom) readStrArray(obj NapiValue, name string) []string {
 	if err != nil {
 		return nil
 	}
-	return a.strArray(pv)
+	out := a.strArray(pv)
+	release(pv)
+	return out
 }
 
 func (a *friendAtom) strArray(arr NapiValue) []string {
@@ -192,6 +290,7 @@ func (a *friendAtom) strArray(arr NapiValue) []string {
 		return nil
 	}
 	n, err := a.napi.ReadInt32(lv)
+	release(lv)
 	if err != nil || n < 0 {
 		return nil
 	}
@@ -202,6 +301,7 @@ func (a *friendAtom) strArray(arr NapiValue) []string {
 			continue
 		}
 		s, err := a.napi.ReadString(ev)
+		release(ev)
 		if err != nil {
 			continue
 		}
@@ -291,106 +391,156 @@ func (a *friendAtom) resolveUid(svc NapiValue, method, key, prop string, extra s
 		return "", err
 	}
 	if a.ser.isPromise(r) {
-		r, err = a.napi.AwaitPromise(r)
+		promise := r
+		r, err = a.napi.AwaitPromise(promise)
+		release(promise)
 		if err != nil {
 			return "", err
 		}
 	}
+	defer release(r)
 	m := r
 	if prop != "" {
 		m, err = a.napi.GetNamedProperty(r, prop)
 		if err != nil {
 			return "", nil
 		}
+		defer release(m)
 	}
 	return a.mapGet(m, key), nil
 }
 
+// asyncString serves a string answer through the cache+background-fill pattern:
+// a cache hit returns immediately, a miss starts one deduped background fill and
+// returns "" (the caller treats "" as "not resolved yet"). The fill stores the
+// first non-empty result.
+func (a *friendAtom) asyncString(key string, fill func() string) string {
+	if v, ok := a.profileCache.Load(key); ok {
+		s, _ := v.(string)
+		return s
+	}
+	if _, loaded := a.fillInFlight.LoadOrStore(key, true); !loaded {
+		go func() {
+			fillSem <- struct{}{}
+			defer func() { <-fillSem }()
+			defer a.fillInFlight.Delete(key)
+			if s := fill(); s != "" {
+				a.profileCache.Store(key, s)
+			}
+		}()
+	}
+	return ""
+}
+
 func (a *friendAtom) uidFromConverter(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
-	c, err := a.uixConvertService()
-	if err != nil {
-		return nil, err
-	}
-	return a.resolveUid(c, "getUid", argString(args, 0), "uidInfo", "")
+	uin := argString(args, 0)
+	return a.asyncString("uidConv:"+uin, func() string {
+		c, err := a.uixConvertService()
+		if err != nil {
+			return ""
+		}
+		s, _ := a.resolveUid(c, "getUid", uin, "uidInfo", "")
+		return s
+	}), nil
 }
 
 func (a *friendAtom) uidFromFriends(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
-	p, err := a.profileService()
-	if err != nil {
-		return nil, err
-	}
-	return a.resolveUid(p, "getUidByUin", argString(args, 0), "", "FriendsServiceImpl")
+	uin := argString(args, 0)
+	return a.asyncString("uidFriends:"+uin, func() string {
+		p, err := a.profileService()
+		if err != nil {
+			return ""
+		}
+		s, _ := a.resolveUid(p, "getUidByUin", uin, "", "FriendsServiceImpl")
+		return s
+	}), nil
 }
 
 func (a *friendAtom) uidFromGroups(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
-	g, err := a.groupService()
-	if err != nil {
-		return nil, err
-	}
-	return a.resolveUid(g, "getUidByUins", argString(args, 0), "uids", "")
+	uin := argString(args, 0)
+	return a.asyncString("uidGroups:"+uin, func() string {
+		g, err := a.groupService()
+		if err != nil {
+			return ""
+		}
+		s, _ := a.resolveUid(g, "getUidByUins", uin, "uids", "")
+		return s
+	}), nil
 }
 
 // uidFromDetail reads d.detail.uid directly (a plain string, not a Map).
 func (a *friendAtom) uidFromDetail(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
-	p, err := a.profileService()
-	if err != nil {
-		return nil, err
-	}
-	uv, err := a.napi.String(argString(args, 0))
-	if err != nil {
-		return nil, err
-	}
-	r, err := a.napi.CallMethod(p, "getUserDetailInfoByUin", uv)
-	if err != nil {
-		return nil, err
-	}
-	if a.ser.isPromise(r) {
-		r, err = a.napi.AwaitPromise(r)
+	uin := argString(args, 0)
+	return a.asyncString("uidDetail:"+uin, func() string {
+		p, err := a.profileService()
 		if err != nil {
-			return nil, err
+			return ""
 		}
-	}
-	return a.ser.readStringField(a.objField(r, "detail"), "uid"), nil
+		uv, err := a.napi.String(uin)
+		if err != nil {
+			return ""
+		}
+		r, err := a.napi.CallMethod(p, "getUserDetailInfoByUin", uv)
+		if err != nil {
+			return ""
+		}
+		if a.ser.isPromise(r) {
+			promise := r
+			r, err = a.napi.AwaitPromise(promise)
+			release(promise)
+			if err != nil {
+				return ""
+			}
+		}
+		defer release(r)
+		return a.ser.readStringField(a.objField(r, "detail"), "uid")
+	}), nil
 }
 
 func (a *friendAtom) uinFromUid(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
-	c, err := a.uixConvertService()
-	if err != nil {
-		return nil, err
-	}
 	uid := argString(args, 0)
-	arr, err := a.ser.goToJS([]string{uid})
-	if err != nil {
-		return nil, err
-	}
-	r, err := a.napi.CallMethod(c, "getUin", arr)
-	if err != nil {
-		return nil, err
-	}
-	if a.ser.isPromise(r) {
-		r, err = a.napi.AwaitPromise(r)
+	return a.asyncString("uin:"+uid, func() string {
+		c, err := a.uixConvertService()
 		if err != nil {
-			return nil, err
+			return ""
 		}
-	}
-	m, err := a.napi.GetNamedProperty(r, "uinInfo")
-	if err != nil {
-		m, err = a.napi.GetNamedProperty(r, "uidInfo")
+		arr, err := a.ser.goToJS([]string{uid})
 		if err != nil {
-			return "", nil
+			return ""
 		}
-	}
-	return a.mapGet(m, uid), nil
+		r, err := a.napi.CallMethod(c, "getUin", arr)
+		if err != nil {
+			return ""
+		}
+		if a.ser.isPromise(r) {
+			promise := r
+			r, err = a.napi.AwaitPromise(promise)
+			release(promise)
+			if err != nil {
+				return ""
+			}
+		}
+		defer release(r)
+		m, err := a.napi.GetNamedProperty(r, "uinInfo")
+		if err != nil {
+			m, err = a.napi.GetNamedProperty(r, "uidInfo")
+			if err != nil {
+				return ""
+			}
+		}
+		defer release(m)
+		return a.mapGet(m, uid)
+	}), nil
 }
 
 // --- buddy list -------------------------------------------------------------
 
-// reshapeBuddyList turns a getBuddyListV2 reply into bridge.js's shape. flat
+// reshapeBuddyList turns a getBuddyListV2 reply into goq's shape. flat
 // selects the buddyList shape (a flat uid list, categories carry a count) vs
 // the friendsWithCategory shape (categories carry the uid array).
 func (a *friendAtom) reshapeBuddyList(v NapiValue, flat bool) map[string]any {
@@ -400,6 +550,81 @@ func (a *friendAtom) reshapeBuddyList(v NapiValue, flat bool) map[string]any {
 	}
 	if v == 0 {
 		return out
+	}
+	// Fast path: __bf_pickBuddy extracts only result/errMsg/categories in one JS
+	// pass (no 128 cap, no whole-object serialization).
+	if s, err := a.jsPickBuddy(v); err == nil && s != "" {
+		var raw struct {
+			Result     int    `json:"result"`
+			ErrMsg     string `json:"errMsg"`
+			Categories []struct {
+				ID   any      `json:"id"`
+				Name string   `json:"name"`
+				Uids []string `json:"uids"`
+			} `json:"categories"`
+		}
+		if json.Unmarshal([]byte(s), &raw) == nil {
+			out["result"] = raw.Result
+			out["errMsg"] = raw.ErrMsg
+			var flatUids []any
+			cats := make([]any, 0, len(raw.Categories))
+			for _, c := range raw.Categories {
+				uids := c.Uids
+				cat := map[string]any{"id": c.ID, "name": c.Name}
+				if flat {
+					cat["count"] = len(uids)
+					for _, u := range uids {
+						flatUids = append(flatUids, u)
+					}
+				} else {
+					cat["uids"] = uids
+				}
+				cats = append(cats, cat)
+			}
+			out["categories"] = cats
+			if flat {
+				out["buddyUids"] = flatUids
+			}
+			return out
+		}
+	}
+	// Fallback: __bf_ser (128 cap) when __bf_pickBuddy is not yet defined.
+	if s, err := a.ser.jsStringify(v); err == nil && s != "" && s != "{}" {
+		var raw map[string]any
+		if json.Unmarshal([]byte(s), &raw) == nil {
+			if r, ok := raw["result"].(float64); ok {
+				out["result"] = int(r)
+			}
+			if em, ok := raw["errMsg"].(string); ok {
+				out["errMsg"] = em
+			}
+			if data, ok := raw["data"].([]any); ok {
+				var flatUids []any
+				cats := make([]any, 0, len(data))
+				for _, dc := range data {
+					cm, _ := dc.(map[string]any)
+					if cm == nil {
+						continue
+					}
+					uids := anyStrings(cm["buddyUids"])
+					cat := map[string]any{"id": cm["categoryId"], "name": strOf(cm["categroyName"])}
+					if flat {
+						cat["count"] = len(uids)
+						for _, u := range uids {
+							flatUids = append(flatUids, u)
+						}
+					} else {
+						cat["uids"] = uids
+					}
+					cats = append(cats, cat)
+				}
+				out["categories"] = cats
+				if flat {
+					out["buddyUids"] = flatUids
+				}
+			}
+			return out
+		}
 	}
 	if n, ok := a.ser.readIntField(v, "result"); ok {
 		out["result"] = n
@@ -449,6 +674,27 @@ func (a *friendAtom) reshapeBuddyList(v NapiValue, flat bool) map[string]any {
 	return out
 }
 
+// anyStrings converts a JSON-decoded array into []string, and strOf coerces one
+// decoded value to its string form for the reshaped reply.
+func anyStrings(v any) []string {
+	arr, _ := v.([]any)
+	out := make([]string, 0, len(arr))
+	for _, e := range arr {
+		out = append(out, strOf(e))
+	}
+	return out
+}
+
+func strOf(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if f, ok := v.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return ""
+}
+
 func (a *friendAtom) categoryCount(c NapiValue, uids []string) int {
 	if n, ok := a.ser.readIntField(c, "categroyMbCount"); ok && n != 0 {
 		return n
@@ -460,138 +706,289 @@ func (a *friendAtom) buddyList(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
 	pull := argBool(args, 0)
 	reqType := argInt(args, 1)
+	key := fmt.Sprintf("buddy:%v:%d", pull, reqType)
+	if v := asyncCache(&a.profileCache, &a.fillInFlight, key, func() any { return a.buddyListSync(pull, reqType) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"result": -1, "errMsg": "", "categories": []any{}, "buddyUids": []any{}}, nil
+}
+
+func (a *friendAtom) buddyListSync(pull bool, reqType int) any {
+	diagLog(fmt.Sprintf("buddyListSync start pull=%v", pull))
 	b, err := a.buddyService()
 	if err != nil {
-		return nil, err
+		diagLog(fmt.Sprintf("buddyListSync buddyService err=%v", err))
+		return nil
 	}
 	zero, err := a.napi.String("0")
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(zero)
 	pullV, err := a.ser.jsBool(pull)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(pullV)
 	rtV, err := a.napi.Int32(int32(reqType))
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(rtV)
 	r, err := a.napi.CallMethod(b, "getBuddyListV2", zero, pullV, rtV)
 	if err != nil {
-		return nil, err
+		diagLog(fmt.Sprintf("buddyListSync getBuddyListV2 err=%v", err))
+		return nil
 	}
 	if a.ser.isPromise(r) {
-		r, err = a.napi.AwaitPromise(r)
+		promise := r
+		r, err = a.napi.AwaitPromise(promise)
+		release(promise)
 		if err != nil {
-			return nil, err
+			diagLog(fmt.Sprintf("buddyListSync await err=%v", err))
+			return nil
 		}
 	}
-	return a.reshapeBuddyList(r, true), nil
+	out := a.reshapeBuddyList(r, true)
+	release(r)
+	// Warm coreInfo for these uids so get_friend_list does not block on the slow
+	// profile getter right after the list returns (prewarm + first call share it).
+	if uids, ok := out["buddyUids"].([]any); ok {
+		a.warmCoreInfo(uids)
+	}
+	diagLog(fmt.Sprintf("buddyListSync done uids=%d", len(out["buddyUids"].([]any))))
+	return out
 }
 
 func (a *friendAtom) friendsWithCategory(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
 	pull := argBool(args, 0)
+	key := fmt.Sprintf("friendsCat:%v", pull)
+	if v := asyncCache(&a.profileCache, &a.fillInFlight, key, func() any { return a.friendsCatSync(pull) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"categories": []any{}}, nil
+}
+
+func (a *friendAtom) friendsCatSync(pull bool) any {
 	b, err := a.buddyService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	zero, err := a.napi.String("0")
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	pullV, err := a.ser.jsBool(pull)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	rtV, err := a.napi.Int32(0)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	r, err := a.napi.CallMethod(b, "getBuddyListV2", zero, pullV, rtV)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	if a.ser.isPromise(r) {
-		r, err = a.napi.AwaitPromise(r)
+		promise := r
+		r, err = a.napi.AwaitPromise(promise)
+		release(promise)
 		if err != nil {
-			return nil, err
+			return nil
 		}
 	}
-	return a.reshapeBuddyList(r, false), nil
+	out := a.reshapeBuddyList(r, false)
+	release(r)
+	return out
 }
 
 // --- profile ----------------------------------------------------------------
 
+// coreInfoWait bounds how long coreInfo blocks for its background fill before
+// answering empty. The fill's getter walk takes seconds; the wait lets the first
+// caller get real nicknames instead of a placeholder, without hanging dispatch.
+const coreInfoWait = 12 * time.Second
+
 func (a *friendAtom) coreInfo(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
 	uids := argStrings(args, 0)
+	key := strings.Join(uids, ",")
+	if v, ok := a.profileCache.Load(key); ok {
+		return v.([]any), nil
+	}
+	a.startProfileFill(key, uids)
+	// Wait for the fill to finish so the first caller (get_friend_list) sees
+	// real nick/remark instead of an empty reply. A fill that failed stores no
+	// cache entry and is no longer in flight, so the wait ends early rather than
+	// burning the whole deadline.
+	deadline := time.Now().Add(coreInfoWait)
+	for {
+		if v, ok := a.profileCache.Load(key); ok {
+			return v.([]any), nil
+		}
+		if _, inFlight := a.fillInFlight.Load(key); !inFlight {
+			return []any{}, nil
+		}
+		if time.Now().After(deadline) {
+			return []any{}, nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// startProfileFill begins one deduped background coreInfo fill for the given uid
+// batch. coreInfo blocks on it; warmCoreInfo fires it ahead of get_friend_list.
+func (a *friendAtom) startProfileFill(key string, uids []string) {
+	if _, loaded := a.fillInFlight.LoadOrStore(key, true); !loaded {
+		go func() {
+			fillSem <- struct{}{}
+			defer func() { <-fillSem }()
+			defer a.fillInFlight.Delete(key)
+			a.fillProfile(key, uids)
+		}()
+	}
+}
+
+// invalidateBuddyCaches drops the buddyList and coreInfo entries so the next
+// get_friend_list re-fetches after a buddy add/delete. buddyList keys carry the
+// "buddy:" prefix; coreInfo keys are comma-joined uids (start with "u_").
+func (a *friendAtom) invalidateBuddyCaches() {
+	a.profileCache.Range(func(k, _ any) bool {
+		key, _ := k.(string)
+		if strings.HasPrefix(key, "buddy:") || (strings.HasPrefix(key, "u_") && strings.Contains(key, ",")) {
+			a.profileCache.Delete(k)
+		}
+		return true
+	})
+}
+
+// warmCoreInfo fires background coreInfo fills for a uid list, split to the same
+// 20-uid batches profileNames uses. buddyListSync calls it so the profile cache
+// is warm before get_friend_list reads it, avoiding the first-call block.
+func (a *friendAtom) warmCoreInfo(uids []any) {
+	const batch = 20
+	for start := 0; start < len(uids); start += batch {
+		end := start + batch
+		if end > len(uids) {
+			end = len(uids)
+		}
+		strs := make([]string, 0, end-start)
+		for _, u := range uids[start:end] {
+			if s, ok := u.(string); ok {
+				strs = append(strs, s)
+			}
+		}
+		if len(strs) == 0 {
+			continue
+		}
+		a.startProfileFill(strings.Join(strs, ","), strs)
+	}
+}
+
+func (a *friendAtom) fillProfile(key string, uids []string) {
+	diagLog(fmt.Sprintf("fillProfile start key=%s n=%d", key, len(uids)))
 	p, err := a.profileService()
 	if err != nil {
-		return nil, err
+		diagLog(fmt.Sprintf("fillProfile profileService err=%v", err))
+		return
 	}
 	store, err := a.napi.String("nodeStore")
 	if err != nil {
-		return nil, err
+		return
 	}
+	defer release(store)
 	arr, err := a.ser.goToJS(uids)
 	if err != nil {
-		return nil, err
+		diagLog(fmt.Sprintf("fillProfile goToJS err=%v", err))
+		return
 	}
+	defer release(arr)
 	r, err := a.napi.CallMethod(p, "getCoreAndBaseInfo", store, arr)
 	if err != nil {
-		return nil, err
+		diagLog(fmt.Sprintf("fillProfile getCoreAndBaseInfo err=%v", err))
+		return
 	}
 	if a.ser.isPromise(r) {
-		r, err = a.napi.AwaitPromise(r)
+		promise := r
+		r, err = a.napi.AwaitPromise(promise)
+		release(promise)
 		if err != nil {
-			return nil, err
+			diagLog(fmt.Sprintf("fillProfile await err=%v", err))
+			return
 		}
 	}
 	out, err := a.mapToArray(r)
+	release(r)
 	if err != nil {
-		return nil, err
+		diagLog(fmt.Sprintf("fillProfile mapToArray err=%v", err))
+	}
+	if len(out) > 0 {
+		if b, jerr := json.Marshal(out[0]); jerr == nil {
+			diagLog(fmt.Sprintf("fillProfile out[0]=%s", string(b)))
+		}
 	}
 	if out == nil {
 		out = []any{}
 	}
-	return out, nil
+	a.profileCache.Store(key, out)
+	diagLog(fmt.Sprintf("fillProfile done n=%d", len(out)))
 }
 
 func (a *friendAtom) strangerProfile(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
+	key := "stranger:" + argString(args, 0)
+	if v := asyncCache(&a.profileCache, &a.fillInFlight, key, func() any { return a.strangerProfileSync(args) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{}, nil
+}
+
+func (a *friendAtom) strangerProfileSync(args []any) any {
 	p, err := a.profileService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	uv, err := a.napi.String(argString(args, 0))
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(uv)
 	r, err := a.napi.CallMethod(p, "getUserDetailInfoByUin", uv)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	if a.ser.isPromise(r) {
-		r, err = a.napi.AwaitPromise(r)
+		promise := r
+		r, err = a.napi.AwaitPromise(promise)
+		release(promise)
 		if err != nil {
-			return nil, err
+			return nil
 		}
 	}
-	return a.normStranger(r), nil
+	out := a.normStranger(r)
+	release(r)
+	return out
 }
 
-// normStranger reproduces bridge.js's norm(): nick from core/simple/detail/info,
+// normStranger reproduces goq's norm(): nick from core/simple/detail/info,
 // sex and age coerced to numbers with the same ||-fallthrough.
 func (a *friendAtom) normStranger(v NapiValue) map[string]any {
 	d := a.objField(v, "detail")
 	if d == 0 {
 		d = v
+	} else {
+		defer release(d)
 	}
 	si := a.objField(d, "simpleInfo")
+	defer release(si)
 	core := a.objField(si, "coreInfo")
+	defer release(core)
 	base := a.objField(si, "baseInfo")
+	defer release(base)
 	info := a.objField(v, "info")
+	defer release(info)
 
 	nick := firstStr(
 		a.ser.readStringField(core, "nick"),
@@ -688,20 +1085,23 @@ func (a *friendAtom) friendRemark(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callAndSer(b, "setBuddyRemark", obj)
+	return a.ser.callFireForget(b, "setBuddyRemark", obj)
 }
 
 func (a *friendAtom) buddyLike(params json.RawMessage) (any, error) {
+	t0 := time.Now()
 	args, _ := parseArgs(params)
 	count := argInt(args, 1)
 	if count == 0 {
 		count = 1
 	}
 	pl, err := a.profileLikeService()
+	diagLog(fmt.Sprintf("buddyLike service cost=%dms", time.Since(t0).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
-	obj, err := a.ser.goToJS(map[string]any{
+	t1 := time.Now()
+	objJSON, err := json.Marshal(map[string]any{
 		"friendUid":       argString(args, 0),
 		"sourceId":        71,
 		"doLikeCount":     count,
@@ -710,5 +1110,20 @@ func (a *friendAtom) buddyLike(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callAndSer(pl, "setBuddyProfileLike", obj)
+	obj, err := a.ser.fromJSON(string(objJSON))
+	diagLog(fmt.Sprintf("buddyLike goToJS cost=%dms", time.Since(t1).Milliseconds()))
+	if err != nil {
+		return nil, err
+	}
+	t2 := time.Now()
+	// setBuddyProfileLike answers {result, errMsg, succCounts} synchronously; the
+	// 10ms heartbeat + FNAwait removed the submitC stall that once made this
+	// await hang 34s, so await it to surface the real like count and the daily
+	// limit errMsg (instead of fire-and-forget's constant succCounts=0).
+	r, rerr := a.ser.callAndSer(pl, "setBuddyProfileLike", obj)
+	if b, jerr := json.Marshal(r); jerr == nil {
+		diagLog(fmt.Sprintf("buddyLike callAndSer result=%s", string(b)))
+	}
+	diagLog(fmt.Sprintf("buddyLike callAndSer cost=%dms", time.Since(t2).Milliseconds()))
+	return r, rerr
 }

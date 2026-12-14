@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 const (
@@ -180,6 +181,9 @@ func serve(rw io.ReadWriteCloser, actions map[string]Action, events ...<-chan []
 		}
 		switch f.T {
 		case tCommand:
+			// Dispatch serially: concurrent dispatch lets several mutation atoms
+			// (sendMsg/modifyMemberRole/...) await promises at once, and QQ's
+			// native layer then never settles them, so they time out and pile up.
 			c.dispatch(&f, actions)
 		case tEvent:
 			// goq does not consume events from obrtd; ignore.
@@ -202,7 +206,15 @@ func (c *frameConn) dispatch(f *frame, actions map[string]Action) {
 		_ = c.writeJSON(tAck, f.ID, ackBody{OK: false, Err: "unknown action: " + cmd.Action})
 		return
 	}
+	// An atom's bridge calls must not compete with listener handlers; hold the
+	// dispatch count so the listener worker yields until every in-flight action
+	// finishes. Dispatch runs on its own goroutine so a slow atom (a media upload
+	// or a long QQ await) never blocks the read loop and starves the next command.
+	dispatchMode.Add(1)
+	defer dispatchMode.Add(-1)
+	t0 := time.Now()
 	res, err := fn(cmd.Params)
+	diagLog(fmt.Sprintf("dispatch fn done action=%s err=%v cost=%dms", cmd.Action, err, time.Since(t0).Milliseconds()))
 	if err != nil {
 		_ = c.writeJSON(tAck, f.ID, ackBody{OK: false, Err: err.Error()})
 		return
@@ -213,4 +225,5 @@ func (c *frameConn) dispatch(f *frame, actions map[string]Action) {
 		return
 	}
 	_ = c.writeJSON(tAck, f.ID, ackBody{OK: true, Data: data})
+	diagLog(fmt.Sprintf("dispatch ack written action=%s", cmd.Action))
 }

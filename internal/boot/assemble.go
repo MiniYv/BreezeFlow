@@ -100,7 +100,7 @@ func Assemble(opts Options) (*App, error) {
 		}
 	}
 	// The QQ host keeps its runtime files under the same data directory; a failure
-	// here is fatal because the bridge cannot be installed without it.
+	// here is fatal because the goq bridge cannot attach without it.
 	if err := qq.InitPaths(dataDir); err != nil {
 		return nil, err
 	}
@@ -118,8 +118,8 @@ func Assemble(opts Options) (*App, error) {
 	}
 	app := &App{Cfg: cfg, Log: log, Manager: mgr, cfgPath: cfgPath, version: version, QRPage: opts.QRPage}
 
-	// Resolve the shared secret up front: the bridge call server guards itself
-	// with it even when the web UI is disabled.
+	// Resolve the shared secret up front: the Web UI and API guard themselves
+	// with it.
 	token, custom, err := ensureToken(dataDir, cfg.WebUI.Token, cfgPath)
 	if err != nil {
 		return nil, err
@@ -201,10 +201,9 @@ func (a *App) Start(ctx context.Context) error {
 				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
 				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
 			},
-			UIN:         inst.Identity.UIN,
-			QRPage:      a.QRPage,
-			Nickname:    inst.Identity.Nickname,
-			BridgeToken: a.Cfg.WebUI.Token,
+			UIN:      inst.Identity.UIN,
+			QRPage:   a.QRPage,
+			Nickname: inst.Identity.Nickname,
 			Qzone: manager.QzoneConfig{
 				Enabled:        inst.Qzone.Enabled,
 				RequestTimeout: time.Duration(inst.Qzone.RequestTimeoutMs) * time.Millisecond,

@@ -17,6 +17,8 @@ package main
 
 import (
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -123,15 +125,52 @@ func (e *Engine) GetWrapperPath() (string, error) {
 	return "", ErrNoBridge
 }
 
-// LiveSession prefers the actively-grabbed session (getMsgService-verified live
-// session) over the C-held g_session_ref, which is the early bootstrap session
-// whose services may not be wired yet. It waits briefly for the background grab
-// to finish so the first atom call does not race it onto the early session.
+// sessionSel caches the first usable session found, so LiveSession does not
+// re-run the four-service validation on every atom call (which cost ~36 bridge
+// round-trips each). The cached word is a long-lived pinned ref owned elsewhere
+// (g_session_ref is C-held, the grabbed session lives in grabState); this cache
+// only remembers the chosen word and never releases it.
+var sessionSel struct {
+	mu   sync.Mutex
+	sess NapiValue
+	done bool
+}
+
+// LiveSession returns the first usable session: the C-held g_session_ref when
+// it passes the four-service check, else the already-validated grabbed session.
+// The choice is cached; only the first call pays the validation cost.
 func (e *Engine) LiveSession() (NapiValue, error) {
-	if sess, ok := e.waitGrabbed(); ok {
+	sessionSel.mu.Lock()
+	defer sessionSel.mu.Unlock()
+	if sessionSel.done {
+		if sessionSel.sess != 0 {
+			return sessionSel.sess, nil
+		}
+		return 0, ErrNoBridge
+	}
+	if sess, err := e.GetSession(); err == nil && sessionUsable(e, sess) {
+		sessionSel.sess = sess
+		sessionSel.done = true
 		return sess, nil
 	}
-	return e.GetSession()
+	if sess, ok := e.waitGrabbed(); ok {
+		sessionSel.sess = sess
+		sessionSel.done = true
+		return sess, nil
+	}
+	// No usable session yet; leave done=false so a later call retries (the
+	// background grab may still be running).
+	return 0, ErrNoBridge
+}
+
+// ResetSession clears the cached session so the next LiveSession re-reads from
+// the C-held/grabbed sources. Called after a re-grab replaces the shell session
+// with a wired one.
+func (e *Engine) ResetSession() {
+	sessionSel.mu.Lock()
+	sessionSel.sess = 0
+	sessionSel.done = false
+	sessionSel.mu.Unlock()
 }
 
 // LiveMsgs prefers the actively-grabbed message service over the C-held ref.
@@ -178,21 +217,32 @@ func (e *Engine) SetNamedProperty(obj NapiValue, name string, val NapiValue) err
 }
 
 // CallFunction invokes fn with recv as this and the given arguments.
+var callFunctionCount atomic.Int64
+
 func (e *Engine) CallFunction(recv, fn NapiValue, argv []NapiValue) (NapiValue, error) {
 	if br := currentBridge(); br != nil {
+		n := callFunctionCount.Add(1)
+		if n&4095 == 0 {
+			diagLog(fmt.Sprintf("callFunction count=%d", n))
+		}
 		return br.callFunction(recv, fn, argv)
 	}
 	return 0, ErrNoBridge
 }
 
 // CallMethod is the single call point atoms use: look a method up on obj, then
-// call it with obj as receiver. This mirrors bridge.js fn.call(obj, ...).
+// call it with obj as receiver. This mirrors goq fn.call(obj, ...). The
+// looked-up function is a fresh pinned reference only needed for this one call,
+// so it is released straight after CallFunction (the object still holds the
+// method property; no caller reuses the lookup).
 func (e *Engine) CallMethod(obj NapiValue, method string, argv ...NapiValue) (NapiValue, error) {
 	fn, err := e.GetNamedProperty(obj, method)
 	if err != nil {
 		return 0, err
 	}
-	return e.CallFunction(obj, fn, argv)
+	res, err := e.CallFunction(obj, fn, argv)
+	release(fn)
+	return res, err
 }
 
 // String builds a JS string value.
@@ -287,12 +337,14 @@ func (e *Engine) GetPropertyString(obj NapiValue, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return e.ReadString(v)
+	s, err := e.ReadString(v)
+	release(v)
+	return s, err
 }
 
 // MakeMap builds a real JS Map from the given entries. QQ's message atoms pass
 // Map arguments (sendMsg's 4th arg, multiForwardMsgWithComment's extra map), and
-// bridge.js converts plain objects to `new Map()` because the native layer
+// goq converts plain objects to `new Map()` because the native layer
 // checks `instanceof Map` — a plain object is NOT accepted. There is no
 // napi_new_instance pointer in the VTable, so this builds the Map through the
 // JS global Reflect.construct: Reflect.construct(Map, [entriesArray]) ===
@@ -312,37 +364,46 @@ func (e *Engine) makeMap(br *Bridge, entries [][2]NapiValue) (NapiValue, error) 
 	if err != nil {
 		return 0, err
 	}
+	defer release(global)
 	mapCtor, err := br.getNamedProperty(global, "Map")
 	if err != nil {
 		return 0, err
 	}
+	defer release(mapCtor)
 	reflectObj, err := br.getNamedProperty(global, "Reflect")
 	if err != nil {
 		return 0, err
 	}
+	defer release(reflectObj)
 	constructFn, err := br.getNamedProperty(reflectObj, "construct")
 	if err != nil {
 		return 0, err
 	}
+	defer release(constructFn)
 
 	entriesArr, err := br.createArray(len(entries))
 	if err != nil {
 		return 0, err
 	}
+	defer release(entriesArr)
 	for i, kv := range entries {
 		pair, err := br.createArray(2)
 		if err != nil {
 			return 0, err
 		}
 		if err := br.setElement(pair, 0, kv[0]); err != nil {
+			release(pair)
 			return 0, err
 		}
 		if err := br.setElement(pair, 1, kv[1]); err != nil {
+			release(pair)
 			return 0, err
 		}
 		if err := br.setElement(entriesArr, uint32(i), pair); err != nil {
+			release(pair)
 			return 0, err
 		}
+		release(pair)
 	}
 
 	// Reflect.construct(Map, [entriesArr]) — the single-argument list wraps the
@@ -351,6 +412,7 @@ func (e *Engine) makeMap(br *Bridge, entries [][2]NapiValue) (NapiValue, error) 
 	if err != nil {
 		return 0, err
 	}
+	defer release(argList)
 	if err := br.setElement(argList, 0, entriesArr); err != nil {
 		return 0, err
 	}
@@ -360,4 +422,38 @@ func (e *Engine) makeMap(br *Bridge, entries [][2]NapiValue) (NapiValue, error) 
 // statusErr wraps a napi status into an error.
 func statusErr(op string, st NapiStatus) error {
 	return fmt.Errorf("napi %s: status %d", op, st)
+}
+
+// Release drops one pinned reference handed back by the bridged primitives
+// (GetNamedProperty, CallFunction/CallMethod, String, Object, Array, Int32,
+// GetGlobal, CreateFunction). It must NOT be called on Undefined()/Null() (raw
+// handles, not references) or on the long-lived session/msgs refs returned by
+// GetSession/GetMsgs/LiveSession/LiveMsgs (the C side owns those for the life of
+// the process).
+func (e *Engine) Release(v NapiValue) error {
+	if v == 0 {
+		return nil
+	}
+	if br := currentBridge(); br != nil {
+		return br.deleteReference(v)
+	}
+	return ErrNoBridge
+}
+
+// release is the fire-and-forget form of Release: transient refs (method lookups,
+// property reads) are dropped through it so a release failure never fails the
+// atom that produced the value.
+var releaseCount atomic.Int64
+
+func release(v NapiValue) {
+	if v == 0 {
+		return
+	}
+	if br := currentBridge(); br != nil {
+		n := releaseCount.Add(1)
+		if n&4095 == 0 {
+			diagLog(fmt.Sprintf("release count=%d", n))
+		}
+		_ = br.deleteReference(v)
+	}
 }

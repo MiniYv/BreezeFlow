@@ -386,11 +386,18 @@ func stamp(level string) string {
 var _ = time.Now
 
 // peerNickFor returns the cached nickname of a self-send peer, or the bare
-// number when the nickfill worker has not resolved it yet.
+// number when the peer is still unresolved. A cache miss now asks the profile
+// store once instead of falling straight through, so a deleted friend on a call
+// event still resolves a name.
 func (l *qqLink) peerNickFor(peerID int64) string {
-	nick := l.friendNick(strconv.FormatInt(peerID, 10))
-	if nick == "" {
-		return fmt.Sprintf("(%d)", peerID)
+	uin := strconv.FormatInt(peerID, 10)
+	if nick := l.friendNick(uin); nick != "" {
+		return fmt.Sprintf("%s(%d)", nick, peerID)
 	}
-	return fmt.Sprintf("%s(%d)", nick, peerID)
+	if svc, err := l.groupSvc(); err == nil {
+		if nick := l.resolvePeerNick(svc, uin, peerID); nick != "" {
+			return fmt.Sprintf("%s(%d)", nick, peerID)
+		}
+	}
+	return fmt.Sprintf("(%d)", peerID)
 }

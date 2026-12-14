@@ -20,7 +20,7 @@ const (
 	identityPollSlow = 5 * time.Minute
 )
 
-// selfInfoReply mirrors bridge.js selfInfo. The first call can answer async
+// selfInfoReply mirrors goq selfInfo. The first call can answer async
 // while it primes the profile service, so a second read is what returns the
 // cached record.
 type selfInfoReply struct {

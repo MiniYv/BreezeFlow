@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"time"
 )
 
 // BootCtx is what the C shell hands goq at startup. The cgo export (boot_cgo.go)
@@ -87,6 +88,49 @@ func boot(ctx *BootCtx) error {
 	go func() {
 		defer rw.Close()
 		_ = serve(rw, actions, events)
+	}()
+
+	// Prewarm the slow list atoms right after login so get_friend_list and
+	// get_group_list answer from cache instead of blocking on the first call,
+	// matching the login-time fill goq did. Each atom warms on its own
+	// goroutine: the slow getter walks (qzoneClientKey ~54s, qzonePSkey ~32s)
+	// await concurrently, so their awaits overlap instead of summing.
+	prewarm := func(name string, params json.RawMessage) {
+		go func() {
+			time.Sleep(3 * time.Second)
+			if fn := actions[name]; fn != nil {
+				diagLog("prewarm " + name)
+				_, _ = fn(params)
+			} else {
+				diagLog("prewarm " + name + " missing")
+			}
+		}()
+	}
+	prewarm("buddyList", json.RawMessage(`[false,0]`))
+	prewarm("groupList", json.RawMessage(`[false]`))
+	// qzoneCookies runs Electron session.cookies.get, a synchronous IPC that
+	// blocks the JS thread for ~5-8s per store (~35s total). Prewarming it right
+	// after boot starves every later submitC (each queues ~1.3s behind it), so it
+	// is fetched lazily on the first qzone action instead of at boot.
+	// qzoneClientKey/qzonePSkey stay async and overlap their awaits, so they are
+	// safe to prewarm.
+	prewarm("qzoneClientKey", json.RawMessage(`null`))
+	prewarm("qzonePSkey", json.RawMessage(`null`))
+
+	// Periodic Go-side memory diagnostics: the leak is suspected in the native
+	// napi ref table, which Go cannot see, so this ticker confirms whether the
+	// Go heap/goroutines/event queue grow on their own. Read-only, no business
+	// logic. len(events) is the Go listener->writer queue, the only Go-owned
+	// buffer that can back up; the C callback ring is invisible to Go here.
+	go func() {
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			diagLog(fmt.Sprintf("memdiag heapAlloc=%d heapObjects=%d numGC=%d numGoroutine=%d evtQueue=%d",
+				ms.HeapAlloc, ms.HeapObjects, ms.NumGC, runtime.NumGoroutine(), len(events)))
+		}
 	}()
 	return nil
 }

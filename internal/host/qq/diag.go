@@ -21,13 +21,10 @@ import (
 // Reason codes: stable identifiers so a log line can be matched to a cause
 // without reading the source. Keep them short and greppable.
 const (
-	ReasonNoClient     = "BF-ATTACH-NOQQ"       // client executable not located
-	ReasonConflict     = "BF-ATTACH-CONFLICT"   // client already running, mode forbids attaching
-	ReasonInjectFail   = "BF-INJECT-FAIL"       // DLL load rejected or crashed
-	ReasonPipeMissing  = "BF-PIPE-MISSING"      // module mapped but the pipe never answered
-	ReasonBridgeNoPort = "BF-BRIDGE-NOLISTEN"   // script queued, 30011 never listened
-	ReasonBridgeNoAck  = "BF-BRIDGE-NOACK"      // pipe answered, napi run never acknowledged
-	ReasonNoListener   = "BF-BRIDGE-NOLISTENER" // 30011 listening, listener registration failed
+	ReasonNoClient    = "BF-ATTACH-NOQQ"    // client executable not located
+	ReasonConflict    = "BF-ATTACH-CONFLICT" // client already running, mode forbids attaching
+	ReasonInjectFail  = "BF-INJECT-FAIL"     // DLL load rejected or crashed
+	ReasonPipeMissing = "BF-PIPE-MISSING"    // module mapped but the pipe never answered
 )
 
 // Tracer collects the decisions of one attach attempt.

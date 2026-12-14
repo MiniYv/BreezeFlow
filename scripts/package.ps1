@@ -158,7 +158,7 @@ $manifest = @(
     "git: $((git rev-parse HEAD).Trim())",
     "obrtd.exe sha256: $((Get-FileHash (Join-Path $out 'bin\obrtd.exe') -Algorithm SHA256).Hash.ToLower())",
     "winmm.dll sha256: $((Get-FileHash (Join-Path $out 'bin\winmm.dll') -Algorithm SHA256).Hash.ToLower())",
-    "bridge.js sha256: $((Get-FileHash (Join-Path $root 'internal\host\qq\bridge.js') -Algorithm SHA256).Hash.ToLower())",
+    "libgoq.a sha256: $((Get-FileHash (Join-Path $root 'build\libgoq.a') -Algorithm SHA256).Hash.ToLower())",
     "winmm exports: 180",
     "winmm forwarders: 0"
 )

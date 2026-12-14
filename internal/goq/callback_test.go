@@ -88,17 +88,10 @@ func TestAwaitPromiseResolve(t *testing.T) {
 		submit: func(fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
 			fns = append(fns, fn)
 			switch fn {
-			case FNCreateFunction:
-				if a.str != "goq_then" || a.i32 != 0 {
-					t.Fatalf("createFunction bad args: %+v", a)
+			case FNAwait:
+				if a.v0 != 50 || a.i32 != 0 {
+					t.Fatalf("await bad args: %+v", a)
 				}
-				return bridgeRes{status: NapiOK, value: 111}, nil
-			case FNGetNamedProperty:
-				if a.str != "then" {
-					t.Fatalf("getNamedProperty want 'then', got %q", a.str)
-				}
-				return bridgeRes{status: NapiOK, value: 222}, nil
-			case FNCallFunction:
 				return bridgeRes{status: NapiOK}, nil
 			}
 			return bridgeRes{}, errors.New("unexpected fn")
@@ -145,9 +138,9 @@ func TestAwaitPromiseResolve(t *testing.T) {
 		t.Fatal("awaitPromise did not resolve")
 	}
 
-	// The resolve path must have wired promise.then(cb): create function, look
-	// up "then", then call it.
-	want := []BridgeFn{FNCreateFunction, FNGetNamedProperty, FNCallFunction}
+	// The resolve path now wires promise.then(resolveCb, rejectCb) in a single
+	// FNAwait bridge call.
+	want := []BridgeFn{FNAwait}
 	if len(fns) != len(want) {
 		t.Fatalf("fn sequence = %v, want %v", fns, want)
 	}

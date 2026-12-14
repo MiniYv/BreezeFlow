@@ -93,31 +93,6 @@ func (r *RPC) Close() error {
 // PID reports the client this channel is attached to.
 func (r *RPC) PID() uint32 { return r.pid }
 
-// SendRaw queues one snippet and returns as soon as the hook acknowledges it.
-//
-// The frame carries the script unwrapped: the async wrapper never writes its
-// result file on this client (no microtask checkpoint inside run_script), so
-// waiting for a result would only time out while the queue itself is fine.
-func (r *RPC) SendRaw(code string) error {
-	r.seq++
-	id := fmt.Sprintf("%d-%d", time.Now().UnixNano(), r.seq)
-	frame, err := json.Marshal(map[string]any{
-		"v": 1, "t": "command", "id": "e" + id,
-		"body": map[string]any{"op": "njs", "hex": hex.EncodeToString([]byte(code))},
-	})
-	if err != nil {
-		return err
-	}
-	ack, err := r.rt.RoundTrip(frame)
-	if err != nil {
-		return err
-	}
-	if rej := queueRejection(ack); rej != "" {
-		return fmt.Errorf("queue rejected: %s", rej)
-	}
-	return nil
-}
-
 // EvalQueued runs a snippet through the DLL's own queue and waits for its
 // result file.
 func (r *RPC) EvalQueued(body string, timeout time.Duration) (json.RawMessage, error) {

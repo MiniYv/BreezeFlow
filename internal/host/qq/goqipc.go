@@ -30,7 +30,7 @@ const goqMaxFrame = 1 << 20
 
 // goqCallTimeout bounds one command/ack exchange. getSelfUin answers in-process,
 // so this only trips when goq is wedged, not under normal load.
-const goqCallTimeout = 30 * time.Second
+const goqCallTimeout = 90 * time.Second
 
 // goq frame types, mirroring internal/goq/ipc.go.
 const (
@@ -91,6 +91,11 @@ type goqClient struct {
 	lastLogAt     time.Time
 	lastAckAt     time.Time
 	lastUnavailAt time.Time
+
+	// eventMu guards onEvent; it is set once at startup before the accept loop
+	// reads any frame.
+	eventMu sync.Mutex
+	onEvent func(RawEvent)
 }
 
 func newGoqClient() *goqClient {
@@ -132,6 +137,14 @@ func (g *goqClient) SetLogger(l *obs.Logger) {
 	g.logMu.Lock()
 	g.log = l
 	g.logMu.Unlock()
+}
+
+// SetEventHandler wires the goq event stream into the projection. It is set
+// once at startup, before the accept loop reads any frame.
+func (g *goqClient) SetEventHandler(fn func(RawEvent)) {
+	g.eventMu.Lock()
+	g.onEvent = fn
+	g.eventMu.Unlock()
 }
 
 // infof logs at Info unless no logger is attached.
@@ -281,7 +294,19 @@ func (g *goqClient) serve(conn session.Conn) {
 				g.deliver(f.ID, ack)
 			}
 		case goqTEvent:
-			// obrtd does not consume events from goq yet.
+			var body struct {
+				Name    string          `json:"name"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(f.Body, &body) == nil {
+				g.infof("goq ipc: event %s", body.Name)
+				g.eventMu.Lock()
+				fn := g.onEvent
+				g.eventMu.Unlock()
+				if fn != nil {
+					fn(RawEvent{Name: body.Name, Payload: body.Payload})
+				}
+			}
 		}
 	}
 }

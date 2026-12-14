@@ -440,27 +440,18 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 		l.mu.Unlock()
 	}()
 
-	// Events come from QQ's own listener dispatches, drained over the same pipe.
-	// Polling the conversation list is no longer the source: on this build the
+	// Events come from QQ's own listener dispatches, drained over the goq pipe.
 	l.mu.Lock()
 	l.evCh = make(chan qq.RawEvent, 512)
 	ch := l.evCh
 	l.mu.Unlock()
-	if es, err := qq.StartEventServer(func(line []byte) {
-		if ev, ok := qq.ParseInboxLine(line); ok {
-			select {
-			case ch <- ev:
-			default: // full: the tail will pick it up from the file
-			}
+	// goq events land on the projection channel.
+	qq.StartGoqServer().SetEventHandler(func(ev qq.RawEvent) {
+		select {
+		case ch <- ev:
+		default:
 		}
-	}); err == nil {
-		defer es.Close()
-		if l.log != nil {
-			l.log.Infof("events: push listener on %d", qq.EventPort)
-		}
-	} else if l.log != nil {
-		l.log.Warnf("events: push listener failed: %v", err)
-	}
+	})
 	// A headless client has no window to screenshot, so the login code is served
 	// as a picture on loopback. This is the only way to log in on Linux.
 	if l.qrPageWanted() {

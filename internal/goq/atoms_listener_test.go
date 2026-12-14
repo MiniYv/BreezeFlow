@@ -40,7 +40,7 @@ func TestHasRevokeElement(t *testing.T) {
 	if hasRevokeElement(textRec()) {
 		t.Fatal("text record wrongly detected as revoke")
 	}
-	// A null revokeElement is falsy, matching bridge.js's truthy check.
+	// A null revokeElement is falsy, matching goq's truthy check.
 	nullRec := map[string]any{
 		"elements": []any{
 			map[string]any{"grayTipElement": map[string]any{"revokeElement": nil}},

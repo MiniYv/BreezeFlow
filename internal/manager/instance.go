@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"obrt/internal/bridge/qqsrc"
-	"obrt/internal/host/qq"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/onebot"
@@ -99,9 +98,6 @@ type Config struct {
 	// DataDir roots the on-disk state this instance owns, media cache included.
 	DataDir    string
 	ConfigPath string
-	// BridgeToken guards the loopback bridge call server; empty disables the
-	// check on platforms that inject an already-running bridge.
-	BridgeToken string
 }
 
 type instance struct {
@@ -396,9 +392,6 @@ func (i *instance) startQQCapture(ctx context.Context) error {
 	if lnk == nil {
 		lnk = newQQLink(i.ep, i.log, i.cfg.DataDir)
 		i.qqlnk = lnk
-	}
-	if i.cfg.BridgeToken != "" {
-		qq.SetBridgeToken(i.cfg.BridgeToken)
 	}
 	lnk.SetSource(i.ep)
 	lnk.SetQRPage(i.cfg.QRPage)

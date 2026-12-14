@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -157,18 +156,6 @@ type ntMsg struct {
 	Records []ntRecord `json:"records"`
 }
 
-func bridgeRetryDelay(failures int) time.Duration {
-	d := 4 * time.Second
-	if failures >= 2 {
-		d = 8 * time.Second
-	}
-	if failures >= 3 {
-		d = 15 * time.Second
-	}
-	// 0..20% jitter prevents many clients waking and contending together.
-	return d + time.Duration(rand.Int63n(int64(d/5)+1))
-}
-
 // watchEvents drains the listener ring until the context is cancelled.
 //
 // The interval is short because the ring drops anything larger than one slot: a
@@ -178,11 +165,7 @@ func (l *qqLink) watchEvents(ctx context.Context) {
 	defer tick.Stop()
 
 	seen := make(map[string]struct{})
-	installed := false
-	installs := 0
-	consecutiveInstallFailures := 0
-	nextInstall := time.Now()
-	var tail *inboxTail
+	primed := false
 	l.mu.Lock()
 	push := l.evCh
 	l.mu.Unlock()
@@ -226,145 +209,13 @@ func (l *qqLink) watchEvents(ctx context.Context) {
 			continue
 		}
 
-		// The listener has to exist before any event can arrive, but re-installing
-		// it is the dangerous operation: the snippet runs on QQ's next napi call,
-		// which is exactly when a send may be in flight. A bridge left by a previous
-		// run still serves, so it is probed first and only a missing one is queued.
-		if !installed && time.Now().After(nextInstall) {
-			// A stale bridge is refreshed, not bypassed: the version check is what
-			// lets a rebuilt binary update the script with QQ staying up.
-			if func() bool {
-				if l.log != nil {
-					l.log.Debugf("events: step=responding")
-				}
-				return svc.BridgeResponding(ctx)
-			}() {
-				if func() bool {
-					if l.log != nil {
-						l.log.Debugf("events: step=version")
-					}
-					return svc.BridgeVersion(ctx) != qq.BridgeVersion
-				}() {
-					installs++
-					if err := svc.InstallBridge(); err != nil {
-						consecutiveInstallFailures++
-						nextInstall = time.Now().Add(bridgeRetryDelay(consecutiveInstallFailures))
-						if l.log != nil {
-							l.log.Warnf("events: bridge refresh failed failures=%d next=%s: %v", consecutiveInstallFailures, nextInstall.Format(time.RFC3339), err)
-						}
-						continue
-					}
-					if l.log != nil {
-						l.log.Infof("events: bridge refreshed to v%d", qq.BridgeVersion)
-					}
-					// The new script starts with an empty login state, so the cached
-					// picture is stale the moment it loads.
-					l.InvalidateQR("bridge refreshed")
-				}
-				alive := svc.BridgeAlive(ctx)
-				if !alive {
-					// A just-installed bridge can race the first status request; one
-					// immediate retry separates a transient false negative from failure.
-					alive = svc.BridgeAlive(ctx)
-				}
-				if alive {
-					if releaser, ok := l.src.(proxySidecarReleaser); ok {
-						releaser.ProxySidecarReady()
-					}
-					consecutiveInstallFailures = 0
-					installed = true
-					if l.log != nil {
-						l.log.Infof("events: bridge already installed")
-					}
-				} else {
-					// The script is running; only QQ's message service is missing.
-					// Queueing another install here floods the njs queue and the
-					// repeated writes crash QQ, so this branch only waits.
-					consecutiveInstallFailures++
-					nextInstall = time.Now().Add(bridgeRetryDelay(consecutiveInstallFailures))
-					if l.log != nil {
-						if st, err := svc.ProbeStatus(ctx); err == nil {
-							l.log.Infof("events: %s bridge answers but listener not registered; failures=%d retry=%s status=%v", qq.ReasonNoListener, consecutiveInstallFailures, nextInstall.Format(time.RFC3339), st)
-						} else {
-							l.log.Infof("events: %s bridge answers but status probe failed; failures=%d retry=%s: %v", qq.ReasonNoListener, consecutiveInstallFailures, nextInstall.Format(time.RFC3339), err)
-						}
-					}
-					continue
-				}
-			} else {
-				// Keep enqueueing at the capped backoff. The native queue reclaims a
-				// stale pending slot only when a later request arrives.
-				installs++
-				// Cold start: the install rides the njs queue and may sit there for
-				// minutes until login completes. WaitForLogin cannot probe through
-				// the same queue (it would race the install), so the install itself
-				// waits with a long timeout that spans the login window.
-				if err := svc.InstallBridge(); err != nil {
-					consecutiveInstallFailures++
-					nextInstall = time.Now().Add(bridgeRetryDelay(consecutiveInstallFailures))
-					if l.log != nil {
-						l.log.Warnf("events: %s installing bridge script failed failures=%d retry=%s: %v", qq.ReasonBridgeNoAck, consecutiveInstallFailures, nextInstall.Format(time.RFC3339), err)
-					}
-					continue
-				}
-				// The script can run and still fail to register the listener: with
-				// early injection the client has no message service yet. Success is
-				// therefore what the probe says, not that the script replied.
-				alive := svc.BridgeAlive(ctx)
-				if !alive {
-					alive = svc.BridgeAlive(ctx)
-				}
-				if !alive {
-					consecutiveInstallFailures++
-					nextInstall = time.Now().Add(bridgeRetryDelay(consecutiveInstallFailures))
-					if l.log != nil {
-						if st, perr := svc.ProbeStatus(ctx); perr == nil {
-							l.log.Infof("events: %s script ran but listener registration failed; failures=%d retry=%s status=%v", qq.ReasonNoListener, consecutiveInstallFailures, nextInstall.Format(time.RFC3339), st)
-						} else {
-							l.log.Infof("events: %s script ran but status probe failed; failures=%d retry=%s: %v", qq.ReasonBridgeNoPort, consecutiveInstallFailures, nextInstall.Format(time.RFC3339), perr)
-						}
-					}
-					continue
-				}
-				consecutiveInstallFailures = 0
-				installed = true
-				if l.log != nil {
-					l.log.Infof("events: listener installed")
-				}
-			} // Direction of every event is decided by comparing the sender uid with
-			// this account's uid, and that comparison must not call into QQ. The
-			// cache is therefore primed once here, as soon as the bridge answers:
-			// without it a restart leaves the runtime blind to its own messages.
+		// The self uid cache is primed once, as soon as the goq pipe is up:
+		// every event direction test reads it without calling into QQ.
+		if !primed {
+			primed = true
 			l.primeSelfUID(svc, selfUIN)
 		}
 
-		// No per-tick self-uid lookup: each call waits on the JS channel and
-		// starves the pipe. The cache is primed once, when the bridge is ready.
-
-		// The file is the primary record now: the bridge appends every dispatch
-		// before its HTTP push, so the tail runs each round and message ids
-		// deduplicate the double delivery.
-		{
-			if tail == nil {
-				t, err := openInboxTail(qq.InboxPath)
-				if err != nil {
-					if l.log != nil {
-						l.log.Debugf("events: inbox: %v", err)
-					}
-					continue
-				}
-				tail = t
-				defer tail.close()
-			}
-			fromFile, err := tail.read()
-			if err != nil {
-				if l.log != nil {
-					l.log.Debugf("events: tail: %v", err)
-				}
-				continue
-			}
-			events = append(events, fromFile...)
-		}
 		if len(events) > 0 && l.log != nil {
 			l.log.Debugf("events: %d drained", len(events))
 			for _, e := range events {

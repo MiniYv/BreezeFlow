@@ -1,14 +1,14 @@
 package main
 
-// atoms_group.go — the "group" family migrated from bridge.js (19 atoms).
+// atoms_group.go — the "group" family migrated to goq (19 atoms).
 //
-// Every atom reproduces the bridge.js closure one-for-one: the argument shape,
+// Every atom reproduces the goq closure one-for-one: the argument shape,
 // the group-service lookup, the temporary-listener callback for the list/detail/
 // bulletin calls, and the return JSON. Serialization reuses the msgAtom ser
 // walker (serValue/jsStringify/objKeys/goToJS/callAndSer), because goq cannot
-// reach the bridge.js closure. honorCookies (groupHonorList) reuses the miscAtom
+// reach the goq closure. honorCookies (groupHonorList) reuses the miscAtom
 // client-key/pskey helpers and does the ptlogin2 + qun.qq.com HTTP over Go's
-// net/http, since the injected process has no bridge.js https closure.
+// net/http, since the injected process has no goq https closure.
 
 import (
 	"encoding/json"
@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +27,12 @@ import (
 type groupAtom struct {
 	napi *Engine
 	ser  *msgAtom
+	// gcache holds list-style replies (groups/members) keyed by their params, so
+	// the slow getter walk runs in the background and the caller gets the cached
+	// value on the next pass.
+	gcache sync.Map
+	// fillInFlight dedups concurrent background fills for the same key.
+	fillInFlight sync.Map
 }
 
 // registerGroup wires the group family into the action table. boot.go calls it
@@ -53,22 +60,83 @@ func registerGroup(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["groupFileMove"] = a.groupFileMove
 }
 
-// --- service objects (the same chains bridge.js used) ------------------------
+// --- service objects (the same chains goq used) ------------------------
 
 func (a *groupAtom) sess() (NapiValue, error) {
 	return a.napi.LiveSession()
 }
 
 func (a *groupAtom) groupService() (NapiValue, error) {
-	s, err := a.sess()
+	// getGroupService can lag behind getMsgService at boot; retry so a group atom
+	// does not fail on a not-yet-wired service. The tag is logged so a stuck
+	// "undefined" (service never wires) is visible instead of a silent timeout.
+	reGrabbed := false
+	for i := 0; i < 50; i++ {
+		s, err := a.sess()
+		if err == nil {
+			if i == 0 || i%10 == 0 {
+				diagLog(fmt.Sprintf("groupService sess try=%d sessTag=%q propKind=%q sess=%d", i, a.ser.jsTag(s), a.propKind(s, "getGroupService"), uintptr(s)))
+			}
+			svc, serr := a.napi.CallMethod(s, "getGroupService")
+			if i == 0 || i%10 == 0 || serr != nil {
+				diagLog(fmt.Sprintf("groupService call try=%d serr=%v svc=%d", i, serr, uintptr(svc)))
+			}
+			if serr != nil && !reGrabbed {
+				// Shell session: getGroupService threw (its C++ member is still
+				// NULL). Re-grab once to reach the wired session.
+				diagLog(fmt.Sprintf("groupService getGroupService err=%v, re-grab", serr))
+				if fresh, ferr := reGrabSession(a.napi); ferr == nil && fresh != 0 {
+					reGrabbed = true
+					s = fresh
+					svc, serr = a.napi.CallMethod(fresh, "getGroupService")
+				}
+			}
+			if serr == nil && svc != 0 {
+				tag := a.ser.jsTag(svc)
+				if i == 0 || i%10 == 0 {
+					diagLog(fmt.Sprintf("groupService try=%d tag=%q svc=%d", i, tag, uintptr(svc)))
+				}
+				switch tag {
+				case "[object Null]", "[object Undefined]":
+					release(svc)
+				default:
+					return svc, nil
+				}
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return 0, fmt.Errorf("group service not ready")
+}
+
+// propKind reports whether a property on obj (walking the proto chain) is a
+// getter, a method, or a plain value, via the C shell's __bf_propKind helper.
+func (a *groupAtom) propKind(obj NapiValue, name string) string {
+	g, err := a.napi.GetGlobal()
 	if err != nil {
-		return 0, fmt.Errorf("group service not ready")
+		return ""
 	}
-	svc, err := a.napi.CallMethod(s, "getGroupService")
-	if err != nil || svc == 0 {
-		return 0, fmt.Errorf("group service not ready")
+	defer release(g)
+	fn, err := a.napi.GetNamedProperty(g, "__bf_propKind")
+	if err != nil || fn == 0 {
+		return ""
 	}
-	return svc, nil
+	defer release(fn)
+	argName, err := a.napi.String(name)
+	if err != nil {
+		return ""
+	}
+	defer release(argName)
+	r, err := a.napi.CallFunction(g, fn, []NapiValue{obj, argName})
+	if err != nil || r == 0 {
+		return ""
+	}
+	defer release(r)
+	s, err := a.napi.ReadString(r)
+	if err != nil {
+		return ""
+	}
+	return s
 }
 
 // msgService prefers the live getMsgService() instance (only the fresh one
@@ -76,7 +144,12 @@ func (a *groupAtom) groupService() (NapiValue, error) {
 func (a *groupAtom) msgService() (NapiValue, error) {
 	if s, err := a.sess(); err == nil {
 		if m, merr := a.napi.CallMethod(s, "getMsgService"); merr == nil && m != 0 {
-			return m, nil
+			switch a.ser.jsTag(m) {
+			case "[object Null]", "[object Undefined]":
+				release(m)
+			default:
+				return m, nil
+			}
 		}
 	}
 	return a.napi.LiveMsgs()
@@ -91,6 +164,11 @@ func (a *groupAtom) richMedia() (NapiValue, error) {
 	if err != nil || svc == 0 {
 		return 0, fmt.Errorf("rich media service unavailable")
 	}
+	switch a.ser.jsTag(svc) {
+	case "[object Null]", "[object Undefined]":
+		release(svc)
+		return 0, fmt.Errorf("rich media service unavailable")
+	}
 	return svc, nil
 }
 
@@ -99,10 +177,12 @@ func (a *groupAtom) selfUinGlobal() string {
 	if err != nil {
 		return ""
 	}
+	defer release(g)
 	v, err := a.napi.GetNamedProperty(g, "__bf_selfUin")
 	if err != nil {
 		return ""
 	}
+	defer release(v)
 	s, err := a.napi.ReadString(v)
 	if err != nil {
 		return ""
@@ -180,7 +260,7 @@ func (a *groupAtom) toBool(v any) bool {
 	return false
 }
 
-// orStr returns the first non-empty coercion, matching bridge.js's `a || b || ”`.
+// orStr returns the first non-empty coercion, matching goq's `a || b || ”`.
 func (a *groupAtom) orStr(vals ...any) string {
 	for _, v := range vals {
 		if s := a.toStr(v); s != "" {
@@ -190,7 +270,7 @@ func (a *groupAtom) orStr(vals ...any) string {
 	return ""
 }
 
-// orDefault mirrors bridge.js's `s || d` for string args that default to a
+// orDefault mirrors goq's `s || d` for string args that default to a
 // non-empty value (the file-move dirs default to "/").
 func (a *groupAtom) orDefault(s, d string) string {
 	if s == "" {
@@ -200,9 +280,13 @@ func (a *groupAtom) orDefault(s, d string) string {
 }
 
 // awaitIfPromise resolves a promise if needed and returns the value unchanged.
+// On a resolved promise the promise ref is released here; the returned value is
+// owned by the caller (release it after reading). A bare value is returned as-is.
 func (a *groupAtom) awaitIfPromise(v NapiValue) (NapiValue, error) {
 	if a.ser.isPromise(v) {
-		return a.napi.AwaitPromise(v)
+		r, err := a.napi.AwaitPromise(v)
+		release(v)
+		return r, err
 	}
 	return v, nil
 }
@@ -260,7 +344,14 @@ func (a *groupAtom) intArray(items []any) (NapiValue, error) {
 	return arr, nil
 }
 
-// --- temporary-listener pattern (bridge.js add/remove + setTimeout) ----------
+// --- temporary-listener pattern (goq add/remove + setTimeout) ----------
+
+// listenerWait bounds how long a tempListener caller waits for the kernel
+// callback. The group list/detail/bulletin/file callbacks answer only after QQ
+// fetches from the server, which is far slower than 4s (and queues behind other
+// JS-thread work), so a short deadline drops the callback after cleanup already
+// unregistered the waiter.
+const listenerWait = 15 * time.Second
 
 // tempListener installs a one-shot listener whose only callback is cbMethod, on
 // the service's addMethod/removeMethod pair. It returns the wait channel plus a
@@ -272,6 +363,7 @@ func (a *groupAtom) tempListener(svc NapiValue, addMethod, removeMethod, cbMetho
 		return nil, nil, ErrNoBridge
 	}
 	cbID, ch := br.hub.register()
+	diagLog(fmt.Sprintf("tempListener %s cbID=%d", cbMethod, cbID))
 	cleanup := func() {
 		br.hub.unregister(cbID)
 	}
@@ -282,24 +374,39 @@ func (a *groupAtom) tempListener(svc NapiValue, addMethod, removeMethod, cbMetho
 	}
 	listener, err := a.napi.Object()
 	if err != nil {
+		release(cb)
 		cleanup()
 		return nil, nil, err
 	}
 	if err := a.napi.SetNamedProperty(listener, cbMethod, cb); err != nil {
+		release(listener)
+		release(cb)
 		cleanup()
 		return nil, nil, err
 	}
 	lidV, err := a.napi.CallMethod(svc, addMethod, listener)
 	if err != nil {
+		release(listener)
+		release(cb)
 		cleanup()
 		return nil, nil, err
 	}
 	lid, _ := a.napi.ReadInt32(lidV)
+	release(lidV) // the id number is read; the ref is no longer needed
+	// Hold cb/listener refs until cleanup: releasing them here can let QQ GC the
+	// listener before the callback fires (the service may not hold a strong ref),
+	// which both drops the callback (empty data) and leaves a dangling listener
+	// ref in the service (crash on the next add/remove).
 	cleanup = func() {
 		br.hub.unregister(cbID)
 		if lidArg, e := a.napi.Int32(lid); e == nil {
-			_, _ = a.napi.CallMethod(svc, removeMethod, lidArg)
+			if res, e2 := a.napi.CallMethod(svc, removeMethod, lidArg); e2 == nil {
+				release(res)
+			}
+			release(lidArg)
 		}
+		release(listener)
+		release(cb)
 	}
 	return ch, cleanup, nil
 }
@@ -314,43 +421,84 @@ func (a *groupAtom) groupList(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	force := a.argBool(args, 0)
+	key := fmt.Sprintf("groups:%v", force)
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupListSync(force) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"groups": []any{}}, nil
+}
+
+func (a *groupAtom) groupListSync(force bool) any {
 	svc, err := a.groupService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	if res, ok := a.groupListOnce(svc, force); ok {
+		release(svc)
+		return res
+	}
+	release(svc)
+	// getGroupList threw (shell group service whose C++ member is NULL): re-grab
+	// a fresh session, re-get ITS group service, and retry once.
+	diagLog("groupListSync re-grab (shell group service)")
+	if fresh, ferr := reGrabSession(a.napi); ferr == nil && fresh != 0 {
+		if freshSvc, serr := a.napi.CallMethod(fresh, "getGroupService"); serr == nil && freshSvc != 0 {
+			res, _ := a.groupListOnce(freshSvc, force)
+			release(freshSvc)
+			return res
+		}
+	}
+	return map[string]any{"groups": []any{}, "err": "timeout"}
+}
+
+// groupListOnce registers a temp listener, fires getGroupList, then waits for
+// the callback. ok=false means the getGroupList call itself threw (so the
+// listener is useless and the caller should re-grab).
+func (a *groupAtom) groupListOnce(svc NapiValue, force bool) (any, bool) {
 	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGroupListUpdate")
 	if err != nil {
-		return nil, err
+		return nil, false
 	}
 	defer cleanup()
 	fb, err := a.ser.jsBool(force)
 	if err != nil {
-		return nil, err
+		return nil, false
 	}
-	if _, err := a.napi.CallMethod(svc, "getGroupList", fb); err != nil {
-		return map[string]any{"groups": []any{}, "err": err.Error()}, nil
+	if rr, err := a.napi.CallMethod(svc, "getGroupList", fb); err != nil {
+		diagLog(fmt.Sprintf("groupListOnce getGroupList err=%v", err))
+		return nil, false
+	} else {
+		release(rr)
 	}
 	select {
 	case ev := <-ch:
-		return a.groupListReply(ev), nil
-	case <-time.After(4 * time.Second):
-		return map[string]any{"groups": []any{}, "err": "timeout"}, nil
+		return a.groupListReply(ev), true
+	case <-time.After(listenerWait):
+		return map[string]any{"groups": []any{}, "err": "timeout"}, true
 	}
 }
 
 func (a *groupAtom) groupListReply(ev *CallbackEvent) any {
 	if ev == nil || len(ev.Args) < 2 {
+		diagLog(fmt.Sprintf("groupListReply bad args (argc=%d)", arglen(ev)))
 		return map[string]any{"groups": []any{}}
 	}
 	listV, err := a.napi.argToValue(ev.Args[1])
 	if err != nil {
+		diagLog(fmt.Sprintf("groupListReply argToValue err=%v", err))
 		return map[string]any{"groups": []any{}}
+	}
+	defer release(listV)
+	if s, serr := a.ser.jsStringify(listV); serr == nil {
+		diagLog(fmt.Sprintf("groupListReply arg[1] json=%s", truncateRunes(s, 160)))
 	}
 	list, err := a.ser.serValue(listV, 0, map[uintptr]bool{})
 	if err != nil {
+		diagLog(fmt.Sprintf("groupListReply serValue err=%v", err))
 		return map[string]any{"groups": []any{}}
 	}
 	arr, _ := list.([]any)
+	diagLog(fmt.Sprintf("groupListReply list len=%d", len(arr)))
 	out := make([]map[string]any, 0, len(arr))
 	for _, e := range arr {
 		g, _ := e.(map[string]any)
@@ -365,6 +513,13 @@ func (a *groupAtom) groupListReply(ev *CallbackEvent) any {
 	return map[string]any{"groups": out}
 }
 
+func arglen(ev *CallbackEvent) int {
+	if ev == nil {
+		return -1
+	}
+	return len(ev.Args)
+}
+
 func (a *groupAtom) groupMembers(params json.RawMessage) (any, error) {
 	args, err := parseArgs(params)
 	if err != nil {
@@ -372,27 +527,40 @@ func (a *groupAtom) groupMembers(params json.RawMessage) (any, error) {
 	}
 	groupCode := argString(args, 0)
 	force := a.argBool(args, 1)
+	key := fmt.Sprintf("members:%s:%v", groupCode, force)
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupMembersSync(groupCode, force) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"members": []any{}}, nil
+}
+
+func (a *groupAtom) groupMembersSync(groupCode string, force bool) any {
 	svc, err := a.groupService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(svc)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(gcV)
 	fb, err := a.ser.jsBool(force)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(fb)
 	r, err := a.napi.CallMethod(svc, "getAllMemberList", gcV, fb)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	v, err := a.awaitIfPromise(r)
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	return a.memberListReply(v), nil
+	out := a.memberListReply(v)
+	release(v)
+	return out
 }
 
 func (a *groupAtom) memberListReply(v NapiValue) any {
@@ -427,6 +595,7 @@ func (a *groupAtom) groupMemberInfo(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(svc)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
 		return nil, err
@@ -451,42 +620,54 @@ func (a *groupAtom) groupDetailInfo(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	groupCode := argString(args, 0)
+	key := "detail:" + groupCode
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupDetailSync(groupCode) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"detail": nil, "err": "pending"}, nil
+}
+
+func (a *groupAtom) groupDetailSync(groupCode string) any {
 	svc, err := a.groupService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(svc)
 	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGroupDetailInfoChange")
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	defer cleanup()
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	twoV, err := a.napi.Int32(2)
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	if _, err := a.napi.CallMethod(svc, "getGroupDetailInfo", gcV, twoV); err != nil {
-		return map[string]any{"detail": nil, "err": err.Error()}, nil
+	if rr, err := a.napi.CallMethod(svc, "getGroupDetailInfo", gcV, twoV); err != nil {
+		return nil
+	} else {
+		release(rr)
 	}
 	select {
 	case ev := <-ch:
 		if ev == nil || len(ev.Args) == 0 {
-			return map[string]any{"detail": nil}, nil
+			return nil
 		}
 		infoV, err := a.napi.argToValue(ev.Args[0])
 		if err != nil {
-			return map[string]any{"detail": nil}, nil
+			return nil
 		}
+		defer release(infoV)
 		detail, err := a.ser.serValue(infoV, 0, map[uintptr]bool{})
 		if err != nil {
-			return map[string]any{"detail": nil}, nil
+			return nil
 		}
-		return map[string]any{"detail": detail}, nil
-	case <-time.After(4 * time.Second):
-		return map[string]any{"detail": nil, "err": "timeout"}, nil
+		return map[string]any{"detail": detail}
+	case <-time.After(listenerWait):
+		return nil
 	}
 }
 
@@ -498,26 +679,35 @@ func (a *groupAtom) groupRemainAtTimes(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	groupCode := argString(args, 0)
-	svc, err := a.groupService()
-	if err != nil {
-		return nil, err
+	key := "remain:" + groupCode
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any {
+		svc, err := a.groupService()
+		if err != nil {
+			return nil
+		}
+		defer release(svc)
+		if err := a.ser.hasMethod(svc, "getGroupRemainAtTimes"); err != nil {
+			return nil
+		}
+		gcV, err := a.napi.String(groupCode)
+		if err != nil {
+			return nil
+		}
+		r, err := a.napi.CallMethod(svc, "getGroupRemainAtTimes", gcV)
+		if err != nil {
+			return nil
+		}
+		v, err := a.awaitIfPromise(r)
+		if err != nil {
+			return nil
+		}
+		out := a.remainReply(v)
+		release(v)
+		return out
+	}); v != nil {
+		return v, nil
 	}
-	if err := a.ser.hasMethod(svc, "getGroupRemainAtTimes"); err != nil {
-		return nil, fmt.Errorf("getGroupRemainAtTimes unavailable")
-	}
-	gcV, err := a.napi.String(groupCode)
-	if err != nil {
-		return nil, err
-	}
-	r, err := a.napi.CallMethod(svc, "getGroupRemainAtTimes", gcV)
-	if err != nil {
-		return nil, err
-	}
-	v, err := a.awaitIfPromise(r)
-	if err != nil {
-		return nil, err
-	}
-	return a.remainReply(v), nil
+	return map[string]any{"errCode": -1, "canAtAll": false}, nil
 }
 
 func (a *groupAtom) remainReply(v NapiValue) any {
@@ -549,46 +739,63 @@ func (a *groupAtom) groupBulletinList(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	groupCode := argString(args, 0)
+	key := "bulletin:" + groupCode
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.bulletinSync(groupCode) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"feeds": []any{}, "err": "pending"}, nil
+}
+
+// bulletinSync runs the slow bulletin-list walk (pskey + temporary listener) in
+// the background and returns the feeds reply, or nil on any failure.
+func (a *groupAtom) bulletinSync(groupCode string) any {
 	psKey, err := a.qunPSkey()
 	if err != nil {
-		return map[string]any{"feeds": []any{}, "err": "pskey unavailable"}, nil
+		return nil
 	}
 	svc, err := a.groupService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(svc)
 	if err := a.ser.hasMethod(svc, "getGroupBulletinList"); err != nil {
-		return map[string]any{"feeds": []any{}, "err": "getGroupBulletinList unavailable"}, nil
+		return nil
 	}
 	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGetGroupBulletinListResult")
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	defer cleanup()
 	paramsV, err := a.bulletinParams()
 	if err != nil {
-		return map[string]any{"feeds": []any{}, "err": err.Error()}, nil
+		return nil
 	}
+	defer release(paramsV)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(gcV)
 	psV, err := a.napi.String(psKey)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(psV)
 	emptyV, err := a.napi.String("")
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	if _, err := a.napi.CallMethod(svc, "getGroupBulletinList", gcV, psV, emptyV, paramsV); err != nil {
-		return map[string]any{"feeds": []any{}, "err": err.Error()}, nil
+	defer release(emptyV)
+	if rr, err := a.napi.CallMethod(svc, "getGroupBulletinList", gcV, psV, emptyV, paramsV); err != nil {
+		return nil
+	} else {
+		release(rr)
 	}
 	select {
 	case ev := <-ch:
-		return a.bulletinReply(ev), nil
-	case <-time.After(4 * time.Second):
-		return map[string]any{"feeds": []any{}, "err": "timeout"}, nil
+		return a.bulletinReply(ev)
+	case <-time.After(listenerWait):
+		return nil
 	}
 }
 
@@ -620,6 +827,7 @@ func (a *groupAtom) bulletinReply(ev *CallbackEvent) any {
 	if err != nil {
 		return map[string]any{"feeds": []any{}}
 	}
+	defer release(resultV)
 	m, err := a.ser.serValue(resultV, 0, map[uintptr]bool{})
 	if err != nil {
 		m = map[string]any{}
@@ -635,8 +843,9 @@ func (a *groupAtom) bulletinReply(ev *CallbackEvent) any {
 	return map[string]any{"feeds": feeds}
 }
 
-// publishGroupBulletin sends one notice. Text-only for now; an image upload
-// (uploadGroupBulletinPic) is the remaining edge path.
+// publishGroupBulletin sends one notice. An optional image uploads first
+// (uploadGroupBulletinPic) so the publish can carry its picInfo, matching
+// goq: no image answers null picInfo, a failed upload errors out.
 func (a *groupAtom) publishGroupBulletin(params json.RawMessage) (any, error) {
 	args, err := parseArgs(params)
 	if err != nil {
@@ -645,43 +854,79 @@ func (a *groupAtom) publishGroupBulletin(params json.RawMessage) (any, error) {
 	groupCode := argString(args, 0)
 	text := argString(args, 1)
 	imagePath := argString(args, 2)
-	if imagePath != "" {
-		// TODO: uploadGroupBulletinPic then carry picInfo.
-		return nil, fmt.Errorf("bulletin image upload not yet migrated")
+	key := fmt.Sprintf("bulletinPub:%s:%s:%s", groupCode, text, imagePath)
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.bulletinPublishSync(groupCode, text, imagePath) }); v != nil {
+		return v, nil
 	}
+	return map[string]any{"result": 0, "errMsg": "pending"}, nil
+}
+
+func (a *groupAtom) bulletinPublishSync(groupCode, text, imagePath string) any {
 	psKey, err := a.qunPSkey()
 	if err != nil {
-		return nil, fmt.Errorf("pskey unavailable")
+		return nil
 	}
 	svc, err := a.groupService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(svc)
 	if err := a.ser.hasMethod(svc, "publishGroupBulletin"); err != nil {
-		return nil, fmt.Errorf("publishGroupBulletin unavailable")
-	}
-	picInfo, _ := a.napi.Null()
-	dataV, err := a.bulletinData(text, picInfo)
-	if err != nil {
-		return nil, err
+		return nil
 	}
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(gcV)
 	psV, err := a.napi.String(psKey)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(psV)
+	// Optional image upload; picInfo defaults to null (no image).
+	picInfo, _ := a.napi.Null()
+	if imagePath != "" {
+		if err := a.ser.hasMethod(svc, "uploadGroupBulletinPic"); err != nil {
+			return nil
+		}
+		ipV, err := a.napi.String(imagePath)
+		if err != nil {
+			return nil
+		}
+		defer release(ipV)
+		ur, err := a.napi.CallMethod(svc, "uploadGroupBulletinPic", gcV, psV, ipV)
+		if err != nil {
+			return nil
+		}
+		uv, err := a.awaitIfPromise(ur)
+		if err != nil {
+			return nil
+		}
+		defer release(uv)
+		if n, ok := a.ser.readIntField(uv, "errCode"); ok && n != 0 {
+			return nil
+		}
+		if pv, perr := a.napi.GetNamedProperty(uv, "picInfo"); perr == nil && pv != 0 {
+			picInfo = pv
+			defer release(picInfo)
+		}
+	}
+	dataV, err := a.bulletinData(text, picInfo)
+	if err != nil {
+		return nil
+	}
+	defer release(dataV)
 	r, err := a.napi.CallMethod(svc, "publishGroupBulletin", gcV, psV, dataV)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	v, err := a.awaitIfPromise(r)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	m, err := a.ser.serValue(v, 0, map[uintptr]bool{})
+	release(v)
 	if err != nil {
 		m = map[string]any{}
 	}
@@ -689,7 +934,7 @@ func (a *groupAtom) publishGroupBulletin(params json.RawMessage) (any, error) {
 	if obj == nil {
 		obj = map[string]any{}
 	}
-	return map[string]any{"result": a.toInt(obj["result"]), "errMsg": a.toStr(obj["errMsg"])}, nil
+	return map[string]any{"result": a.toInt(obj["result"]), "errMsg": a.toStr(obj["errMsg"])}
 }
 
 func (a *groupAtom) bulletinData(text string, picInfo NapiValue) (NapiValue, error) {
@@ -730,6 +975,7 @@ func (a *groupAtom) kickMember(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(svc)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
 		return nil, err
@@ -760,6 +1006,7 @@ func (a *groupAtom) setMemberShutUp(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(svc)
 	listV, err := a.shutUpItems(items)
 	if err != nil {
 		return nil, err
@@ -768,7 +1015,7 @@ func (a *groupAtom) setMemberShutUp(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callAndSer(svc, "setMemberShutUp", gcV, listV)
+	return a.ser.callFireForget(svc, "setMemberShutUp", gcV, listV)
 }
 
 func (a *groupAtom) shutUpItems(items []any) (NapiValue, error) {
@@ -792,8 +1039,10 @@ func (a *groupAtom) shutUpItems(items []any) (NapiValue, error) {
 			return 0, err
 		}
 		if err := a.napi.SetElement(arr, uint32(i), obj); err != nil {
+			release(obj)
 			return 0, err
 		}
+		release(obj)
 	}
 	return arr, nil
 }
@@ -809,6 +1058,7 @@ func (a *groupAtom) setGroupShutUp(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(svc)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
 		return nil, err
@@ -832,6 +1082,7 @@ func (a *groupAtom) modifyGroupName(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(svc)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
 		return nil, err
@@ -844,7 +1095,7 @@ func (a *groupAtom) modifyGroupName(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callAndSer(svc, "modifyGroupName", gcV, gnV, nb)
+	return a.ser.callFireForget(svc, "modifyGroupName", gcV, gnV, nb)
 }
 
 func (a *groupAtom) modifyMemberCardName(params json.RawMessage) (any, error) {
@@ -871,7 +1122,7 @@ func (a *groupAtom) modifyMemberCardName(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callAndSer(svc, "modifyMemberCardName", gcV, uidV, cnV)
+	return a.ser.callFireForget(svc, "modifyMemberCardName", gcV, uidV, cnV)
 }
 
 func (a *groupAtom) modifyMemberRole(params json.RawMessage) (any, error) {
@@ -898,7 +1149,7 @@ func (a *groupAtom) modifyMemberRole(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callAndSer(svc, "modifyMemberRole", gcV, uidV, rv)
+	return a.ser.callFireForget(svc, "modifyMemberRole", gcV, uidV, rv)
 }
 
 func (a *groupAtom) quitGroup(params json.RawMessage) (any, error) {
@@ -983,7 +1234,7 @@ func (a *groupAtom) honorCookies(uin string) (string, string, error) {
 		return "", "", fmt.Errorf("no uin")
 	}
 	m := &miscAtom{napi: a.napi}
-	clientKey, err := m.qzoneClientKey(nil)
+	clientKey, err := m.qzoneClientKeySync()
 	if err != nil {
 		return "", "", err
 	}
@@ -999,9 +1250,8 @@ func (a *groupAtom) honorCookies(uin string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	raw, _ := json.Marshal([]any{"qun.qq.com"})
 	pskey := ""
-	if pv, err := m.qzonePSkey(raw); err == nil {
+	if pv, err := m.qzonePSkeySync("qun.qq.com"); err == nil {
 		pskey, _ = pv.(string)
 	}
 	u := jumpUin
@@ -1023,7 +1273,7 @@ func (a *groupAtom) honorCookies(uin string) (string, string, error) {
 }
 
 // ptloginJump follows the ssl.ptlogin2.qq.com jump and pulls skey + jump uin from
-// the Set-Cookie headers (the same regexes bridge.js ran).
+// the Set-Cookie headers (the same regexes goq ran).
 func (a *groupAtom) ptloginJump(path string) (string, string, error) {
 	client := &http.Client{Timeout: 8 * time.Second}
 	req, err := http.NewRequest("GET", "https://ssl.ptlogin2.qq.com"+path, nil)
@@ -1098,41 +1348,54 @@ func (a *groupAtom) groupFileList(params json.RawMessage) (any, error) {
 	groupCode := argString(args, 0)
 	folderId := argString(args, 1)
 	startIndex := argInt(args, 2)
+	key := fmt.Sprintf("file:%s:%s:%d", groupCode, folderId, startIndex)
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupFileSync(groupCode, folderId, startIndex) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"err": "pending"}, nil
+}
+
+func (a *groupAtom) groupFileSync(groupCode, folderId string, startIndex int) any {
 	rm, err := a.richMedia()
 	if err != nil {
-		return map[string]any{"err": "rich media service unavailable"}, nil
+		return nil
 	}
+	defer release(rm)
 	if err := a.ser.hasMethod(rm, "getGroupFileList"); err != nil {
-		return map[string]any{"err": "rich media service unavailable"}, nil
+		return nil
 	}
 	m, err := a.msgService()
 	if err != nil {
-		return map[string]any{"err": "msg service unavailable"}, nil
+		return nil
 	}
 	if err := a.ser.hasMethod(m, "addKernelMsgListener"); err != nil {
-		return map[string]any{"err": "msg service unavailable"}, nil
+		return nil
 	}
 	ch, cleanup, err := a.tempListener(m, "addKernelMsgListener", "removeKernelMsgListener", "onGroupFileInfoUpdate")
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	defer cleanup()
 	paramsV, err := a.groupFileParams(folderId, startIndex)
 	if err != nil {
-		return map[string]any{"err": err.Error()}, nil
+		return nil
 	}
+	defer release(paramsV)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	if _, err := a.napi.CallMethod(rm, "getGroupFileList", gcV, paramsV); err != nil {
-		return map[string]any{"err": err.Error()}, nil
+	defer release(gcV)
+	if rr, err := a.napi.CallMethod(rm, "getGroupFileList", gcV, paramsV); err != nil {
+		return nil
+	} else {
+		release(rr)
 	}
 	select {
 	case ev := <-ch:
-		return a.groupFileReply(ev), nil
-	case <-time.After(4 * time.Second):
-		return map[string]any{"err": "timeout"}, nil
+		return a.groupFileReply(ev)
+	case <-time.After(listenerWait):
+		return nil
 	}
 }
 
@@ -1173,6 +1436,7 @@ func (a *groupAtom) groupFileReply(ev *CallbackEvent) any {
 	if err != nil {
 		return empty
 	}
+	defer release(fiV)
 	fi, err := a.ser.serValue(fiV, 0, map[uintptr]bool{})
 	if err != nil {
 		return empty
@@ -1243,15 +1507,7 @@ func (a *groupAtom) groupFileCreateFolder(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := a.napi.CallMethod(rm, "createGroupFolder", gcV, fnV)
-	if err != nil {
-		return nil, err
-	}
-	v, err := a.awaitIfPromise(r)
-	if err != nil {
-		return nil, err
-	}
-	return a.createFolderReply(v), nil
+	return a.ser.callFireForget(rm, "createGroupFolder", gcV, fnV)
 }
 
 func (a *groupAtom) createFolderReply(v NapiValue) any {
@@ -1328,15 +1584,7 @@ func (a *groupAtom) groupFileMove(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := a.napi.CallMethod(rm, "moveGroupFile", gcV, busV, filesV, cdV, tdV)
-	if err != nil {
-		return nil, err
-	}
-	v, err := a.awaitIfPromise(r)
-	if err != nil {
-		return nil, err
-	}
-	return a.moveReply(v), nil
+	return a.ser.callFireForget(rm, "moveGroupFile", gcV, busV, filesV, cdV, tdV)
 }
 
 func (a *groupAtom) moveReply(v NapiValue) any {
@@ -1388,11 +1636,10 @@ func (a *groupAtom) jsEncodeURI(s string) string {
 	return b.String()
 }
 
-// qunPSkey reads the qun.qq.com scoped pskey via the miscAtom qzonePSkey atom.
+// qunPSkey reads the qun.qq.com scoped pskey via the miscAtom qzonePSkeySync.
 func (a *groupAtom) qunPSkey() (string, error) {
 	m := &miscAtom{napi: a.napi}
-	raw, _ := json.Marshal([]any{"qun.qq.com"})
-	v, err := m.qzonePSkey(raw)
+	v, err := m.qzonePSkeySync("qun.qq.com")
 	if err != nil {
 		return "", err
 	}

@@ -1,12 +1,12 @@
 package main
 
-// atoms_msg.go — the message + forward atom family, migrated from bridge.js.
+// atoms_msg.go — the message + forward atom family, migrated to goq.
 //
-// Each atom reproduces the corresponding bridge.js closure one-for-one: the
+// Each atom reproduces the corresponding goq closure one-for-one: the
 // argument shape, the peer/element construction, the Map conversion, the SSO
 // protobuf encoding and the return JSON. The only real difference is that the
 // cycle-safe ser() lives here in Go (serValue), because goq cannot reach the
-// bridge.js closure.
+// goq closure.
 
 import (
 	"encoding/base64"
@@ -14,11 +14,18 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // msgAtom carries the deps every message atom needs.
 type msgAtom struct {
 	napi *Engine
+	// mcache holds recentMsgs replies keyed by peer+n, filled in the background
+	// so the slow getter walk never blocks the caller.
+	mcache sync.Map
+	// fillInFlight dedups concurrent background fills for the same key.
+	fillInFlight sync.Map
 }
 
 // registerMsg wires the message + forward atoms into the action table. It is a
@@ -44,7 +51,7 @@ func registerMsg(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 
 // parseArgs decodes the positional-argument array obrtd sends for one atom.
 // obrtd marshals c.args (a []any) as the command params, so every atom sees a
-// JSON array, one slot per bridge.js parameter.
+// JSON array, one slot per goq parameter.
 func parseArgs(params json.RawMessage) ([]any, error) {
 	if len(params) == 0 || string(params) == "null" {
 		return nil, nil
@@ -132,6 +139,7 @@ func (a *msgAtom) peer(chatType int, peerUID string) (NapiValue, error) {
 	if err := a.napi.SetNamedProperty(obj, "chatType", ct); err != nil {
 		return 0, err
 	}
+	release(ct)
 	uid, err := a.napi.String(peerUID)
 	if err != nil {
 		return 0, err
@@ -139,6 +147,7 @@ func (a *msgAtom) peer(chatType int, peerUID string) (NapiValue, error) {
 	if err := a.napi.SetNamedProperty(obj, "peerUid", uid); err != nil {
 		return 0, err
 	}
+	release(uid)
 	gid, err := a.napi.String("")
 	if err != nil {
 		return 0, err
@@ -146,14 +155,20 @@ func (a *msgAtom) peer(chatType int, peerUID string) (NapiValue, error) {
 	if err := a.napi.SetNamedProperty(obj, "guildId", gid); err != nil {
 		return 0, err
 	}
+	release(gid)
 	return obj, nil
 }
 
 // hasMethod checks a method exists and is callable, giving the same error text
-// bridge.js threw before a guarded call.
+// goq threw before a guarded call.
 func (a *msgAtom) hasMethod(obj NapiValue, name string) error {
 	fn, err := a.napi.GetNamedProperty(obj, name)
-	if err != nil || !a.isFunction(fn) {
+	if err != nil {
+		return fmt.Errorf("%s unavailable", name)
+	}
+	ok := a.isFunction(fn)
+	release(fn)
+	if !ok {
 		return fmt.Errorf("%s unavailable", name)
 	}
 	return nil
@@ -193,11 +208,20 @@ func (a *msgAtom) goToJS(v any) (NapiValue, error) {
 				return 0, err
 			}
 			if err := a.napi.SetElement(arr, uint32(i), jv); err != nil {
+				release(jv)
 				return 0, err
 			}
+			release(jv)
 		}
 		return arr, nil
 	case []string:
+		// Fast path: one JS-side JSON.parse builds the whole array instead of
+		// 2 bridge calls per element (create_string + set_element).
+		if b, err := json.Marshal(x); err == nil {
+			if arr, ferr := a.fromJSON(string(b)); ferr == nil && arr != 0 {
+				return arr, nil
+			}
+		}
 		arr, err := a.napi.Array(len(x))
 		if err != nil {
 			return 0, err
@@ -208,8 +232,10 @@ func (a *msgAtom) goToJS(v any) (NapiValue, error) {
 				return 0, err
 			}
 			if err := a.napi.SetElement(arr, uint32(i), jv); err != nil {
+				release(jv)
 				return 0, err
 			}
+			release(jv)
 		}
 		return arr, nil
 	case map[string]any:
@@ -223,13 +249,44 @@ func (a *msgAtom) goToJS(v any) (NapiValue, error) {
 				return 0, err
 			}
 			if err := a.napi.SetNamedProperty(obj, k, jv); err != nil {
+				release(jv)
 				return 0, err
 			}
+			release(jv)
 		}
 		return obj, nil
 	default:
 		return 0, fmt.Errorf("goToJS: unsupported type %T", v)
 	}
+}
+
+// fromJSONFns caches the __bf_fromJSON global fn (long-lived, never released).
+var fromJSONFns sync.Map
+
+// fromJSON runs the C shell's __bf_fromJSON (JSON.parse) once to build a JS
+// value from its JSON text, avoiding one bridge call per element. The global fn
+// is cached so a call costs only String + CallFunction, not a fresh global walk.
+func (a *msgAtom) fromJSON(s string) (NapiValue, error) {
+	fn, ok := fromJSONFns.Load("__bf_fromJSON")
+	if !ok || fn == nil {
+		g, err := a.napi.GetGlobal()
+		if err != nil {
+			return 0, err
+		}
+		f, err := a.napi.GetNamedProperty(g, "__bf_fromJSON")
+		release(g)
+		if err != nil || f == 0 {
+			return 0, fmt.Errorf("__bf_fromJSON missing")
+		}
+		fromJSONFns.Store("__bf_fromJSON", f)
+		fn = f
+	}
+	arg, err := a.napi.String(s)
+	if err != nil {
+		return 0, err
+	}
+	defer release(arg)
+	return a.napi.CallFunction(fn.(NapiValue), fn.(NapiValue), []NapiValue{arg})
 }
 
 // jsBool builds a boolean through the Boolean constructor: the VTable has no
@@ -239,10 +296,12 @@ func (a *msgAtom) jsBool(b bool) (NapiValue, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer release(g)
 	boolCtor, err := a.napi.GetNamedProperty(g, "Boolean")
 	if err != nil {
 		return 0, err
 	}
+	defer release(boolCtor)
 	var arg NapiValue
 	if b {
 		arg, err = a.napi.Int32(1)
@@ -252,6 +311,7 @@ func (a *msgAtom) jsBool(b bool) (NapiValue, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer release(arg)
 	return a.napi.CallFunction(g, boolCtor, []NapiValue{arg})
 }
 
@@ -262,6 +322,7 @@ func (a *msgAtom) setStr(obj NapiValue, k, v string) error {
 	if err != nil {
 		return err
 	}
+	defer release(jv)
 	return a.napi.SetNamedProperty(obj, k, jv)
 }
 
@@ -270,6 +331,7 @@ func (a *msgAtom) setInt(obj NapiValue, k string, v int) error {
 	if err != nil {
 		return err
 	}
+	defer release(jv)
 	return a.napi.SetNamedProperty(obj, k, jv)
 }
 
@@ -278,36 +340,53 @@ func (a *msgAtom) setBool(obj NapiValue, k string, v bool) error {
 	if err != nil {
 		return err
 	}
+	defer release(jv)
 	return a.napi.SetNamedProperty(obj, k, jv)
 }
 
 // --- type probes + cycle-safe serialization ---------------------------------
 
+// toStringFns caches Object.prototype.toString (long-lived, never released).
+var toStringFns sync.Map
+
 // jsTag returns Object.prototype.toString.call(v), the cheapest type discriminator
-// reachable through the bridge (there is no typeof/instanceof primitive).
+// reachable through the bridge (there is no typeof/instanceof primitive). The
+// Object/prototype/toString chain is a global constant, so it is cached: a call
+// then costs only CallFunction + ReadString, not the 3-property walk.
 func (a *msgAtom) jsTag(v NapiValue) string {
-	g, err := a.napi.GetGlobal()
-	if err != nil {
-		return ""
-	}
-	objCtor, err := a.napi.GetNamedProperty(g, "Object")
-	if err != nil {
-		return ""
-	}
-	proto, err := a.napi.GetNamedProperty(objCtor, "prototype")
-	if err != nil {
-		return ""
-	}
-	toStr, err := a.napi.GetNamedProperty(proto, "toString")
-	if err != nil {
-		return ""
+	fn, ok := toStringFns.Load("toString")
+	if !ok || fn == nil {
+		g, err := a.napi.GetGlobal()
+		if err != nil {
+			return ""
+		}
+		objCtor, err := a.napi.GetNamedProperty(g, "Object")
+		if err != nil {
+			release(g)
+			return ""
+		}
+		proto, err := a.napi.GetNamedProperty(objCtor, "prototype")
+		release(objCtor)
+		if err != nil {
+			release(g)
+			return ""
+		}
+		toStr, err := a.napi.GetNamedProperty(proto, "toString")
+		release(proto)
+		release(g)
+		if err != nil || toStr == 0 {
+			return ""
+		}
+		toStringFns.Store("toString", toStr)
+		fn = toStr
 	}
 	// Object.prototype.toString reads this, not the argument: call it with v as
 	// receiver and no arguments (toString.call(v)).
-	r, err := a.napi.CallFunction(v, toStr, nil)
+	r, err := a.napi.CallFunction(v, fn.(NapiValue), nil)
 	if err != nil {
 		return ""
 	}
+	defer release(r)
 	s, err := a.napi.ReadString(r)
 	if err != nil {
 		return ""
@@ -319,13 +398,15 @@ func (a *msgAtom) isFunction(v NapiValue) bool {
 	return a.jsTag(v) == "[object Function]"
 }
 
-// isPromise mirrors bridge.js's "r && typeof r.then === 'function'" branch.
+// isPromise mirrors goq's "r && typeof r.then === 'function'" branch.
 func (a *msgAtom) isPromise(v NapiValue) bool {
 	then, err := a.napi.GetNamedProperty(v, "then")
 	if err != nil {
 		return false
 	}
-	return a.isFunction(then)
+	ok := a.isFunction(then)
+	release(then)
+	return ok
 }
 
 // jsStringify runs JSON.stringify through the bridge. It is only safe for values
@@ -336,32 +417,58 @@ func (a *msgAtom) jsStringify(v NapiValue) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer release(g)
+	// Prefer the C shell's __bf_ser (JSON.stringify + depth/cycle guard): one JS
+	// round trip serializes the whole graph, instead of one bridge call per field.
+	if ser, err := a.napi.GetNamedProperty(g, "__bf_ser"); err == nil && ser != 0 {
+		if r, cerr := a.napi.CallFunction(ser, ser, []NapiValue{v}); cerr == nil && r != 0 {
+			s, rerr := a.napi.ReadString(r)
+			release(r)
+			release(ser)
+			if rerr == nil {
+				return s, nil
+			}
+		} else {
+			release(ser)
+		}
+	}
 	jsonObj, err := a.napi.GetNamedProperty(g, "JSON")
 	if err != nil {
 		return "", err
 	}
+	defer release(jsonObj)
 	stringify, err := a.napi.GetNamedProperty(jsonObj, "stringify")
 	if err != nil {
 		return "", err
 	}
+	defer release(stringify)
 	r, err := a.napi.CallFunction(jsonObj, stringify, []NapiValue{v})
 	if err != nil {
 		return "", err
 	}
+	defer release(r)
 	return a.napi.ReadString(r)
 }
 
-// serValue reproduces bridge.js's ser(): a walk capped at depth 6, 200 array
+// serValue reproduces goq's ser(): a walk capped at depth 6, 200 array
 // items and 96 object keys. It cannot compare native handles for identity (no
 // napi_strict_equals), so a true cycle is stopped by the depth cap ("[deep]")
 // instead of the "[cycle]" marker; the fields the runtime reads are all shallow,
 // so the cap is enough.
 func (a *msgAtom) serValue(v NapiValue, depth int, seen map[uintptr]bool) (any, error) {
-	if depth > 6 {
-		return "[deep]", nil
-	}
 	if v == 0 {
 		return nil, nil
+	}
+	// Fast path: one JS-side serialization (__bf_ser) round trips the whole
+	// graph instead of walking it field-by-field through the bridge.
+	if s, err := a.jsStringify(v); err == nil && s != "" && s != "{}" && s != "[]" {
+		var out any
+		if json.Unmarshal([]byte(s), &out) == nil {
+			return out, nil
+		}
+	}
+	if depth > 6 {
+		return "[deep]", nil
 	}
 	switch a.jsTag(v) {
 	case "[object String]":
@@ -403,6 +510,7 @@ func (a *msgAtom) serArray(v NapiValue, depth int, seen map[uintptr]bool) (any, 
 		return []any{}, nil
 	}
 	n, err := a.napi.ReadInt32(lv)
+	release(lv)
 	if err != nil || n < 0 {
 		return []any{}, nil
 	}
@@ -416,6 +524,7 @@ func (a *msgAtom) serArray(v NapiValue, depth int, seen map[uintptr]bool) (any, 
 			continue
 		}
 		ev, err := a.serValue(el, depth+1, seen)
+		release(el)
 		if err != nil {
 			continue
 		}
@@ -448,9 +557,11 @@ func (a *msgAtom) serObject(v NapiValue, depth int, seen map[uintptr]bool) (any,
 			continue
 		}
 		if a.isFunction(pv) {
+			release(pv)
 			continue
 		}
 		val, err := a.serValue(pv, depth+1, seen)
+		release(pv)
 		if err != nil {
 			continue
 		}
@@ -459,7 +570,7 @@ func (a *msgAtom) serObject(v NapiValue, depth int, seen map[uintptr]bool) (any,
 	return out, nil
 }
 
-// objKeys lists an object's own property names the way bridge.js's ser() did
+// objKeys lists an object's own property names the way goq's ser() did
 // (Object.getOwnPropertyNames). The keys array is read by JSON.stringifying it:
 // there is no GetElement primitive, and string keys stringify losslessly.
 func (a *msgAtom) objKeys(v NapiValue) ([]string, error) {
@@ -467,18 +578,22 @@ func (a *msgAtom) objKeys(v NapiValue) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(g)
 	objCtor, err := a.napi.GetNamedProperty(g, "Object")
 	if err != nil {
 		return nil, err
 	}
+	defer release(objCtor)
 	getNames, err := a.napi.GetNamedProperty(objCtor, "getOwnPropertyNames")
 	if err != nil {
 		return nil, err
 	}
+	defer release(getNames)
 	keysArr, err := a.napi.CallFunction(objCtor, getNames, []NapiValue{v})
 	if err != nil {
 		return nil, err
 	}
+	defer release(keysArr)
 	js, err := a.jsStringify(keysArr)
 	if err != nil {
 		return nil, err
@@ -491,26 +606,87 @@ func (a *msgAtom) objKeys(v NapiValue) ([]string, error) {
 }
 
 // callAndSer invokes one msgservice method and serializes its result the way
-// bridge.js's ser() did: an awaited promise for async calls, a plain value
-// otherwise.
+// goq's ser() did: an awaited promise for async calls, a plain value
+// otherwise. Both the method result r and the awaited value v are pinned refs
+// that are released once read.
 func (a *msgAtom) callAndSer(obj NapiValue, method string, argv ...NapiValue) (any, error) {
 	r, err := a.napi.CallMethod(obj, method, argv...)
+	for _, v := range argv {
+		release(v)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if a.isPromise(r) {
 		v, err := a.napi.AwaitPromise(r)
+		release(r)
 		if err != nil {
 			return nil, err
 		}
-		return a.serValue(v, 0, map[uintptr]bool{})
+		out, serr := a.serValue(v, 0, map[uintptr]bool{})
+		release(v)
+		return out, serr
 	}
-	return a.serValue(r, 0, map[uintptr]bool{})
+	out, serr := a.serValue(r, 0, map[uintptr]bool{})
+	release(r)
+	return out, serr
+}
+
+// callFireForget fires a native mutation without awaiting its promise: the slow
+// native op (a media send, a poke, a like) would otherwise hold the bridge for
+// tens of seconds. The real result arrives through a listener event; answer an
+// accepted placeholder so the request path returns immediately.
+func (a *msgAtom) callFireForget(obj NapiValue, method string, argv ...NapiValue) (any, error) {
+	r, err := a.napi.CallMethod(obj, method, argv...)
+	for _, v := range argv {
+		release(v)
+	}
+	if err != nil {
+		return nil, err
+	}
+	release(r)
+	return map[string]any{"result": 0, "accepted": true}, nil
 }
 
 // --- element construction ---------------------------------------------------
 
-// sendElement builds one native message element. The only bridge.js transform is
+// asyncCache serves a value through the cache + background-fill pattern shared by
+// the slow read atoms: a cache hit returns immediately, a miss starts one deduped
+// background fill and then waits for it (polling the cache up to asyncCacheWait)
+// so the first caller gets the value instead of a placeholder. The fill stores
+// the first non-nil result. fillSem bounds concurrent fills. The wait must cover
+// the tempListener-based fills whose callback arrives only after QQ's server
+// fetch (group list/detail/bulletin/file), which exceeds the old 6s bound.
+const asyncCacheWait = 15 * time.Second
+
+func asyncCache(cache, inflight *sync.Map, key string, fill func() any) any {
+	if v, ok := cache.Load(key); ok {
+		return v
+	}
+	if _, loaded := inflight.LoadOrStore(key, true); !loaded {
+		go func() {
+			fillSem <- struct{}{}
+			defer func() { <-fillSem }()
+			defer inflight.Delete(key)
+			if v := fill(); v != nil {
+				cache.Store(key, v)
+			}
+		}()
+	}
+	// Wait for the fill instead of answering a placeholder: poll the cache until
+	// the deadline, so a call that arrives just after the fill completes returns
+	// the real value. A fill slower than the deadline still answers nil.
+	deadline := time.Now().Add(asyncCacheWait)
+	for time.Now().Before(deadline) {
+		if v, ok := cache.Load(key); ok {
+			return v
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil
+}
+
+// sendElement builds one native message element. The only goq transform is
 // the video thumbPath: a plain object must become a real Map, because the native
 // sendMsg checks instanceof Map and rejects a plain object.
 func (a *msgAtom) sendElement(el map[string]any) (NapiValue, error) {
@@ -531,8 +707,10 @@ func (a *msgAtom) sendElement(el map[string]any) (NapiValue, error) {
 		return 0, err
 	}
 	if err := a.napi.SetNamedProperty(obj, "videoElement", videoObj); err != nil {
+		release(videoObj)
 		return 0, err
 	}
+	release(videoObj)
 	return obj, nil
 }
 
@@ -554,17 +732,23 @@ func (a *msgAtom) videoElementWithMapThumb(ve, thumb map[string]any) (NapiValue,
 		entries = append(entries, [2]NapiValue{key, jv})
 	}
 	m, err := a.napi.MakeMap(entries)
+	for _, e := range entries {
+		release(e[0])
+		release(e[1])
+	}
 	if err != nil {
 		return 0, err
 	}
 	if err := a.napi.SetNamedProperty(videoObj, "thumbPath", m); err != nil {
+		release(m)
 		return 0, err
 	}
+	release(m)
 	return videoObj, nil
 }
 
 // mapArg turns the 5th multiForwardMsgWithComment argument into a real Map,
-// matching bridge.js's "instanceof Map ? keep : wrap the object's keys".
+// matching goq's "instanceof Map ? keep : wrap the object's keys".
 func (a *msgAtom) mapArg(v any) (NapiValue, error) {
 	m, ok := v.(map[string]any)
 	if !ok {
@@ -639,27 +823,33 @@ func (a *msgAtom) bufferFrom(bytes []byte) (NapiValue, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer release(arr)
 	for i, b := range bytes {
 		iv, err := a.napi.Int32(int32(b))
 		if err != nil {
 			return 0, err
 		}
 		if err := a.napi.SetElement(arr, uint32(i), iv); err != nil {
+			release(iv)
 			return 0, err
 		}
+		release(iv)
 	}
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return 0, err
 	}
+	defer release(g)
 	bufCtor, err := a.napi.GetNamedProperty(g, "Buffer")
 	if err != nil {
 		return 0, err
 	}
+	defer release(bufCtor)
 	fromFn, err := a.napi.GetNamedProperty(bufCtor, "from")
 	if err != nil {
 		return 0, err
 	}
+	defer release(fromFn)
 	return a.napi.CallFunction(bufCtor, fromFn, []NapiValue{arr})
 }
 
@@ -671,26 +861,32 @@ func (a *msgAtom) bufferBytes(v NapiValue) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
+	defer release(g)
 	bufCtor, err := a.napi.GetNamedProperty(g, "Buffer")
 	if err != nil {
 		return nil, false
 	}
+	defer release(bufCtor)
 	fromFn, err := a.napi.GetNamedProperty(bufCtor, "from")
 	if err != nil {
 		return nil, false
 	}
+	defer release(fromFn)
 	nb, err := a.napi.CallFunction(bufCtor, fromFn, []NapiValue{v})
 	if err != nil {
 		return nil, false
 	}
+	defer release(nb)
 	b64v, err := a.napi.String("base64")
 	if err != nil {
 		return nil, false
 	}
+	defer release(b64v)
 	s, err := a.napi.CallMethod(nb, "toString", b64v)
 	if err != nil {
 		return nil, false
 	}
+	defer release(s)
 	b64, err := a.napi.ReadString(s)
 	if err != nil {
 		return nil, false
@@ -703,7 +899,7 @@ func (a *msgAtom) bufferBytes(v NapiValue) ([]byte, bool) {
 }
 
 // respBytes reads the SSO response payload from whichever field the build put it
-// in, the same field order bridge.js tried.
+// in, the same field order goq tried.
 func (a *msgAtom) respBytes(v NapiValue) ([]byte, bool) {
 	for _, name := range []string{"respBuf", "resp", "data", "pbContent", "responseData"} {
 		pv, err := a.napi.GetNamedProperty(v, name)
@@ -712,9 +908,12 @@ func (a *msgAtom) respBytes(v NapiValue) ([]byte, bool) {
 		}
 		tag := a.jsTag(pv)
 		if tag == "[object Null]" || tag == "[object Undefined]" {
+			release(pv)
 			continue
 		}
-		if raw, ok := a.bufferBytes(pv); ok {
+		raw, ok := a.bufferBytes(pv)
+		release(pv)
+		if ok {
 			return raw, true
 		}
 	}
@@ -865,6 +1064,7 @@ func (a *msgAtom) readIntField(obj NapiValue, name string) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
+	defer release(pv)
 	n, err := a.napi.ReadInt32(pv)
 	if err != nil {
 		return 0, false
@@ -877,6 +1077,7 @@ func (a *msgAtom) readStringField(obj NapiValue, name string) string {
 	if err != nil {
 		return ""
 	}
+	defer release(pv)
 	s, err := a.napi.ReadString(pv)
 	if err != nil {
 		return ""
@@ -896,14 +1097,19 @@ func (a *msgAtom) sendMsg(params json.RawMessage) (any, error) {
 	chatType := argInt(args, 0)
 	peerUID := argString(args, 1)
 	elements := argArray(args, 2)
+	tm := time.Now()
 	m, err := a.msgs()
+	diagLog(fmt.Sprintf("sendMsg msgs() cost=%dms m=%d err=%v", time.Since(tm).Milliseconds(), uintptr(m), err))
 	if err != nil {
 		return nil, err
 	}
+	t0 := time.Now()
 	native, err := a.napi.Array(len(elements))
+	diagLog(fmt.Sprintf("sendMsg Array cost=%dms", time.Since(t0).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
+	tel := time.Now()
 	for i, raw := range elements {
 		var jv NapiValue
 		if el, ok := raw.(map[string]any); ok {
@@ -918,19 +1124,54 @@ func (a *msgAtom) sendMsg(params json.RawMessage) (any, error) {
 			return nil, err
 		}
 	}
+	diagLog(fmt.Sprintf("sendMsg elements cost=%dms n=%d", time.Since(tel).Milliseconds(), len(elements)))
+	tp := time.Now()
 	peer, err := a.peer(chatType, peerUID)
+	diagLog(fmt.Sprintf("sendMsg peer cost=%dms", time.Since(tp).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
+	tz := time.Now()
 	zero, err := a.napi.String("0")
 	if err != nil {
 		return nil, err
 	}
 	empty, err := a.napi.MakeMap(nil)
+	diagLog(fmt.Sprintf("sendMsg zero+map cost=%dms", time.Since(tz).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
-	return a.callAndSer(m, "sendMsg", zero, peer, native, empty)
+	diagLog(fmt.Sprintf("sendMsg build cost=%dms", time.Since(t0).Milliseconds()))
+	// A media send uploads the payload inside QQ before its promise settles
+	// (tens of seconds); fire-and-forget it so the request path is not blocked.
+	// The host polls recentMsgs for completion. A text send resolves fast and
+	// must keep its synchronous message id.
+	if hasMedia(elements) {
+		out, err := a.callFireForget(m, "sendMsg", zero, peer, native, empty)
+		diagLog(fmt.Sprintf("sendMsg fireForget media err=%v", err))
+		return out, err
+	}
+	t1 := time.Now()
+	out, err := a.callAndSer(m, "sendMsg", zero, peer, native, empty)
+	diagLog(fmt.Sprintf("sendMsg callAndSer cost=%dms err=%v", time.Since(t1).Milliseconds(), err))
+	return out, err
+}
+
+// hasMedia reports whether any element carries a rich-media payload (image,
+// voice, video, file) whose native send blocks on an upload.
+func hasMedia(elements []any) bool {
+	for _, raw := range elements {
+		el, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, k := range []string{"picElement", "pttElement", "videoElement", "fileElement", "imageElement", "voiceElement"} {
+			if el[k] != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mediaPath asks QQ where a media file must live in its cache.
@@ -1128,31 +1369,9 @@ func (a *msgAtom) sendPoke(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := a.napi.CallMethod(m, "sendSsoCmdReqByContend", cmd, buf)
-	if err != nil {
-		return nil, err
-	}
-	v, err := a.napi.AwaitPromise(r)
-	if err != nil {
-		return nil, err
-	}
-	var code int
-	var ok bool
-	if n, isNum := a.readIntField(v, "result"); isNum {
-		code = n
-		ok = n == 0
-	} else {
-		code = -1
-		ok = false
-	}
-	msg := a.readStringField(v, "errMsg")
-	retAny, _ := a.serValue(v, 0, map[uintptr]bool{})
-	retBytes, _ := json.Marshal(retAny)
-	ret := string(retBytes)
-	if len(ret) > 160 {
-		ret = ret[:160]
-	}
-	return map[string]any{"ok": ok, "code": code, "msg": msg, "ret": ret}, nil
+	// The poke SSO resolves slowly; fire-and-forget so the request returns
+	// immediately and the nudge outcome arrives via the listener stream.
+	return a.callFireForget(m, "sendSsoCmdReqByContend", cmd, buf)
 }
 
 // pttText transcribes one voice message over the pttTrans SSO. args is the
@@ -1200,8 +1419,10 @@ func (a *msgAtom) pttText(params json.RawMessage) (any, error) {
 	}
 	v, err := a.napi.AwaitPromise(r)
 	if err != nil {
+		release(r)
 		return nil, err
 	}
+	defer release(v)
 	result := -1
 	if n, ok := a.readIntField(v, "result"); ok {
 		result = n
@@ -1322,19 +1543,30 @@ func (a *msgAtom) messageById(params json.RawMessage) (any, error) {
 
 // recentMsgs reads the newest messages of a conversation. getLatestDbMsgs reads
 // the local message database (not the stale first-view snapshot); the other two
-// are fallbacks, mirroring bridge.js's method chain.
+// are fallbacks, mirroring goq's method chain.
 func (a *msgAtom) recentMsgs(params json.RawMessage) (any, error) {
 	args, err := parseArgs(params)
 	if err != nil {
 		return nil, err
 	}
+	key := fmt.Sprintf("recent:%d:%s:%d", argInt(args, 0), argString(args, 1), argInt(args, 2))
+	if v := asyncCache(&a.mcache, &a.fillInFlight, key, func() any { return a.recentMsgsSync(args) }); v != nil {
+		return v, nil
+	}
+	// The host unmarshals this into {result, errMsg, msgList}; an array here
+	// breaks json.Unmarshal ("cannot unmarshal array into Go value").
+	return map[string]any{"result": 0, "errMsg": "", "msgList": []any{}}, nil
+}
+
+func (a *msgAtom) recentMsgsSync(args []any) any {
 	m, err := a.msgs()
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(m)
 	p, err := a.peer(argInt(args, 0), argString(args, 1))
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	n := argInt(args, 2)
 	if n <= 0 {
@@ -1342,74 +1574,108 @@ func (a *msgAtom) recentMsgs(params json.RawMessage) (any, error) {
 	}
 	count, err := a.napi.Int32(int32(n))
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	if a.hasMethod(m, "getLatestDbMsgs") == nil {
-		return a.callAndSer(m, "getLatestDbMsgs", p, count)
+		out, err := a.callAndSer(m, "getLatestDbMsgs", p, count)
+		if err != nil {
+			return nil
+		}
+		return out
 	}
 	if a.hasMethod(m, "getAioFirstViewLatestMsgs") == nil {
-		return a.callAndSer(m, "getAioFirstViewLatestMsgs", p, count)
+		out, err := a.callAndSer(m, "getAioFirstViewLatestMsgs", p, count)
+		if err != nil {
+			return nil
+		}
+		return out
 	}
 	empty, err := a.napi.String("")
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	falseV, err := a.jsBool(false)
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	return a.callAndSer(m, "getMsgsIncludeSelf", p, empty, count, falseV)
+	out, err := a.callAndSer(m, "getMsgsIncludeSelf", p, empty, count, falseV)
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
-// downloadMedia triggers QQ's own original-media download for one element.
+// downloadMedia triggers QQ's own original-media download for one element. The
+// host fires it per media element with a short timeout and ignores the reply, so
+// it is fire-and-forget here too: repeated elements are deduped and the slow
+// downloadRichMedia await runs in the background instead of piling up goroutines.
 func (a *msgAtom) downloadMedia(params json.RawMessage) (any, error) {
 	args, err := parseArgs(params)
 	if err != nil {
 		return nil, err
 	}
+	key := "dl:" + argString(args, 0) + ":" + argString(args, 3) // msgId + elementId
+	if _, ok := a.mcache.Load(key); ok {
+		return map[string]any{"result": 0, "accepted": true}, nil
+	}
+	if _, loaded := a.fillInFlight.LoadOrStore(key, true); !loaded {
+		go func() {
+			fillSem <- struct{}{}
+			defer func() { <-fillSem }()
+			defer a.fillInFlight.Delete(key)
+			a.fillDownloadMedia(key, args)
+		}()
+	}
+	return map[string]any{"result": 0, "accepted": true}, nil
+}
+
+// fillDownloadMedia runs the slow downloadRichMedia call and caches the reply.
+func (a *msgAtom) fillDownloadMedia(key string, args []any) {
 	m, err := a.msgs()
 	if err != nil {
-		return nil, err
+		return
 	}
 	if err := a.hasMethod(m, "downloadRichMedia"); err != nil {
-		return map[string]any{"result": -1, "errMsg": "downloadRichMedia unavailable"}, nil
+		return
 	}
 	obj, err := a.napi.Object()
 	if err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setStr(obj, "fileModelId", "0"); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setInt(obj, "downSourceType", 0); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setInt(obj, "downloadSourceType", 0); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setInt(obj, "triggerType", 1); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setStr(obj, "msgId", argString(args, 0)); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setInt(obj, "chatType", argInt(args, 1)); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setStr(obj, "peerUid", argString(args, 2)); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setStr(obj, "elementId", argString(args, 3)); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setInt(obj, "thumbSize", 0); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setInt(obj, "downloadType", 1); err != nil {
-		return nil, err
+		return
 	}
 	if err := a.setStr(obj, "filePath", argString(args, 4)); err != nil {
-		return nil, err
+		return
 	}
-	return a.callAndSer(m, "downloadRichMedia", obj)
+	if out, err := a.callAndSer(m, "downloadRichMedia", obj); err == nil {
+		a.mcache.Store(key, out)
+	}
 }

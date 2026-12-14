@@ -6,7 +6,7 @@ package manager
 // base64 PNG. Everything else - when to poll, when a code has expired, how to
 // get a new one, whether a remembered session can skip the QR entirely - is
 // decided here, because that is business logic and this side owns it. Keeping
-// it out of bridge.js also means the same JS runs unchanged on Windows, where
+// it out of goq also means the same JS runs unchanged on Windows, where
 // nobody asks for a QR.
 
 import (
@@ -22,7 +22,7 @@ import (
 // QRPort is where the login QR is published.
 const QRPort = 3011
 
-// qrReply mirrors the loginPicture / loginStatus answer from bridge.js.
+// qrReply mirrors the loginPicture / loginStatus answer from goq.
 type qrReply struct {
 	Png    string `json:"png"`
 	Status string `json:"status"`
@@ -228,10 +228,14 @@ func startQRRefresher(l *qqLink) {
 				return
 			}
 			// A client that came back with a remembered session reports no account
-			// in its hello frame, so the bridge is asked what it sees instead.
+			// in its hello frame, so the goq self-identity atom is asked instead.
 			if l.svc != nil && l.pageOpen() {
 				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
-				logged := l.svc.LoginPageDone(pctx)
+				var si struct {
+					OK  bool   `json:"ok"`
+					Uin string `json:"uin"`
+				}
+				logged := l.svc.Call("getSelfUin").Do(pctx, &si) == nil && si.OK && si.Uin != ""
 				pcancel()
 				if logged {
 					l.MarkLoginSucceeded()

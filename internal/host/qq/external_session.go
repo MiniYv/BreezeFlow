@@ -2,7 +2,7 @@ package qq
 
 // external_session.go — acceptExternal: the Linux counterpart of the Windows
 // pipe accept. The LD_PRELOAD bridge dials this listener from inside QQ and
-// speaks wire/1; obrtd delivers bridge.js over the same connection.
+// speaks wire/1; obrtd delivers goq over the same connection.
 
 import (
 	"context"

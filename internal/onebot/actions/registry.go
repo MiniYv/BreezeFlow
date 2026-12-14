@@ -1,3 +1,5 @@
+//go:generate go run ../../../cmd/genapidocs
+
 package actions
 
 import (
@@ -156,13 +158,11 @@ func actionCatalog(deps Deps) []map[string]any {
 
 func (r *Registry) Docs() []Doc { return r.docs }
 
-// standardOneBot lists the OneBot v11 core actions. Anything else this runtime
-// exposes is a BreezeFlow extension, which matters when debugging: the two have
-// different parameter shapes and error semantics.
+// standardOneBot is the fixed OneBot v11 core action table. Do not modify it;
+// anything else this runtime exposes is a BreezeFlow extension.
 var standardOneBot = map[string]bool{
 	"send_private_msg": true, "send_group_msg": true, "send_msg": true,
 	"delete_msg": true, "get_msg": true, "get_forward_msg": true,
-	"send_group_forward_msg": true, "send_private_forward_msg": true,
 	"send_like":               true,
 	"set_group_kick":          true,
 	"set_group_ban":           true,
@@ -182,16 +182,9 @@ var standardOneBot = map[string]bool{
 	"get_friend_list":         true,
 	"get_group_list":          true,
 	"get_group_info":          true,
-	"get_group_at_all_remain": true,
 	"get_group_member_info":   true,
 	"get_group_member_list":   true,
 	"get_group_honor_info":    true,
-	"get_group_msg_history":   true,
-	"get_private_msg_history": true,
-	"get_group_history":       true,
-	"get_friend_msg_history":  true,
-	"get_group_file_url":      true,
-	"get_private_file_url":    true,
 	"get_stranger_info":       true,
 	"get_cookies":             true,
 	"get_csrf_token":          true,

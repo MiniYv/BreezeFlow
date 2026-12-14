@@ -2,9 +2,9 @@ package main
 
 // atoms_notify.go — the notification and presence/login atom family.
 //
-// Each atom translates bridge.js one-for-one: the same parameter shapes, the
+// Each atom translates goq one-for-one: the same parameter shapes, the
 // same native call chains (sess -> group/buddy/profile service, msgs(), and the
-// login service), the same field mapping and the same reply shape. bridge.js
+// login service), the same field mapping and the same reply shape. goq
 // answered serialized native replies; goq answers json.RawMessage through
 // JSON.stringify so the OneBot layer sees byte-identical JSON.
 
@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// loginState mirrors bridge.js's module-level LOGIN object. It is the single
+// loginState mirrors goq's module-level LOGIN object. It is the single
 // place the login atoms read and write cross-call state, so loginStatus can
 // report what the listener callbacks would have recorded without re-running the
 // kernel calls. The login listener itself is not migrated yet (persistent napi
@@ -46,6 +46,10 @@ type loginState struct {
 type notifyAtom struct {
 	napi  *Engine
 	login *loginState
+	// mcache / fillInFlight hold slow read replies (doubt-friend list) served
+	// through the cache+background-fill pattern.
+	mcache       sync.Map
+	fillInFlight sync.Map
 }
 
 // registerNotify wires the family into the action map. boot.go calls it once.
@@ -119,7 +123,7 @@ func (a *notifyAtom) jsValue(x any) (NapiValue, error) {
 
 // --- params parsing (positional args, the shape obrtd sends) -----------
 
-// parseArgs splits a positional-args params array. bridge.js applied
+// parseArgs splits a positional-args params array. goq applied
 // fn.apply(null, args); obrtd sends the same array over IPC.
 func (a *notifyAtom) parseArgs(params json.RawMessage) ([]json.RawMessage, error) {
 	if len(params) == 0 || string(params) == "null" {
@@ -187,7 +191,7 @@ func (a *notifyAtom) intArg(x any) int {
 	return 0
 }
 
-// typeArg maps the type field the way bridge.js did: ”/null -> 0, numbers
+// typeArg maps the type field the way goq did: ”/null -> 0, numbers
 // through Number().
 func (a *notifyAtom) typeArg(x any) int {
 	switch v := x.(type) {
@@ -214,7 +218,7 @@ func (a *notifyAtom) stringArg(x any) string {
 	return fmt.Sprint(x)
 }
 
-// --- service objects (same chain bridge.js used) ------------------------
+// --- service objects (same chain goq used) ------------------------
 
 func (a *notifyAtom) sess() (NapiValue, error) {
 	return a.napi.LiveSession()
@@ -237,7 +241,7 @@ func (a *notifyAtom) buddyService() (NapiValue, error)   { return a.service("get
 func (a *notifyAtom) profileService() (NapiValue, error) { return a.service("getProfileService") }
 
 // msgs returns the message service: the live instance getMsgService() returns,
-// with the captured __bf_msgs as the fallback (bridge.js's msgs() chain).
+// with the captured __bf_msgs as the fallback (goq's msgs() chain).
 func (a *notifyAtom) msgs() (NapiValue, error) {
 	if s, err := a.sess(); err == nil {
 		if m, merr := a.napi.CallMethod(s, "getMsgService"); merr == nil {
@@ -250,9 +254,9 @@ func (a *notifyAtom) msgs() (NapiValue, error) {
 // --- reply serialization / promise handling -----------------------------
 
 // jsonOf serializes a napi value through JSON.stringify, the same normalisation
-// bridge.js ser() applied before answering. undefined/void stringify to the
+// goq ser() applied before answering. undefined/void stringify to the
 // empty reply (nil) so void success answers acceptance, not a literal
-// "undefined". Note JSON.stringify throws on cyclic objects where bridge.js
+// "undefined". Note JSON.stringify throws on cyclic objects where goq
 // ser() cut cycles; the notify/login replies are kernel data, not message
 // objects, so they stringify cleanly.
 func (a *notifyAtom) jsonOf(v NapiValue) (json.RawMessage, error) {
@@ -260,14 +264,17 @@ func (a *notifyAtom) jsonOf(v NapiValue) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(g)
 	jsonObj, err := a.napi.GetNamedProperty(g, "JSON")
 	if err != nil {
 		return nil, err
 	}
+	defer release(jsonObj)
 	s, err := a.napi.CallMethod(jsonObj, "stringify", v)
 	if err != nil {
 		return nil, err
 	}
+	defer release(s)
 	out, err := a.napi.ReadString(s)
 	if err != nil {
 		return nil, err
@@ -286,25 +293,29 @@ func (a *notifyAtom) jsonOf(v NapiValue) (json.RawMessage, error) {
 func (a *notifyAtom) awaitReply(v NapiValue) (NapiValue, error) {
 	r, err := a.napi.AwaitPromise(v)
 	if err != nil {
-		if errors.Is(err, ErrNoBridge) || errors.Is(err, errBridgeTimeout) {
+		if errors.Is(err, ErrNoBridge) || errors.Is(err, errBridgeTimeout) || errors.Is(err, errPromiseRejected) {
 			return 0, err
 		}
 		return v, nil
 	}
+	release(v)
 	return r, nil
 }
 
 // setReply runs a fire-and-forget set-call: await the reply and answer its JSON,
-// or acceptance when the reply never settles or is void (bridge.js's accepted
+// or acceptance when the reply never settles or is void (goq's accepted
 // fallback — the side effect already ran).
 func (a *notifyAtom) setReply(v NapiValue) (any, error) {
 	r, err := a.awaitReply(v)
 	if err != nil {
 		if errors.Is(err, errBridgeTimeout) {
+			release(v)
 			return map[string]any{"result": 0, "accepted": true}, nil
 		}
+		release(v)
 		return nil, err
 	}
+	defer release(r)
 	raw, err := a.jsonOf(r)
 	if err != nil {
 		return nil, err
@@ -316,7 +327,7 @@ func (a *notifyAtom) setReply(v NapiValue) (any, error) {
 }
 
 // promiseResolve wraps a value in Promise.resolve so a sync native return is
-// normalised to a thenable, exactly like bridge.js's Promise.resolve(...).then.
+// normalised to a thenable, exactly like goq's Promise.resolve(...).then.
 func (a *notifyAtom) promiseResolve(v NapiValue) (NapiValue, error) {
 	g, err := a.napi.GetGlobal()
 	if err != nil {
@@ -330,7 +341,7 @@ func (a *notifyAtom) promiseResolve(v NapiValue) (NapiValue, error) {
 }
 
 // checkedSet runs a presence/profile set-call: normalise through Promise.resolve,
-// await, and reject a non-zero result code (the rule bridge.js applied in
+// await, and reject a non-zero result code (the rule goq applied in
 // setStatus/setLongNick/modifyProfile).
 func (a *notifyAtom) checkedSet(v NapiValue) (any, error) {
 	p, err := a.promiseResolve(v)
@@ -339,8 +350,10 @@ func (a *notifyAtom) checkedSet(v NapiValue) (any, error) {
 	}
 	r, err := a.awaitReply(p)
 	if err != nil {
+		release(p)
 		return nil, err
 	}
+	defer release(r)
 	if rv, rerr := a.napi.GetNamedProperty(r, "result"); rerr == nil {
 		if n, nerr := a.napi.ReadInt32(rv); nerr == nil && n != 0 {
 			msg := ""
@@ -367,7 +380,7 @@ func (a *notifyAtom) checkedSet(v NapiValue) (any, error) {
 
 // operateSysNotifyCall builds the targetMsg and calls operateSysNotify, then
 // answers the fire-and-forget reply. seq/typ pass through with their original Go
-// type so the native call sees the same shape bridge.js sent.
+// type so the native call sees the same shape goq sent.
 func (a *notifyAtom) operateSysNotifyCall(doubt bool, operateType int, seq, typ any, groupCode, postscript string) (any, error) {
 	if postscript == "" {
 		postscript = " "
@@ -376,33 +389,42 @@ func (a *notifyAtom) operateSysNotifyCall(doubt bool, operateType int, seq, typ 
 	if err != nil {
 		return nil, err
 	}
+	defer release(g)
 	tm, err := a.napi.Object()
 	if err != nil {
 		return nil, err
 	}
+	defer release(tm)
 	for name, val := range map[string]any{"seq": seq, "type": typ} {
 		v, err := a.jsValue(val)
 		if err != nil {
 			return nil, err
 		}
 		if err := a.napi.SetNamedProperty(tm, name, v); err != nil {
+			release(v)
 			return nil, err
 		}
+		release(v)
 	}
 	gcv, _ := a.str(groupCode)
 	_ = a.napi.SetNamedProperty(tm, "groupCode", gcv)
+	release(gcv)
 	psv, _ := a.str(postscript)
 	_ = a.napi.SetNamedProperty(tm, "postscript", psv)
+	release(psv)
 
 	arg, err := a.napi.Object()
 	if err != nil {
 		return nil, err
 	}
+	defer release(arg)
 	otv, _ := a.num(operateType)
 	_ = a.napi.SetNamedProperty(arg, "operateType", otv)
+	release(otv)
 	_ = a.napi.SetNamedProperty(arg, "targetMsg", tm)
 
 	dv, _ := a.boolVal(doubt)
+	defer release(dv)
 	v, err := a.napi.CallMethod(g, "operateSysNotify", dv, arg)
 	if err != nil {
 		return nil, err
@@ -460,8 +482,10 @@ func (a *notifyAtom) handleGroupRequest(params json.RawMessage) (any, error) {
 	}
 	r, err := a.awaitReply(v)
 	if err != nil {
+		release(v)
 		return nil, err
 	}
+	defer release(r)
 	raw, err := a.jsonOf(r)
 	if err != nil {
 		return nil, err
@@ -497,28 +521,41 @@ func (a *notifyAtom) getSingleScreenNotifies(params json.RawMessage) (any, error
 	doubt := a.argBool(args, 0)
 	startSeq := a.argString(args, 1)
 	count := a.argInt(args, 2)
+	key := fmt.Sprintf("notifies:%v:%s:%d", doubt, startSeq, count)
+	if v := asyncCache(&a.mcache, &a.fillInFlight, key, func() any { return a.singleNotifiesSync(doubt, startSeq, count) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"notifies": []any{}, "err": "pending"}, nil
+}
 
+func (a *notifyAtom) singleNotifiesSync(doubt bool, startSeq string, count int) any {
 	g, err := a.groupService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	dv, _ := a.boolVal(doubt)
 	sv, _ := a.str(startSeq)
 	cv, _ := a.num(count)
 	v, err := a.napi.CallMethod(g, "getSingleScreenNotifies", dv, sv, cv)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	r, err := a.awaitReply(v)
 	if err != nil {
-		return nil, err
+		release(v)
+		return nil
 	}
-	return a.jsonOf(r)
+	defer release(r)
+	out, err := a.jsonOf(r)
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 // getDoubtBuddyReq collects doubt-friend requests through a temporary buddy
 // listener (the reply arrives on a callback, not the return value), then removes
-// the listener. A 4s deadline mirrors bridge.js's setTimeout.
+// the listener. A 4s deadline mirrors goq's setTimeout.
 func (a *notifyAtom) getDoubtBuddyReq(params json.RawMessage) (any, error) {
 	args, err := a.parseArgs(params)
 	if err != nil {
@@ -528,53 +565,71 @@ func (a *notifyAtom) getDoubtBuddyReq(params json.RawMessage) (any, error) {
 	if count == 0 {
 		count = 20
 	}
+	key := fmt.Sprintf("doubt:%d", count)
+	if v := asyncCache(&a.mcache, &a.fillInFlight, key, func() any { return a.doubtSync(count) }); v != nil {
+		return v, nil
+	}
+	return map[string]any{"doubtList": []any{}, "err": "pending"}, nil
+}
+
+func (a *notifyAtom) doubtSync(count int) any {
 	svc, err := a.buddyService()
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	reqID := fmt.Sprintf("%d-%d", time.Now().UnixMilli(), time.Now().UnixNano()%1e6)
 
 	br := currentBridge()
 	if br == nil || br.submit == nil || br.readEvent == nil || br.hub == nil {
-		return nil, ErrNoBridge
+		return nil
 	}
 	cbID, ch := br.hub.register()
 	defer br.hub.unregister(cbID)
 
 	cb, err := a.napi.CreateFunction("onDoubtBuddyReqChange", int32(cbID))
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(cb)
 	listener, err := a.napi.Object()
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(listener)
 	if err := a.napi.SetNamedProperty(listener, "onDoubtBuddyReqChange", cb); err != nil {
-		return nil, err
+		return nil
 	}
 	lidV, err := a.napi.CallMethod(svc, "addKernelBuddyListener", listener)
 	if err != nil {
-		return nil, err
+		return nil
 	}
+	defer release(lidV)
 	lid, _ := a.napi.ReadInt32(lidV)
 	defer func() {
 		if lidArg, e := a.num(int(lid)); e == nil {
+			defer release(lidArg)
 			_, _ = a.napi.CallMethod(svc, "removeKernelBuddyListener", lidArg)
 		}
 	}()
 
 	reqIDV, _ := a.str(reqID)
+	defer release(reqIDV)
 	countV, _ := a.num(count)
+	defer release(countV)
 	emptyV, _ := a.str("")
-	if _, err := a.napi.CallMethod(svc, "getDoubtBuddyReq", reqIDV, countV, emptyV); err != nil {
-		return map[string]any{"doubtList": []any{}, "err": err.Error()}, nil
+	defer release(emptyV)
+	if rr, err := a.napi.CallMethod(svc, "getDoubtBuddyReq", reqIDV, countV, emptyV); err != nil {
+		return nil
+	} else {
+		release(rr)
 	}
 
 	select {
 	case ev := <-ch:
-		return a.doubtReply(ev)
+		r, _ := a.doubtReply(ev)
+		return r
 	case <-time.After(4 * time.Second):
-		return map[string]any{"doubtList": []any{}, "err": "timeout"}, nil
+		return nil
 	}
 }
 
@@ -588,6 +643,7 @@ func (a *notifyAtom) doubtReply(ev *CallbackEvent) (any, error) {
 	if err != nil {
 		return doubtResult{Err: err.Error()}, nil
 	}
+	defer release(data)
 	raw, err := a.jsonOf(data)
 	if err != nil || len(raw) == 0 {
 		return doubtResult{Err: "no data"}, nil
@@ -630,13 +686,17 @@ func (a *notifyAtom) approvalDoubtBuddyReq(params json.RawMessage) (any, error) 
 	s1v, _ := a.str(str1)
 	s2v, _ := a.str(str2)
 	v, err := a.napi.CallMethod(b, "approvalDoubtBuddyReq", uv, s1v, s2v)
+	release(uv)
+	release(s1v)
+	release(s2v)
 	if err != nil {
 		return nil, err
 	}
-	return a.setReply(v)
+	release(v)
+	return map[string]any{"result": 0, "accepted": true}, nil
 }
 
-// notifyListJSON unwraps a notify reply into its array, the keys bridge.js
+// notifyListJSON unwraps a notify reply into its array, the keys goq
 // notifyList() tried (notifies/notifyList/list/infos/data) when the reply is a
 // wrapped object rather than a bare array.
 func (a *notifyAtom) notifyListJSON(raw json.RawMessage) ([]map[string]any, error) {
@@ -677,7 +737,7 @@ func (a *notifyAtom) groupCodeOf(row map[string]any) string {
 
 // --- login atoms --------------------------------------------------------
 
-// loginService resolves the kernel login service. bridge.js reached it through
+// loginService resolves the kernel login service. goq reached it through
 // findWrapper (a require-cache scan) and its NodeIKernelLoginService class; the
 // napi engine cannot walk the require cache, so the only engine-reachable path
 // is the one the hook also uses: the injected __bf_rq require function plus the
@@ -689,14 +749,17 @@ func (a *notifyAtom) loginService() (NapiValue, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer release(g)
 	rq, err := a.napi.GetNamedProperty(g, "__bf_rq")
 	if err != nil {
 		return 0, fmt.Errorf("login service: __bf_rq not injected: %v", err)
 	}
+	defer release(rq)
 	pathV, err := a.napi.GetNamedProperty(g, "__bf_wrapper_path")
 	if err != nil {
 		return 0, fmt.Errorf("login service: __bf_wrapper_path not injected: %v", err)
 	}
+	defer release(pathV)
 	path, err := a.napi.ReadString(pathV)
 	if err != nil || path == "" {
 		return 0, errors.New("login service: wrapper path not resolvable")
@@ -705,14 +768,17 @@ func (a *notifyAtom) loginService() (NapiValue, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer release(pathStr)
 	w, err := a.napi.CallFunction(g, rq, []NapiValue{pathStr})
 	if err != nil {
 		return 0, fmt.Errorf("login service: require(wrapper) failed: %v", err)
 	}
+	defer release(w)
 	cls, err := a.napi.GetNamedProperty(w, "NodeIKernelLoginService")
 	if err != nil {
 		return 0, fmt.Errorf("login service: NodeIKernelLoginService missing: %v", err)
 	}
+	defer release(cls)
 	svc, err := a.napi.CallMethod(cls, "get")
 	if err != nil {
 		return 0, fmt.Errorf("login service: NodeIKernelLoginService.get() failed: %v", err)
@@ -730,8 +796,10 @@ func (a *notifyAtom) loginPicture(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := a.napi.CallMethod(svc, "getQRCodePicture"); err != nil {
+	if rr, err := a.napi.CallMethod(svc, "getQRCodePicture"); err != nil {
 		// Requesting a picture is best-effort; report the cache regardless.
+	} else {
+		release(rr)
 	}
 	a.login.mu.Lock()
 	png := a.login.png
@@ -756,7 +824,7 @@ func (a *notifyAtom) loginPicture(params json.RawMessage) (any, error) {
 	}, nil
 }
 
-// loginStatus reports the LOGIN cache, the same fields bridge.js loginStatus()
+// loginStatus reports the LOGIN cache, the same fields goq loginStatus()
 // returned.
 func (a *notifyAtom) loginStatus(params json.RawMessage) (any, error) {
 	a.login.mu.Lock()
@@ -788,7 +856,7 @@ func (a *notifyAtom) loginStatus(params json.RawMessage) (any, error) {
 }
 
 // loginPoll starts the kernel result watcher. The async settle only records
-// polling state, so it is answered optimistically (bridge.js returned {ok,async}
+// polling state, so it is answered optimistically (goq returned {ok,async}
 // without waiting either). loginInit/loginListener are not migrated yet.
 func (a *notifyAtom) loginPoll(params json.RawMessage) (any, error) {
 	svc, err := a.loginService()
@@ -796,9 +864,11 @@ func (a *notifyAtom) loginPoll(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	out := map[string]any{"ok": false}
-	if _, err := a.napi.CallMethod(svc, "startPolling"); err != nil {
+	if rr, err := a.napi.CallMethod(svc, "startPolling"); err != nil {
 		out["err"] = err.Error()
 		return out, nil
+	} else {
+		release(rr)
 	}
 	a.login.mu.Lock()
 	a.login.polling = true
@@ -816,9 +886,11 @@ func (a *notifyAtom) loginAbort(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	out := map[string]any{"ok": false}
-	if _, err := a.napi.CallMethod(svc, "abortPolling"); err != nil {
+	if rr, err := a.napi.CallMethod(svc, "abortPolling"); err != nil {
 		out["err"] = err.Error()
 		return out, nil
+	} else {
+		release(rr)
 	}
 	a.login.mu.Lock()
 	a.login.polling = false
@@ -828,7 +900,7 @@ func (a *notifyAtom) loginAbort(params json.RawMessage) (any, error) {
 }
 
 // loginList returns the remembered-login accounts. A bare array answers
-// directly; an object wrapping it is unwrapped under the keys bridge.js tried.
+// directly; an object wrapping it is unwrapped under the keys goq tried.
 func (a *notifyAtom) loginList(params json.RawMessage) (any, error) {
 	svc, err := a.loginService()
 	if err != nil {
@@ -840,8 +912,10 @@ func (a *notifyAtom) loginList(params json.RawMessage) (any, error) {
 	}
 	r, err := a.awaitReply(v)
 	if err != nil {
+		release(v)
 		return nil, err
 	}
+	defer release(r)
 	raw, err := a.jsonOf(r)
 	if err != nil {
 		return nil, err
@@ -882,8 +956,10 @@ func (a *notifyAtom) quickLogin(params json.RawMessage) (any, error) {
 	}
 	r, err := a.awaitReply(v)
 	if err != nil {
+		release(v)
 		return nil, err
 	}
+	defer release(r)
 	return a.jsonOf(r)
 }
 
@@ -938,12 +1014,16 @@ func (a *notifyAtom) setStatus(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(obj)
 	sv, _ := a.num(status)
 	_ = a.napi.SetNamedProperty(obj, "status", sv)
+	release(sv)
 	ev, _ := a.num(extStatus)
 	_ = a.napi.SetNamedProperty(obj, "extStatus", ev)
+	release(ev)
 	bv, _ := a.num(batteryStatus)
 	_ = a.napi.SetNamedProperty(obj, "batteryStatus", bv)
+	release(bv)
 	v, err := a.napi.CallMethod(m, "setStatus", obj)
 	if err != nil {
 		return nil, err
@@ -1026,30 +1106,39 @@ func (a *notifyAtom) modifyProfile(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer release(p)
 	param, err := a.napi.Object()
 	if err != nil {
 		return nil, err
 	}
+	defer release(param)
 	if in.Nick != "" {
 		v, _ := a.str(in.Nick)
 		_ = a.napi.SetNamedProperty(param, "nick", v)
+		release(v)
 	}
 	if in.LongNick != "" {
 		v, _ := a.str(in.LongNick)
 		_ = a.napi.SetNamedProperty(param, "longNick", v)
+		release(v)
 	}
 	if in.Sex != 0 {
 		v, _ := a.num(in.Sex)
 		_ = a.napi.SetNamedProperty(param, "sex", v)
+		release(v)
 	}
 	if in.Birthday.Year != "" || in.Birthday.Month != "" || in.Birthday.Day != "" {
 		bd, _ := a.napi.Object()
+		defer release(bd)
 		yv, _ := a.str(in.Birthday.Year)
 		_ = a.napi.SetNamedProperty(bd, "birthday_year", yv)
+		release(yv)
 		mv, _ := a.str(in.Birthday.Month)
 		_ = a.napi.SetNamedProperty(bd, "birthday_month", mv)
+		release(mv)
 		dv, _ := a.str(in.Birthday.Day)
 		_ = a.napi.SetNamedProperty(bd, "birthday_day", dv)
+		release(dv)
 		_ = a.napi.SetNamedProperty(param, "birthday", bd)
 	}
 	v, err := a.napi.CallMethod(p, "modifyDesktopMiniProfile", param)

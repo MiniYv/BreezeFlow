@@ -46,8 +46,8 @@ type SourceConfig struct {
 	// InjectMode picks the hook path: auto chooses reuse/attach/spawn from the
 	// process state; explicit spawn and attach remain available for diagnosis.
 	InjectMode string `json:"injectMode,omitempty"`
-	// SessionAddr is the TCP listener an external injector (Linux LD_PRELOAD
-	// bridge) connects to; used with injectMode "external".
+	// SessionAddr is the TCP listener an external injector (Linux LD_PRELOAD)
+	// connects to; used with injectMode "external".
 	SessionAddr  string `json:"sessionAddr,omitempty"`
 	UISendScript string `json:"uiSendScript,omitempty"`
 }

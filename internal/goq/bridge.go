@@ -46,6 +46,8 @@ const (
 	FNGetSession
 	FNGetMsgs
 	FNGetWrapperPath
+	FNDeleteReference
+	FNAwait
 	fnCount
 )
 
@@ -75,14 +77,30 @@ var ErrNoBridge = fmt.Errorf("napi: bridge unavailable")
 // deadline. It is returned instead of blocking forever.
 var errBridgeTimeout = fmt.Errorf("napi: bridge timeout")
 
+// errPromiseRejected means an awaited native promise rejected instead of
+// resolving; it surfaces as an error so the caller can read the reason rather
+// than mistaking it for a hang.
+var errPromiseRejected = fmt.Errorf("napi: promise rejected")
+
 // errBridgeArgTooBig means an argument (string or argv) exceeded the shared
 // buffer caps the C side allocated.
 var errBridgeArgTooBig = fmt.Errorf("napi: bridge argument too big")
 
-// defaultBridgeTimeout bounds one submit. QQ's string detour fires constantly,
-// so a healthy process answers in well under a second; the bound only caps the
-// hang when wrapper.node is missing or the channel is wedged.
-const defaultBridgeTimeout = 5 * time.Second
+// errBridgeBusy means a low-priority listener submit lost the lock to an atom's
+// bridge call and was dropped instead of blocking it.
+var errBridgeBusy = fmt.Errorf("napi: bridge busy")
+
+// defaultBridgeTimeout bounds one promise await (not one napi primitive). QQ's
+// string detour fires constantly, so a healthy process answers in well under a
+// second; the bound only caps the hang when wrapper.node is missing or the
+// channel is wedged.
+const defaultBridgeTimeout = 15 * time.Second
+
+// submitTimeout bounds ONE napi primitive. A primitive runs in <1ms on a healthy
+// JS thread; the bound only exists so a submit fails fast (errBridgeTimeout)
+// when the JS thread stops serving the bridge (an unresolved in-flight promise
+// blocks it), instead of tripping QQ's ~6s watchdog and crashing the process.
+const submitTimeout = 3 * time.Second
 
 // bridgeTimeout reads the timeout override, if any. Kept behind an env var so a
 // slow machine can raise it without a rebuild.
@@ -331,4 +349,20 @@ func (b *Bridge) getWrapperPath() (string, error) {
 		return "", statusErr("get_wrapper_path", res.status)
 	}
 	return res.str, nil
+}
+
+// deleteReference drops one pinned reference (a refword handed back by getGlobal/
+// getNamedProperty/createString/callFunction/createObject/createInt32/createArray/
+// createFunction). Every such primitive pins a fresh napi_ref on the C side; a
+// value that is read once and discarded must be released here so the references
+// do not accumulate without bound across repeated interface probes.
+func (b *Bridge) deleteReference(v NapiValue) error {
+	res, err := b.submitOne(FNDeleteReference, bridgeArgs{v0: v})
+	if err != nil {
+		return err
+	}
+	if res.status != NapiOK {
+		return statusErr("delete_reference", res.status)
+	}
+	return nil
 }
