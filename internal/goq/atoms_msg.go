@@ -43,6 +43,7 @@ func registerMsg(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["sendNudge"] = a.sendNudge
 	actions["messageById"] = a.messageById
 	actions["recentMsgs"] = a.recentMsgs
+	actions["msgsBySeq"] = a.msgsBySeq
 	actions["downloadMedia"] = a.downloadMedia
 }
 
@@ -1744,6 +1745,44 @@ func (a *msgAtom) messageById(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return a.callAndSer(m, "getMsgsIncludeSelf", p, msgID, one, falseV)
+}
+
+// msgsBySeq reads count messages around a QQ sequence. desc=true walks toward
+// older sequences; the native API returns the same {result,errMsg,msgList} shape.
+func (a *msgAtom) msgsBySeq(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	m, err := a.msgs()
+	if err != nil {
+		return nil, err
+	}
+	if err := a.hasMethod(m, "getMsgsBySeqAndCount"); err != nil {
+		return nil, err
+	}
+	p, err := a.peer(argInt(args, 0), argString(args, 1))
+	if err != nil {
+		return nil, err
+	}
+	seqV, err := a.napi.String(argString(args, 2))
+	if err != nil {
+		return nil, err
+	}
+	cntV, err := a.napi.Int32(int32(argInt(args, 3)))
+	if err != nil {
+		return nil, err
+	}
+	descV, err := a.jsBool(argBool(args, 4))
+	if err != nil {
+		return nil, err
+	}
+	// The last native argument is an opaque flag; false matches the goq probe.
+	zeroV, err := a.jsBool(false)
+	if err != nil {
+		return nil, err
+	}
+	return a.callAndSer(m, "getMsgsBySeqAndCount", p, seqV, cntV, descV, zeroV)
 }
 
 // recentMsgs reads the newest messages of a conversation. getLatestDbMsgs reads

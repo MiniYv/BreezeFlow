@@ -698,11 +698,21 @@ func (e *Engine) HandleFriendRequest(ctx context.Context, flag string, approve b
 
 // DeleteFriend delegates friend deletion to capable hosts.
 func (e *Engine) DeleteFriend(ctx context.Context, userID int64, uid string) error {
+	return e.DeleteFriendBlock(ctx, userID, uid, false)
+}
+
+// DeleteFriendBlock removes a friend and applies the optional block flag.
+func (e *Engine) DeleteFriendBlock(ctx context.Context, userID int64, uid string, block bool) error {
+	if h, ok := e.host.(interface {
+		DeleteFriendBlock(context.Context, int64, string, bool) error
+	}); ok {
+		return h.DeleteFriendBlock(ctx, userID, uid, block)
+	}
 	h, ok := e.host.(interface {
 		DeleteFriend(context.Context, int64, string) error
 	})
 	if !ok {
-		return fmt.Errorf("friend deletion unsupported by this source")
+		return fmt.Errorf("friend deletion unavailable on this source")
 	}
 	return h.DeleteFriend(ctx, userID, uid)
 }
@@ -720,35 +730,45 @@ func (e *Engine) SetFriendRemark(ctx context.Context, userID int64, remark strin
 
 // FriendsWithCategory delegates the categorized friend list to capable hosts.
 func (e *Engine) FriendsWithCategory(ctx context.Context) ([]map[string]any, error) {
+	return e.FriendsWithCategoryProfile(ctx, false)
+}
+
+// FriendsWithCategoryProfile passes with_profile when the host accepts it.
+func (e *Engine) FriendsWithCategoryProfile(ctx context.Context, withProfile bool) ([]map[string]any, error) {
+	if h, ok := e.host.(interface {
+		FriendsWithCategoryProfile(context.Context, bool) ([]map[string]any, error)
+	}); ok {
+		return h.FriendsWithCategoryProfile(ctx, withProfile)
+	}
 	h, ok := e.host.(interface {
 		FriendsWithCategory(context.Context) ([]map[string]any, error)
 	})
 	if !ok {
-		return nil, fmt.Errorf("categorized friends unsupported by this source")
+		return nil, fmt.Errorf("categorized friends unavailable on this source")
 	}
 	return h.FriendsWithCategory(ctx)
 }
 
 // UploadGroupFile delegates group file upload to capable hosts.
-func (e *Engine) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string) (string, error) {
+func (e *Engine) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string, uploadFile bool) (string, error) {
 	h, ok := e.host.(interface {
-		UploadGroupFile(context.Context, int64, string, string, string) (string, error)
+		UploadGroupFile(context.Context, int64, string, string, string, bool) (string, error)
 	})
 	if !ok {
 		return "", fmt.Errorf("group files unsupported by this source")
 	}
-	return h.UploadGroupFile(ctx, groupID, file, name, folder)
+	return h.UploadGroupFile(ctx, groupID, file, name, folder, uploadFile)
 }
 
 // UploadPrivateFile delegates private file upload to capable hosts.
-func (e *Engine) UploadPrivateFile(ctx context.Context, userID int64, file, name string) (string, error) {
+func (e *Engine) UploadPrivateFile(ctx context.Context, userID int64, file, name string, uploadFile bool) (string, error) {
 	h, ok := e.host.(interface {
-		UploadPrivateFile(context.Context, int64, string, string) (string, error)
+		UploadPrivateFile(context.Context, int64, string, string, bool) (string, error)
 	})
 	if !ok {
 		return "", fmt.Errorf("private files unsupported by this source")
 	}
-	return h.UploadPrivateFile(ctx, userID, file, name)
+	return h.UploadPrivateFile(ctx, userID, file, name, uploadFile)
 }
 
 // GroupRootFiles delegates root directory listing to capable hosts.
@@ -785,14 +805,14 @@ func (e *Engine) CreateGroupFolder(ctx context.Context, groupID int64, name, par
 }
 
 // MoveGroupFile delegates file move to capable hosts.
-func (e *Engine) MoveGroupFile(ctx context.Context, groupID int64, fileID, targetFolderID string) error {
+func (e *Engine) MoveGroupFile(ctx context.Context, groupID int64, fileID, parentDirectory, targetDirectory string) error {
 	h, ok := e.host.(interface {
-		MoveGroupFile(context.Context, int64, string, string) error
+		MoveGroupFile(context.Context, int64, string, string, string) error
 	})
 	if !ok {
 		return fmt.Errorf("group files unsupported by this source")
 	}
-	return h.MoveGroupFile(ctx, groupID, fileID, targetFolderID)
+	return h.MoveGroupFile(ctx, groupID, fileID, parentDirectory, targetDirectory)
 }
 
 // GroupFileURL delegates group file download URL lookup to capable hosts.
@@ -801,20 +821,46 @@ func (e *Engine) GroupFileURL(ctx context.Context, groupID int64, fileID string)
 		GroupFileURL(context.Context, int64, string) (string, error)
 	})
 	if !ok {
-		return "", fmt.Errorf("group file url unsupported by this source")
+		return "", fmt.Errorf("group file url requires a live QQ session")
 	}
 	return h.GroupFileURL(ctx, groupID, fileID)
 }
 
-// GroupSystemMsg delegates group system-message queries to capable hosts.
-func (e *Engine) GroupSystemMsg(ctx context.Context, status string, count int32) ([]map[string]any, error) {
+// GroupFileURLBus delegates a group file URL lookup pinned to an explicit bus
+// id, falling back to automatic detection when the source has no bus variant.
+func (e *Engine) GroupFileURLBus(ctx context.Context, groupID int64, fileID string, busID int32) (string, error) {
 	h, ok := e.host.(interface {
-		GroupSystemMsg(context.Context, string, int32) ([]map[string]any, error)
+		GroupFileURLBus(context.Context, int64, string, int32) (string, error)
+	})
+	if !ok {
+		return e.GroupFileURL(ctx, groupID, fileID)
+	}
+	return h.GroupFileURLBus(ctx, groupID, fileID, busID)
+}
+
+// PrivateFileURL delegates the native private-file download URL lookup.
+func (e *Engine) PrivateFileURL(ctx context.Context, userID int64, fileID, fileHash string) (string, error) {
+	h, ok := e.host.(interface {
+		PrivateFileURL(context.Context, int64, string, string) (string, error)
+	})
+	if !ok {
+		if u, found := e.MediaURL(fileHash); found && u != "" {
+			return u, nil
+		}
+		return "", fmt.Errorf("private file url requires a live QQ session")
+	}
+	return h.PrivateFileURL(ctx, userID, fileID, fileHash)
+}
+
+// GroupSystemMsg delegates group system-message queries to capable hosts.
+func (e *Engine) GroupSystemMsg(ctx context.Context, status string, count int32, groupID int64, onlyPending bool) (map[string]any, error) {
+	h, ok := e.host.(interface {
+		GroupSystemMsg(context.Context, string, int32, int64, bool) (map[string]any, error)
 	})
 	if !ok {
 		return nil, fmt.Errorf("request queue unsupported by this source")
 	}
-	return h.GroupSystemMsg(ctx, status, count)
+	return h.GroupSystemMsg(ctx, status, count, groupID, onlyPending)
 }
 
 // DoubtFriendsAddRequest delegates doubt-friend request queries to capable hosts.
@@ -848,6 +894,19 @@ func (e *Engine) OnlineClients(ctx context.Context) ([]map[string]any, error) {
 		return nil, fmt.Errorf("online status unsupported by this source")
 	}
 	return h.OnlineClients(ctx)
+}
+
+// OnlineClientsNoCache asks the host for a fresh device snapshot when no_cache is set.
+func (e *Engine) OnlineClientsNoCache(ctx context.Context, noCache bool) ([]map[string]any, error) {
+	if noCache {
+		if h, ok := e.host.(interface {
+			OnlineClientsNoCache(context.Context, bool) ([]map[string]any, error)
+		}); ok {
+			return h.OnlineClientsNoCache(ctx, noCache)
+		}
+	}
+	// Hosts without a device cache always answer live queries.
+	return e.OnlineClients(ctx)
 }
 
 // SetOnlineStatus delegates online-status updates to capable hosts.
@@ -906,25 +965,25 @@ func (e *Engine) GroupShutList(ctx context.Context, groupID int64) ([]map[string
 }
 
 // GroupNotice delegates group-notice queries to capable hosts.
-func (e *Engine) GroupNotice(ctx context.Context, groupID int64) ([]map[string]any, error) {
+func (e *Engine) GroupNotice(ctx context.Context, groupID int64, count int32) ([]map[string]any, error) {
 	h, ok := e.host.(interface {
-		GroupNotice(context.Context, int64) ([]map[string]any, error)
+		GroupNotice(context.Context, int64, int32) ([]map[string]any, error)
 	})
 	if !ok {
 		return nil, fmt.Errorf("group notices unsupported by this source")
 	}
-	return h.GroupNotice(ctx, groupID)
+	return h.GroupNotice(ctx, groupID, count)
 }
 
 // SendGroupNotice delegates group-notice publishing to capable hosts.
-func (e *Engine) SendGroupNotice(ctx context.Context, groupID int64, content, image string) error {
+func (e *Engine) SendGroupNotice(ctx context.Context, groupID int64, opt model.GroupNoticeOptions) (string, error) {
 	h, ok := e.host.(interface {
-		SendGroupNotice(context.Context, int64, string, string) error
+		SendGroupNotice(context.Context, int64, model.GroupNoticeOptions) (string, error)
 	})
 	if !ok {
-		return fmt.Errorf("group notices unsupported by this source")
+		return "", fmt.Errorf("group notices unsupported by this source")
 	}
-	return h.SendGroupNotice(ctx, groupID, content, image)
+	return h.SendGroupNotice(ctx, groupID, opt)
 }
 
 // PttText delegates voice transcription to capable hosts.

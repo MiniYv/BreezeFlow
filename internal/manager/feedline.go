@@ -166,6 +166,11 @@ func (l *qqLink) FeedLine(ev model.Event) string {
 		if ev.Text != "" {
 			body += fmt.Sprintf(" 留言: %s", sanitise(ev.Text))
 		}
+	case model.KindGroupInvite:
+		body = fmt.Sprintf("入群邀请: %s 邀请加入 %s", person(ev.Nick, ev.UserID), conversation(ev))
+		if ev.Text != "" {
+			body += fmt.Sprintf(" 留言: %s", sanitise(ev.Text))
+		}
 	case model.KindMemberJoin:
 		body = fmt.Sprintf("入群: %s 加入 %s", person(ev.Nick, ev.UserID), conversation(ev))
 		if ev.SubType == "invite" && ev.TargetNick != "" {

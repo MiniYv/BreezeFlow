@@ -19,6 +19,7 @@ type customFaceFake struct {
 	fetchErr   error
 	addSource  string
 	addName    string
+	addID      string
 	addErr     error
 	deleted    []string
 	deleteErr  error
@@ -37,7 +38,7 @@ func (f *customFaceFake) FetchCustomFaces(_ context.Context, _ int) ([]model.Cus
 
 func (f *customFaceFake) AddCustomFace(_ context.Context, source, name string) (string, error) {
 	f.addSource, f.addName = source, name
-	return "", f.addErr
+	return f.addID, f.addErr
 }
 
 func (f *customFaceFake) DeleteCustomFace(_ context.Context, faceID string) error {
@@ -141,20 +142,36 @@ func TestCustomFaceFetchAndDetail(t *testing.T) {
 	if res.Retcode != model.RetOK {
 		t.Fatalf("fetch: %+v", res)
 	}
-	list, ok := res.Data.([]map[string]any)
+	list, ok := res.Data.([]string)
 	if !ok || len(list) != 2 {
 		t.Fatalf("fetch payload shape: %+v", res.Data)
 	}
-	if list[0]["face_id"] != "10001_0_0_0_AAAABBBBCCCCDDDDEEEEFFFF00001111_0_0" || list[0]["url"] != "http://x/a.png" {
-		t.Fatalf("fetch[0]: %+v", list[0])
+	if list[0] != "http://x/a.png" || list[1] != "http://x/b.png" {
+		t.Fatalf("fetch urls: %+v", list)
+	}
+
+	res = execFace(t, r, "fetch_custom_face", map[string]any{"count": 10, "return_type": "id"})
+	if res.Retcode != model.RetOK {
+		t.Fatalf("fetch ids: %+v", res)
+	}
+	ids, ok := res.Data.([]string)
+	if !ok || len(ids) != 2 || ids[0] != "10001_0_0_0_AAAABBBBCCCCDDDDEEEEFFFF00001111_0_0" {
+		t.Fatalf("fetch ids payload: %+v", res.Data)
 	}
 
 	res = execFace(t, r, "fetch_custom_face_detail", map[string]any{"face_id": "10001_0_0_0_AAAABBBBCCCCDDDDEEEEFFFF00001111_0_0"})
 	if res.Retcode != model.RetOK {
 		t.Fatalf("detail by resId: %+v", res)
 	}
-	if got := res.Data.(map[string]any)["desc"]; got != "a" {
-		t.Fatalf("detail desc: %+v", res.Data)
+	details, ok := res.Data.([]map[string]any)
+	if !ok || len(details) != 1 {
+		t.Fatalf("detail payload shape: %+v", res.Data)
+	}
+	if got := details[0]["desc"]; got != "a" {
+		t.Fatalf("detail desc: %+v", details[0])
+	}
+	if got := details[0]["resId"]; got != "10001_0_0_0_AAAABBBBCCCCDDDDEEEEFFFF00001111_0_0" {
+		t.Fatalf("detail resId: %+v", details[0])
 	}
 
 	// md5 lookup is case-insensitive.
@@ -203,14 +220,22 @@ func TestCustomFaceSend(t *testing.T) {
 func TestCustomFaceMutators(t *testing.T) {
 	f := &customFaceFake{faces: []model.CustomFace{
 		{FaceID: "r1", MD5: "AAAABBBBCCCCDDDDEEEEFFFF00001111", URL: "http://x/a.png"},
-	}}
+	}, addID: "10001_0_0_0_AAAABBBBCCCCDDDDEEEEFFFF00001111_0_0"}
 	r := actions.Build(f)
 
-	if res := execFace(t, r, "add_custom_face", map[string]any{"file": "http://x/i.png", "name": "hi"}); res.Retcode != model.RetOK {
+	res := execFace(t, r, "add_custom_face", map[string]any{"file": "http://x/i.png", "name": "hi"})
+	if res.Retcode != model.RetOK {
 		t.Fatalf("add: %+v", res)
 	}
 	if f.addSource != "http://x/i.png" || f.addName != "hi" {
 		t.Fatalf("add args: %q %q", f.addSource, f.addName)
+	}
+	data, ok := res.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("add payload shape: %+v", res.Data)
+	}
+	if data["emoji_id"] != f.addID || data["face_id"] != f.addID {
+		t.Fatalf("add response ids: %+v", data)
 	}
 
 	if res := execFace(t, r, "delete_custom_face", map[string]any{"face_id": "r1"}); res.Retcode != model.RetOK {

@@ -1665,9 +1665,8 @@ func (l *qqLink) groupRequestEvent(t map[string]any, svc *qq.Service, selfUIN in
 	if groupCode == 0 || seq == "" {
 		return model.Event{}, false
 	}
-	// The kernel notify list mixes join requests, kicks and leaves; type is the
-	// 1-based GroupNotifyType enum. Only the request and leave kinds map here,
-	// everything else (invites, admin changes) is left to the group watch.
+	// The kernel notify list mixes requests, kicks and leaves; type is the
+	// 1-based GroupNotifyType enum, so only request and leave kinds map here.
 	ev := model.Event{
 		GroupID: groupCode,
 		Nick:    nick,
@@ -1677,6 +1676,14 @@ func (l *qqLink) groupRequestEvent(t map[string]any, svc *qq.Service, selfUIN in
 		ev.UserID = l.uinOf(svc, uid, selfUIN)
 	}
 	switch parseNumericID(typ) {
+	case 1: // INVITED_BY_MEMBER: invitation addressed to this account
+		ev.Kind = model.KindGroupInvite
+		ev.SubType = "invite"
+		ev.InvitedID = selfUIN
+		ev.Flag = model.EncodeGroupFlag(groupCode, seq, typ)
+		if g, ok := t["group"].(map[string]any); ok {
+			ev.GroupName = anyStr(g["groupName"])
+		}
 	case 7: // REQUEST_JOIN_NEED_ADMINI_STRATOR_PASS: join request
 		ev.Kind = model.KindGroupAddRequest
 		ev.SubType = "add"

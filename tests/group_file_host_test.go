@@ -84,7 +84,11 @@ func (b *gfHostBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case "groupFileCreateFolder":
 		b.createArgs = append(b.createArgs, gfRawJSONs(req.Args)...)
-		gfHostRespond(w, map[string]any{"retCode": 0, "retMsg": "success", "folderId": "d-new", "folderName": "docs"})
+		gfHostRespond(w, map[string]any{
+			"retCode": 0, "retMsg": "success", "folderId": "d-new", "folderName": "docs",
+			"folderPath": "/docs", "createTime": 123, "modifyTime": 456,
+			"createUin": 10001, "modifyUin": 10002,
+		})
 	case "groupFileMove":
 		b.moveArgs = append(b.moveArgs, gfRawJSONs(req.Args)...)
 		gfHostRespond(w, map[string]any{"retCode": 0, "retMsg": "success"})
@@ -155,6 +159,13 @@ func TestHostCreateGroupFolder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "d-new", info.FolderID)
 	require.Equal(t, "docs", info.FolderName)
+	require.Equal(t, "/docs", info.FolderPath)
+	require.Equal(t, int64(123), info.CreateTime)
+	require.Equal(t, int64(456), info.ModifyTime)
+	require.Equal(t, int64(10001), info.CreateUin)
+	require.Equal(t, int64(10002), info.ModifyUin)
+	require.Equal(t, 0, info.RetCode)
+	require.Equal(t, "success", info.RetMsg)
 	require.Len(t, br.createArgs, 2, "create must pass group code and name")
 	require.Equal(t, "30001", br.createArgs[0])
 	require.Equal(t, "docs", br.createArgs[1])
@@ -169,7 +180,7 @@ func TestHostCreateGroupFolder(t *testing.T) {
 func TestHostMoveGroupFile(t *testing.T) {
 	svc, br := newGFHostService(t)
 
-	err := svc.MoveGroupFile(context.Background(), 30001, "f-1", "d-1")
+	err := svc.MoveGroupFile(context.Background(), 30001, "f-1", "/", "d-1")
 	require.NoError(t, err)
 	require.Len(t, br.moveArgs, 5, "move must pass group, bus id, file list, current and target dir")
 	require.Equal(t, "30001", br.moveArgs[0])
@@ -182,11 +193,17 @@ func TestHostMoveGroupFile(t *testing.T) {
 func TestHostUploadReturnsClearError(t *testing.T) {
 	svc, _ := newGFHostService(t)
 
-	if _, err := svc.UploadGroupFile(context.Background(), 30001, "/tmp/a.bin", "a.bin", "/"); err == nil {
+	if _, err := svc.UploadGroupFile(context.Background(), 30001, "/tmp/a.bin", "a.bin", "/", true); err == nil {
 		t.Fatal("group upload must fail with a clear error")
 	}
-	if _, err := svc.UploadPrivateFile(context.Background(), 10002, "/tmp/a.bin", "a.bin"); err == nil {
+	if _, err := svc.UploadPrivateFile(context.Background(), 10002, "/tmp/a.bin", "a.bin", true); err == nil {
 		t.Fatal("private upload must fail with a clear error")
+	}
+	if _, err := svc.UploadGroupFile(context.Background(), 30001, "/tmp/a.bin", "a.bin", "/", false); err == nil {
+		t.Fatal("upload_file=false must fail explicitly instead of uploading")
+	}
+	if _, err := svc.UploadPrivateFile(context.Background(), 10002, "/tmp/a.bin", "a.bin", false); err == nil {
+		t.Fatal("private upload_file=false must fail explicitly instead of uploading")
 	}
 }
 

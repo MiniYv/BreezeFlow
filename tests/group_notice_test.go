@@ -21,15 +21,16 @@ type noticeDeps struct {
 
 	shutRes   []map[string]any
 	shutErr   error
-	noticeRes []map[string]any
-	noticeErr error
-	sendErr   error
+	noticeRes   []map[string]any
+	noticeErr   error
+	noticeCount []int32
+	noticeID    string
+	sendErr     error
 }
 
 type sentNotice struct {
 	groupID int64
-	content string
-	image   string
+	opt     model.GroupNoticeOptions
 }
 
 func (d *noticeDeps) SelfID() int64                { return 10001 }
@@ -104,14 +105,15 @@ func (d *noticeDeps) GroupShutList(_ context.Context, groupID int64) ([]map[stri
 	return d.shutRes, d.shutErr
 }
 
-func (d *noticeDeps) GroupNotice(_ context.Context, groupID int64) ([]map[string]any, error) {
+func (d *noticeDeps) GroupNotice(_ context.Context, groupID int64, count int32) ([]map[string]any, error) {
 	d.notices = append(d.notices, groupID)
+	d.noticeCount = append(d.noticeCount, count)
 	return d.noticeRes, d.noticeErr
 }
 
-func (d *noticeDeps) SendGroupNotice(_ context.Context, groupID int64, content, image string) error {
-	d.sent = append(d.sent, sentNotice{groupID: groupID, content: content, image: image})
-	return d.sendErr
+func (d *noticeDeps) SendGroupNotice(_ context.Context, groupID int64, opt model.GroupNoticeOptions) (string, error) {
+	d.sent = append(d.sent, sentNotice{groupID: groupID, opt: opt})
+	return d.noticeID, d.sendErr
 }
 
 func run(t *testing.T, r *actions.Registry, action string, params map[string]any) model.ActionResult {
@@ -251,7 +253,7 @@ func TestSendGroupNoticeOK(t *testing.T) {
 		t.Fatalf("host call missing: %+v", d.sent)
 	}
 	got := d.sent[0]
-	if got.groupID != 30001 || got.content != "hello world" || got.image != "/tmp/pic.png" {
+	if got.groupID != 30001 || got.opt.Content != "hello world" || got.opt.Image != "/tmp/pic.png" {
 		t.Fatalf("host got wrong args: %+v", got)
 	}
 }

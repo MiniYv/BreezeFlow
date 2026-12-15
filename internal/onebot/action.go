@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -264,6 +265,19 @@ func (e *Engine) Friends(ctx context.Context) ([]model.Friend, error) {
 	return e.host.Friends(ctx)
 }
 
+// FriendsWithOptions applies the profile/cache flags when the host supports them.
+func (e *Engine) FriendsWithOptions(ctx context.Context, withProfile, noCache bool) ([]model.Friend, error) {
+	if !e.online.Load() {
+		return nil, fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	if h, ok := e.host.(interface {
+		FriendsWithOptions(context.Context, bool, bool) ([]model.Friend, error)
+	}); ok {
+		return h.FriendsWithOptions(ctx, withProfile, noCache)
+	}
+	return e.host.Friends(ctx)
+}
+
 func (e *Engine) Groups(ctx context.Context, force bool) ([]model.Group, error) {
 	if !e.online.Load() {
 		return nil, fmt.Errorf("%w: no active session", model.ErrOffline)
@@ -341,6 +355,20 @@ func (e *Engine) HandleGroupRequest(ctx context.Context, flag string, approve bo
 	return e.host.HandleGroupRequest(ctx, flag, approve, reason)
 }
 
+// HandleGroupRequestTyped forwards the OneBot request type/sub_type to hosts that validate them.
+func (e *Engine) HandleGroupRequestTyped(ctx context.Context, flag, reqType, subType string, approve bool, reason string) error {
+	if !e.online.Load() {
+		return fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	if h, ok := e.host.(interface {
+		HandleGroupRequestTyped(context.Context, string, string, string, bool, string) error
+	}); ok {
+		return h.HandleGroupRequestTyped(ctx, flag, reqType, subType, approve, reason)
+	}
+	// Hosts that only know flags still get the authoritative kind from the flag.
+	return e.host.HandleGroupRequest(ctx, flag, approve, reason)
+}
+
 // History answers a history request with projected messages, newest first as the
 // client returns them. Each one is stored under the same id the live path would
 // give it, so a consumer can follow up with get_msg on any of them.
@@ -408,6 +436,121 @@ func (e *Engine) ExecuteJSON(ctx context.Context, raw []byte) model.ActionResult
 		return model.Fail(model.RetBadRequest, "action is required")
 	}
 	return e.Execute(ctx, req)
+}
+
+// GroupHistoryAt reads a group page anchored at a sequence. Hosts without native
+// seq paging fall back to a recent window filtered here.
+func (e *Engine) GroupHistoryAt(ctx context.Context, groupID int64, count int, anchorSeq int64, reverse bool) ([]map[string]any, error) {
+	if !e.online.Load() {
+		return nil, fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	if p, ok := e.host.(interface {
+		HistoryAt(context.Context, int64, int, int64, bool) ([]model.Event, error)
+	}); ok {
+		evs, err := p.HistoryAt(ctx, groupID, count, anchorSeq, reverse)
+		if err != nil {
+			return nil, err
+		}
+		return e.projectHistoryEvents(evs), nil
+	}
+	msgs, err := e.History(ctx, groupID, 200)
+	if err != nil {
+		return nil, err
+	}
+	return filterProjectedHistory(msgs, count, anchorSeq, reverse), nil
+}
+
+// PrivateHistoryAt reads a private page anchored at a sequence.
+func (e *Engine) PrivateHistoryAt(ctx context.Context, userID int64, count int, anchorSeq int64, reverse bool) ([]map[string]any, error) {
+	if !e.online.Load() {
+		return nil, fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	if p, ok := e.host.(interface {
+		HistoryPrivateAt(context.Context, int64, int, int64, bool) ([]model.Event, error)
+	}); ok {
+		evs, err := p.HistoryPrivateAt(ctx, userID, count, anchorSeq, reverse)
+		if err != nil {
+			return nil, err
+		}
+		return e.projectHistoryEvents(evs), nil
+	}
+	msgs, err := e.PrivateHistory(ctx, userID, 200)
+	if err != nil {
+		return nil, err
+	}
+	return filterProjectedHistory(msgs, count, anchorSeq, reverse), nil
+}
+
+// projectHistoryEvents projects and stores history events like live messages.
+func (e *Engine) projectHistoryEvents(evs []model.Event) []map[string]any {
+	out := make([]map[string]any, 0, len(evs))
+	for _, ev := range evs {
+		payload, perr := e.projectWithSelf(ev, e.cfg.MessageFormat, true)
+		if perr != nil || payload == nil {
+			continue
+		}
+		e.rememberMessage(ev, payload)
+		out = append(out, payload)
+	}
+	return out
+}
+
+// filterProjectedHistory keeps one seq direction and orders the page ascending.
+func filterProjectedHistory(msgs []map[string]any, count int, anchorSeq int64, reverse bool) []map[string]any {
+	type row struct {
+		seq int64
+		msg map[string]any
+	}
+	rows := make([]row, 0, len(msgs))
+	for _, m := range msgs {
+		seq, ok := projectedSeq(m)
+		if !ok || seq <= 0 {
+			continue
+		}
+		if reverse {
+			if seq > anchorSeq {
+				continue
+			}
+		} else if seq < anchorSeq {
+			continue
+		}
+		rows = append(rows, row{seq: seq, msg: m})
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].seq < rows[j].seq })
+	if reverse {
+		if len(rows) > count {
+			rows = rows[len(rows)-count:]
+		}
+	} else if len(rows) > count {
+		rows = rows[:count]
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.msg)
+	}
+	return out
+}
+
+func projectedSeq(m map[string]any) (int64, bool) {
+	v, ok := m["message_seq"]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	case string:
+		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return i, err == nil
+	}
+	return 0, false
 }
 
 // sentPayload mirrors the event shape so a sent message is queryable by get_msg.

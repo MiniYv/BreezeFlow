@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -96,6 +98,7 @@ func messageActions(deps Deps) []def {
 				Params: []ParamDoc{
 					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
 					{Name: "file_id", Type: "string", Required: true, Desc: "文件 ID"},
+					{Name: "busid", Type: "integer", Desc: "文件业务 ID（busid），不传则自动探测"},
 				},
 				Returns: "{\"url\": http 地址}",
 			},
@@ -108,11 +111,13 @@ func messageActions(deps Deps) []def {
 				Name: "get_private_file_url", Category: "消息", Summary: "获取私聊文件下载地址",
 				Params: []ParamDoc{
 					{Name: "file_id", Type: "string", Required: true, Desc: "文件 ID"},
+					{Name: "user_id", Type: "integer", Desc: "私聊对方 QQ 号（可选）"},
+					{Name: "file_hash", Type: "string", Desc: "文件 hash，缓存未命中时用于向 QQ 查询下载地址"},
 				},
 				Returns: "{\"url\": http 地址}",
 			},
-			run: func(_ context.Context, p map[string]json.RawMessage) model.ActionResult {
-				return runFileURL(deps, p)
+			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
+				return runFileURL(ctx, deps, p)
 			},
 		},
 		{
@@ -132,8 +137,11 @@ func messageActions(deps Deps) []def {
 				Params: []ParamDoc{
 					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
 					{Name: "count", Type: "integer", Required: false, Desc: "条数，默认 20，上限 200"},
+					{Name: "message_id", Type: "integer", Desc: "锚点消息 ID（可为负）；省略时取最新"},
+					{Name: "message_seq", Type: "integer", Desc: "锚点消息序号；message_id 未提供时使用"},
+					{Name: "reverse_order", Type: "boolean", Desc: "仅指定锚点时生效；true 取锚点及更旧消息，false 取锚点及更新消息，默认 true"},
 				},
-				Returns: "{\"messages\": [消息对象...]}（最新在前，与实时事件同格式）",
+				Returns: "{\"messages\": [消息对象...]}（无锚点最新在前；有锚点按时间升序，与实时事件同格式）",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				return runGroupHistory(ctx, deps, p)
@@ -146,8 +154,11 @@ func messageActions(deps Deps) []def {
 				Params: []ParamDoc{
 					{Name: "user_id", Type: "integer", Required: true, Desc: "QQ 号"},
 					{Name: "count", Type: "integer", Required: false, Desc: "条数，默认 20，上限 200"},
+					{Name: "message_id", Type: "integer", Desc: "锚点消息 ID（可为负）；省略时取最新"},
+					{Name: "message_seq", Type: "integer", Desc: "锚点消息序号；message_id 未提供时使用"},
+					{Name: "reverse_order", Type: "boolean", Desc: "仅指定锚点时生效；true 取锚点及更旧消息，false 取锚点及更新消息，默认 true"},
 				},
-				Returns: "{\"messages\": [消息对象...]}（最新在前，与实时事件同格式）",
+				Returns: "{\"messages\": [消息对象...]}（无锚点最新在前；有锚点按时间升序，与实时事件同格式）",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				return runPrivateHistory(ctx, deps, p)
@@ -278,35 +289,192 @@ func hostFailure(err error) model.ActionResult {
 	}
 }
 
-// runGroupHistory answers a history request with the newest messages of a group.
-//
-// History is addressed by group plus a count, not by message id: a consumer pages
-// backwards from "now", which is the only way history is ever asked for. The
-// elements come back projected exactly like live messages, so an @ stays an at
-// segment and get_msg on any returned id answers with the real body.
+// historyPage is the optional host capability to read a page anchored at a seq.
+type historyPage interface {
+	GroupHistoryAt(ctx context.Context, groupID int64, count int, anchorSeq int64, reverse bool) ([]map[string]any, error)
+	PrivateHistoryAt(ctx context.Context, userID int64, count int, anchorSeq int64, reverse bool) ([]map[string]any, error)
+}
+
+type historyAnchor struct {
+	messageID     int64
+	messageSeq    int64
+	hasMessageID  bool
+	hasMessageSeq bool
+	reverse       bool
+}
+
+// parseHistoryAnchor reads the shared history params and records presence.
+func parseHistoryAnchor(b *actionkit.Builder) historyAnchor {
+	msgID, hasID := b.Int("message_id", actionkit.AllowNegative())
+	msgSeq, hasSeq := b.Int("message_seq", actionkit.NonNegative())
+	return historyAnchor{
+		messageID:     msgID,
+		messageSeq:    msgSeq,
+		hasMessageID:  hasID && msgID != 0,
+		hasMessageSeq: hasSeq && msgSeq > 0,
+		reverse:       b.BoolDefault("reverse_order", true),
+	}
+}
+
+// resolveAnchorSeq maps the requested anchor to a QQ sequence; known=false means
+// the anchor cannot be resolved to this conversation, so the page is empty.
+func resolveAnchorSeq(deps Deps, groupID, userID int64, a historyAnchor) (seq int64, anchored, known bool) {
+	if a.hasMessageID {
+		rec, ok := deps.Lookup(int32(a.messageID))
+		if !ok || rec.Seq <= 0 {
+			return 0, true, false
+		}
+		if groupID > 0 {
+			if rec.GroupID != groupID {
+				return 0, true, false
+			}
+		} else if rec.GroupID != 0 || rec.PeerID != userID {
+			return 0, true, false
+		}
+		return rec.Seq, true, true
+	}
+	if a.hasMessageSeq {
+		return a.messageSeq, true, true
+	}
+	return 0, false, true
+}
+
+func historyCount(count int64) int {
+	n := int(count)
+	if n <= 0 {
+		n = 20
+	}
+	return n
+}
+
+func anchoredResult(list []map[string]any) model.ActionResult {
+	if list == nil {
+		list = []map[string]any{}
+	}
+	return model.OK(map[string]any{"messages": list})
+}
+
+// runGroupHistory answers a history request with group messages, either the
+// newest page or a page anchored at message_id/message_seq.
 func runGroupHistory(ctx context.Context, deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	b := actionkit.New(p)
 	groupID, _ := b.Int("group_id")
 	count, _ := b.Int("count")
+	anchor := parseHistoryAnchor(b)
 	if b.Failed() {
 		return model.Fail(model.RetBadRequest, "%s", b.Error())
 	}
 	if groupID <= 0 {
 		return model.Fail(model.RetBadRequest, "group_id: is required")
 	}
-	n := int(count)
-	if n <= 0 {
-		n = 20
+	if anchor.hasMessageID && anchor.messageID != int64(int32(anchor.messageID)) {
+		return model.Fail(model.RetBadRequest, "message_id must be a signed 32-bit runtime message ID")
 	}
-	msgs, err := deps.History(ctx, groupID, n)
+	n := historyCount(count)
+	anchorSeq, anchored, known := resolveAnchorSeq(deps, groupID, 0, anchor)
+	if !anchored {
+		msgs, err := deps.History(ctx, groupID, n)
+		if err != nil {
+			return model.Fail(model.RetFailed, "history: %v", err)
+		}
+		list, err := historyList(msgs)
+		if err != nil {
+			return model.Fail(model.RetInternal, "history: %v", err)
+		}
+		return model.OK(map[string]any{"messages": list})
+	}
+	if !known {
+		return anchoredResult(nil)
+	}
+	var list []map[string]any
+	var err error
+	if h, ok := deps.(historyPage); ok {
+		list, err = h.GroupHistoryAt(ctx, groupID, n, anchorSeq, anchor.reverse)
+	} else {
+		list, err = localAnchoredHistory(ctx, deps, true, groupID, 0, n, anchorSeq, anchor.reverse)
+	}
 	if err != nil {
 		return model.Fail(model.RetFailed, "history: %v", err)
 	}
+	return anchoredResult(list)
+}
+
+// localAnchoredHistory filters a recent window for hosts without seq paging.
+func localAnchoredHistory(ctx context.Context, deps Deps, group bool, groupID, userID int64, n int, anchorSeq int64, reverse bool) ([]map[string]any, error) {
+	var msgs any
+	var err error
+	// The host caps history reads at 200 rows, so ask for that whole window.
+	if group {
+		msgs, err = deps.History(ctx, groupID, 200)
+	} else {
+		msgs, err = deps.PrivateHistory(ctx, userID, 200)
+	}
+	if err != nil {
+		return nil, err
+	}
 	list, err := historyList(msgs)
 	if err != nil {
-		return model.Fail(model.RetInternal, "history: %v", err)
+		return nil, err
 	}
-	return model.OK(map[string]any{"messages": list})
+	return filterAnchored(list, n, anchorSeq, reverse), nil
+}
+
+// filterAnchored keeps one direction of a descending list and orders it ascending.
+func filterAnchored(list []map[string]any, count int, anchorSeq int64, reverse bool) []map[string]any {
+	type row struct {
+		seq int64
+		msg map[string]any
+	}
+	rows := make([]row, 0, len(list))
+	for _, m := range list {
+		seq, ok := historySeq(m)
+		if !ok || seq <= 0 {
+			continue
+		}
+		if reverse {
+			if seq > anchorSeq {
+				continue
+			}
+		} else if seq < anchorSeq {
+			continue
+		}
+		rows = append(rows, row{seq: seq, msg: m})
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].seq < rows[j].seq })
+	if reverse {
+		if len(rows) > count {
+			rows = rows[len(rows)-count:]
+		}
+	} else if len(rows) > count {
+		rows = rows[:count]
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.msg)
+	}
+	return out
+}
+
+func historySeq(m map[string]any) (int64, bool) {
+	v, ok := m["message_seq"]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	case string:
+		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return i, err == nil
+	}
+	return 0, false
 }
 
 func runGetMsg(deps Deps, p map[string]json.RawMessage) model.ActionResult {
@@ -362,6 +530,7 @@ func runGroupFileURL(ctx context.Context, deps Deps, p map[string]json.RawMessag
 		b.Required("group_id")
 	}
 	fileID, _ := b.Str("file_id")
+	busID, _ := b.Int("busid", actionkit.NonNegative(), actionkit.Max(1<<31-1))
 	if b.Failed() || fileID == "" {
 		if b.Failed() {
 			return model.Fail(model.RetBadRequest, "%s", b.Error())
@@ -370,6 +539,17 @@ func runGroupFileURL(ctx context.Context, deps Deps, p map[string]json.RawMessag
 	}
 	if url, ok := deps.MediaURL(fileID); ok && url != "" {
 		return model.OK(map[string]any{"url": url, "file_id": fileID})
+	}
+	if busID > 0 {
+		if h, ok := deps.(interface {
+			GroupFileURLBus(context.Context, int64, string, int32) (string, error)
+		}); ok {
+			url, err := h.GroupFileURLBus(ctx, groupID, fileID, int32(busID))
+			if err != nil {
+				return hostFailure(err)
+			}
+			return model.OK(map[string]any{"url": url, "file_id": fileID})
+		}
 	}
 	if h, ok := deps.(interface {
 		GroupFileURL(context.Context, int64, string) (string, error)
@@ -383,19 +563,40 @@ func runGroupFileURL(ctx context.Context, deps Deps, p map[string]json.RawMessag
 	return model.Fail(model.RetFailed, "file not available: id=%s", fileID)
 }
 
-// runFileURL answers the two file-url actions from the media cache. A consumer
-// calls them when a file segment carried no http address of its own.
-func runFileURL(deps Deps, p map[string]json.RawMessage) model.ActionResult {
+// runFileURL answers the private file-url action from the media cache, then from
+// the host's native OIDB lookup when a file hash was supplied.
+func runFileURL(ctx context.Context, deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	b := actionkit.New(p)
 	fileID, _ := b.Str("file_id")
+	userID, _ := b.Int("user_id", actionkit.NonNegative())
+	fileHash, _ := b.Str("file_hash")
 	if b.Failed() || fileID == "" {
+		if b.Failed() {
+			return model.Fail(model.RetBadRequest, "%s", b.Error())
+		}
 		return model.Fail(model.RetBadRequest, "file_id is required")
 	}
-	url, ok := deps.MediaURL(fileID)
-	if !ok {
-		return model.Fail(model.RetFailed, "file not available: id=%s", fileID)
+	fileHash = strings.TrimSpace(fileHash)
+	if url, ok := deps.MediaURL(fileID); ok && url != "" {
+		return model.OK(map[string]any{"url": url, "file_id": fileID})
 	}
-	return model.OK(map[string]any{"url": url, "file_id": fileID})
+	if fileHash != "" {
+		if url, ok := deps.MediaURL(fileHash); ok && url != "" {
+			return model.OK(map[string]any{"url": url, "file_id": fileID})
+		}
+	}
+	if fileHash != "" {
+		if h, ok := deps.(interface {
+			PrivateFileURL(context.Context, int64, string, string) (string, error)
+		}); ok {
+			url, err := h.PrivateFileURL(ctx, userID, fileID, fileHash)
+			if err != nil {
+				return hostFailure(err)
+			}
+			return model.OK(map[string]any{"url": url, "file_id": fileID})
+		}
+	}
+	return model.Fail(model.RetFailed, "file not available: id=%s", fileID)
 }
 
 // minimalMsgPayload builds a get_msg answer for a record without stored body.
@@ -469,25 +670,43 @@ func runPrivateHistory(ctx context.Context, deps Deps, p map[string]json.RawMess
 	b := actionkit.New(p)
 	userID, _ := b.Int("user_id")
 	count, _ := b.Int("count")
+	anchor := parseHistoryAnchor(b)
 	if b.Failed() {
 		return model.Fail(model.RetBadRequest, "%s", b.Error())
 	}
 	if userID <= 0 {
 		return model.Fail(model.RetBadRequest, "user_id: is required")
 	}
-	n := int(count)
-	if n <= 0 {
-		n = 20
+	if anchor.hasMessageID && anchor.messageID != int64(int32(anchor.messageID)) {
+		return model.Fail(model.RetBadRequest, "message_id must be a signed 32-bit runtime message ID")
 	}
-	msgs, err := deps.PrivateHistory(ctx, userID, n)
+	n := historyCount(count)
+	anchorSeq, anchored, known := resolveAnchorSeq(deps, 0, userID, anchor)
+	if !anchored {
+		msgs, err := deps.PrivateHistory(ctx, userID, n)
+		if err != nil {
+			return model.Fail(model.RetFailed, "history: %v", err)
+		}
+		list, err := historyList(msgs)
+		if err != nil {
+			return model.Fail(model.RetInternal, "history: %v", err)
+		}
+		return model.OK(map[string]any{"messages": list})
+	}
+	if !known {
+		return anchoredResult(nil)
+	}
+	var list []map[string]any
+	var err error
+	if h, ok := deps.(historyPage); ok {
+		list, err = h.PrivateHistoryAt(ctx, userID, n, anchorSeq, anchor.reverse)
+	} else {
+		list, err = localAnchoredHistory(ctx, deps, false, 0, userID, n, anchorSeq, anchor.reverse)
+	}
 	if err != nil {
 		return model.Fail(model.RetFailed, "history: %v", err)
 	}
-	list, err := historyList(msgs)
-	if err != nil {
-		return model.Fail(model.RetInternal, "history: %v", err)
-	}
-	return model.OK(map[string]any{"messages": list})
+	return anchoredResult(list)
 }
 
 // runInjectMessage builds a synthetic message event and publishes it through the

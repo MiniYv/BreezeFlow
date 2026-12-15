@@ -143,6 +143,28 @@ func (s *Service) RecentRaw(ctx context.Context, chatType int, peerUID string, c
 	return s.resolveSentFileIDs(chatType, peerUID, reply.MsgList), nil
 }
 
+// RawMsgsFromSeq returns QQ's raw reply for messages around one sequence.
+func (s *Service) RawMsgsFromSeq(ctx context.Context, chatType int, peerUID, seq string, count int, desc bool) ([]byte, error) {
+	if count <= 0 {
+		count = 20
+	}
+	var reply struct {
+		Result  int             `json:"result"`
+		ErrMsg  string          `json:"errMsg"`
+		MsgList json.RawMessage `json:"msgList"`
+	}
+	if err := s.Call("msgsBySeq", chatType, peerUID, seq, count, desc).Do(ctx, &reply); err != nil {
+		return nil, err
+	}
+	if reply.Result != 0 {
+		return nil, fmt.Errorf("QQ msgsBySeq result=%d %s", reply.Result, reply.ErrMsg)
+	}
+	if len(reply.MsgList) == 0 {
+		return []byte("[]"), nil
+	}
+	return s.resolveSentFileIDs(chatType, peerUID, reply.MsgList), nil
+}
+
 // resolveSentFileIDs swaps the server file uuid for the staged local path on
 // uploads this process just sent, so upload_private_file returns an id the
 // file-url resolver already understands.

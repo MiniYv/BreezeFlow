@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +31,13 @@ type friendAtom struct {
 	// fillInFlight dedups concurrent background fills for the same key, so a
 	// repeated command does not pile up goroutines (and napi refs) that leak.
 	fillInFlight sync.Map
+	// buddyDirtyUntil is a unixnano deadline armed by cache invalidation; list
+	// fetches during it force a server pull because QQ fires the change
+	// notification before its local list is refreshed.
+	buddyDirtyUntil atomic.Int64
+	// buddyDirtyGen increments on every invalidation so a pull=false fill that
+	// raced an invalidation drops its pre-change result instead of re-caching it.
+	buddyDirtyGen atomic.Uint64
 	// services caches the session service getters (getBuddyService etc). They
 	// are long-lived session objects; a per-call lookup costs submit round-trips
 	// that queue when QQ's JS thread is busy. The cached refs are never released
@@ -172,9 +180,17 @@ func (a *friendAtom) mapToArray(m NapiValue) ([]any, error) {
 		return nil, err
 	}
 	defer release(r)
-	// Prefer __bf_pick: one JS-side pass that extracts uid/uin/nick/remark and
-	// serializes, instead of per-field bridge calls (slow) or full JSON.stringify
-	// of the value graph (slow).
+	// Prefer the profile picker: it keeps baseInfo/vasInfo/commonExt fields
+	// that the lightweight __bf_pick helper drops.
+	if err := ensureJSQueue(a.napi); err == nil {
+		if s, perr := a.jsPickProfileList(r); perr == nil && s != "" {
+			var picked []any
+			if json.Unmarshal([]byte(s), &picked) == nil {
+				return picked, nil
+			}
+		}
+	}
+	// Fall back to __bf_pick when the profile picker is unavailable.
 	if s, perr := a.jsPick(r); perr == nil && s != "" {
 		var picked []any
 		if json.Unmarshal([]byte(s), &picked) == nil {
@@ -217,7 +233,48 @@ func (a *friendAtom) jsPick(v NapiValue) (string, error) {
 	return a.napi.ReadString(r)
 }
 
-// jsPickBuddy runs the C shell's __bf_pickBuddy (buddy-list field extraction).
+// jsPickProfileList runs the JS profile picker over the [key,value] array.
+func (a *friendAtom) jsPickProfileList(v NapiValue) (string, error) {
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return "", err
+	}
+	defer release(g)
+	fn, err := a.napi.GetNamedProperty(g, "__goqPickProfileList")
+	if err != nil || fn == 0 || isNullishValue(a.napi, fn) {
+		release(fn)
+		return "", fmt.Errorf("__goqPickProfileList missing")
+	}
+	return callJSString(a.napi, fn, v)
+}
+
+// jsPickProfileOne serializes one native profile object through the JS picker.
+func (a *friendAtom) jsPickProfileOne(v NapiValue) (map[string]any, error) {
+	if err := ensureJSQueue(a.napi); err != nil {
+		return nil, err
+	}
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return nil, err
+	}
+	defer release(g)
+	fn, err := a.napi.GetNamedProperty(g, "__goqPickProfileOne")
+	if err != nil || fn == 0 || isNullishValue(a.napi, fn) {
+		release(fn)
+		return nil, fmt.Errorf("__goqPickProfileOne missing")
+	}
+	s, err := callJSString(a.napi, fn, v)
+	if err != nil || s == "" {
+		return nil, fmt.Errorf("profile picker empty")
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// jsPickBuddy runs the JS buddy-list picker, falling back to __bf_pickBuddy.
 func (a *friendAtom) jsPickBuddy(v NapiValue) (string, error) {
 	g, err := a.napi.GetGlobal()
 	if err != nil {
@@ -225,6 +282,17 @@ func (a *friendAtom) jsPickBuddy(v NapiValue) (string, error) {
 		return "", err
 	}
 	defer release(g)
+	if err := ensureJSQueue(a.napi); err == nil {
+		if full, ferr := a.napi.GetNamedProperty(g, "__goqPickBuddyFull"); ferr == nil && full != 0 && !isNullishValue(a.napi, full) {
+			s, serr := callJSString(a.napi, full, v)
+			release(full)
+			if serr == nil && s != "" {
+				return s, nil
+			}
+		} else {
+			release(full)
+		}
+	}
 	pick, err := a.napi.GetNamedProperty(g, "__bf_pickBuddy")
 	if err != nil || pick == 0 {
 		diagLog(fmt.Sprintf("jsPickBuddy __bf_pickBuddy missing err=%v", err))
@@ -566,9 +634,12 @@ func (a *friendAtom) reshapeBuddyList(v NapiValue, flat bool) map[string]any {
 			Result     int    `json:"result"`
 			ErrMsg     string `json:"errMsg"`
 			Categories []struct {
-				ID   any      `json:"id"`
-				Name string   `json:"name"`
-				Uids []string `json:"uids"`
+				ID          any      `json:"id"`
+				Name        string   `json:"name"`
+				Count       int      `json:"count"`
+				SortID      any      `json:"sortId"`
+				OnlineCount int      `json:"onlineCount"`
+				Uids        []string `json:"uids"`
 			} `json:"categories"`
 		}
 		if json.Unmarshal([]byte(s), &raw) == nil {
@@ -578,9 +649,15 @@ func (a *friendAtom) reshapeBuddyList(v NapiValue, flat bool) map[string]any {
 			cats := make([]any, 0, len(raw.Categories))
 			for _, c := range raw.Categories {
 				uids := c.Uids
-				cat := map[string]any{"id": c.ID, "name": c.Name}
+				cat := map[string]any{"id": c.ID, "name": c.Name, "sortId": c.SortID, "onlineCount": c.OnlineCount}
+				count := c.Count
+				if count == 0 {
+					count = len(uids)
+				}
+				cat["count"] = count
 				if flat {
-					cat["count"] = len(uids)
+					// Keep uids per category so the host can map names and ids.
+					cat["uids"] = uids
 					for _, u := range uids {
 						flatUids = append(flatUids, u)
 					}
@@ -715,7 +792,8 @@ func (a *friendAtom) buddyList(params json.RawMessage) (any, error) {
 	pull := argBool(args, 0)
 	reqType := argInt(args, 1)
 	key := fmt.Sprintf("buddy:%v:%d", pull, reqType)
-	if v := asyncCache(&a.profileCache, &a.fillInFlight, key, func() any { return a.buddyListSync(pull, reqType) }); v != nil {
+	fill := a.listFill(pull, func(p bool) any { return a.buddyListSync(p, reqType) })
+	if v := asyncCache(&a.profileCache, &a.fillInFlight, key, fill); v != nil {
 		return v, nil
 	}
 	return map[string]any{"result": -1, "errMsg": "", "categories": []any{}, "buddyUids": []any{}}, nil
@@ -769,7 +847,8 @@ func (a *friendAtom) friendsWithCategory(params json.RawMessage) (any, error) {
 	args, _ := parseArgs(params)
 	pull := argBool(args, 0)
 	key := fmt.Sprintf("friendsCat:%v", pull)
-	if v := asyncCache(&a.profileCache, &a.fillInFlight, key, func() any { return a.friendsCatSync(pull) }); v != nil {
+	fill := a.listFill(pull, func(p bool) any { return a.friendsCatSync(p) })
+	if v := asyncCache(&a.profileCache, &a.fillInFlight, key, fill); v != nil {
 		return v, nil
 	}
 	return map[string]any{"categories": []any{}}, nil
@@ -860,9 +939,43 @@ func (a *friendAtom) startProfileFill(key string, uids []string) {
 	}
 }
 
+// buddyDirtyWindow bounds how long a list fetch after an invalidation forces a
+// server pull. QQ notifies the change before its local list catches up, so a
+// local pull during this window can return the pre-change list.
+const buddyDirtyWindow = 30 * time.Second
+
+// markBuddyDirty arms the forced-pull window; call it before clearing caches so
+// a fill racing the invalidation is still caught by the generation check.
+func (a *friendAtom) markBuddyDirty(now time.Time) {
+	a.buddyDirtyUntil.Store(now.Add(buddyDirtyWindow).UnixNano())
+	a.buddyDirtyGen.Add(1)
+}
+
+// effectivePull keeps an explicit pull=true and upgrades pull=false to a server
+// pull while the post-invalidation window is open.
+func (a *friendAtom) effectivePull(requested bool, now time.Time) bool {
+	return requested || now.UnixNano() < a.buddyDirtyUntil.Load()
+}
+
+// listFill builds the asyncCache fill closure for a buddy list read. The
+// effective pull is chosen when the fill actually runs, and a pull=false result
+// that raced an invalidation is dropped so it cannot re-cache stale data.
+func (a *friendAtom) listFill(requested bool, sync func(bool) any) func() any {
+	return func() any {
+		pull := a.effectivePull(requested, time.Now())
+		gen := a.buddyDirtyGen.Load()
+		out := sync(pull)
+		if !pull && a.buddyDirtyGen.Load() != gen {
+			return nil
+		}
+		return out
+	}
+}
+
 // invalidateBuddyCaches drops the buddyList, category and coreInfo entries so
 // the next get_friend_list re-fetches after a buddy add/delete.
 func (a *friendAtom) invalidateBuddyCaches() {
+	a.markBuddyDirty(time.Now())
 	a.profileCache.Range(func(k, _ any) bool {
 		key, _ := k.(string)
 		if strings.HasPrefix(key, "buddy:") || strings.HasPrefix(key, "friendsCat:") || strings.HasPrefix(key, "u_") {
@@ -878,6 +991,7 @@ func (a *friendAtom) invalidateFriendUid(uid string) {
 	if uid == "" {
 		return
 	}
+	a.markBuddyDirty(time.Now())
 	a.profileCache.Range(func(k, _ any) bool {
 		key, _ := k.(string)
 		if strings.HasPrefix(key, "buddy:") || strings.HasPrefix(key, "friendsCat:") {
@@ -981,9 +1095,142 @@ func (a *friendAtom) strangerProfileSync(args []any) any {
 	return out
 }
 
-// normStranger reproduces goq's norm(): nick from core/simple/detail/info,
-// sex and age coerced to numbers with the same ||-fallthrough.
+func mapAny(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
+}
+
+func strAny(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if v == nil {
+		return ""
+	}
+	return scalarStr(v)
+}
+
+func int32Any(v any) int32 {
+	switch x := v.(type) {
+	case float64:
+		return int32(x)
+	case int:
+		return int32(x)
+	case int32:
+		return x
+	case int64:
+		return int32(x)
+	case uint64:
+		return int32(x)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return int32(n)
+	}
+	return 0
+}
+
+func int64Any(v any) int64 {
+	switch x := v.(type) {
+	case float64:
+		return int64(x)
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int64:
+		return x
+	case uint64:
+		return int64(x)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n
+	}
+	return 0
+}
+
+func boolAny(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case int:
+		return x != 0
+	case int32:
+		return x != 0
+	case string:
+		return x == "true" || x == "1"
+	}
+	return false
+}
+
+func int32Map(m map[string]any, k string) int32 { return int32Any(m[k]) }
+
+// qqLevelOf computes QQ's numeric level from the native icon counters.
+func qqLevelOf(m map[string]any) int32 {
+	return int32Map(m, "penguinNum")*256 + int32Map(m, "crownNum")*64 +
+		int32Map(m, "sunNum")*16 + int32Map(m, "moonNum")*4 + int32Map(m, "starNum")
+}
+
+// flattenProfile turns the normalized native profile object into the flat keys
+// the host decodes for stranger info.
+func flattenProfile(picked map[string]any) map[string]any {
+	core := mapAny(picked["coreInfo"])
+	base := mapAny(picked["baseInfo"])
+	vas := mapAny(picked["vasInfo"])
+	ce := mapAny(picked["commonExt"])
+	ql := mapAny(picked["qqLevel"])
+	if len(ql) == 0 {
+		ql = mapAny(ce["qqLevel"])
+	}
+	level := qqLevelOf(ql)
+	nick := firstStr(strAny(core["nick"]), strAny(picked["nick"]))
+	sex := int32Any(base["sex"])
+	if sex == 0 {
+		sex = int32Any(picked["sex"])
+	}
+	age := int32Any(base["age"])
+	if age == 0 {
+		age = int32Any(picked["age"])
+	}
+	return map[string]any{
+		"uid":            firstStr(strAny(picked["uid"]), strAny(core["uid"])),
+		"uin":            firstStr(strAny(picked["uin"]), strAny(core["uin"])),
+		"nick":           nick,
+		"sex":            sex,
+		"age":            age,
+		"qid":            strAny(base["qid"]),
+		"remark":         strAny(core["remark"]),
+		"long_nick":      strAny(base["longNick"]),
+		"level":          level,
+		"qq_level":       level,
+		"qqLevel":        level,
+		"reg_time":       int64Any(ce["regTime"]),
+		"birthday_year":  int32Any(base["birthday_year"]),
+		"birthday_month": int32Any(base["birthday_month"]),
+		"birthday_day":   int32Any(base["birthday_day"]),
+		"is_qq_vip":      boolAny(vas["vipFlag"]),
+		"is_vip":         boolAny(vas["svipFlag"]),
+		"is_years_vip":   boolAny(vas["yearVipFlag"]),
+		"vip_level":      int32Any(vas["vipLevel"]),
+		"country":        strAny(ce["country"]),
+		"province":       strAny(ce["province"]),
+		"city":           strAny(ce["city"]),
+	}
+}
+
+// normStranger flattens the native detail profile, falling back to the old
+// minimal nick/sex/age extraction when the JS picker is unavailable.
 func (a *friendAtom) normStranger(v NapiValue) map[string]any {
+	if picked, err := a.jsPickProfileOne(v); err == nil && len(picked) > 0 {
+		out := flattenProfile(picked)
+		if out["nick"] != "" || out["uid"] != "" || out["qid"] != "" {
+			return out
+		}
+	}
 	d := a.objField(v, "detail")
 	if d == 0 {
 		d = v
@@ -1072,7 +1319,7 @@ func (a *friendAtom) friendDelete(params json.RawMessage) (any, error) {
 	}
 	obj, err := a.ser.goToJS(map[string]any{
 		"friendUid":   argString(args, 0),
-		"tempBlock":   false,
+		"tempBlock":   argBool(args, 1),
 		"tempBothDel": false,
 	})
 	if err != nil {

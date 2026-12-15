@@ -66,6 +66,135 @@ func (l *qqLink) HistoryPrivate(ctx context.Context, userID int64, count int) ([
 	return l.recentEvents(ctx, svc, qq.ChatPrivate, peerUID, selfUIN, count)
 }
 
+// HistoryAt reads a group page anchored at a sequence; reverse selects older
+// messages, otherwise newer ones. The page is returned in ascending time order.
+func (l *qqLink) HistoryAt(ctx context.Context, groupID int64, count int, anchorSeq int64, reverse bool) ([]model.Event, error) {
+	l.mu.Lock()
+	svc := l.svc
+	selfUIN := l.selfUIN
+	l.mu.Unlock()
+	if svc == nil {
+		return nil, fmt.Errorf("qq link: pipe not attached")
+	}
+	count = clampHistoryCount(count)
+	if anchorSeq <= 0 {
+		return l.recentEvents(ctx, svc, qq.ChatGroup, strconv.FormatInt(groupID, 10), selfUIN, count)
+	}
+	return l.anchoredEvents(ctx, svc, qq.ChatGroup, strconv.FormatInt(groupID, 10), selfUIN, count, anchorSeq, reverse)
+}
+
+// HistoryPrivateAt reads a private page anchored at a sequence.
+func (l *qqLink) HistoryPrivateAt(ctx context.Context, userID int64, count int, anchorSeq int64, reverse bool) ([]model.Event, error) {
+	l.mu.Lock()
+	svc := l.svc
+	selfUIN := l.selfUIN
+	l.mu.Unlock()
+	if svc == nil {
+		return nil, fmt.Errorf("qq link: pipe not attached")
+	}
+	count = clampHistoryCount(count)
+	peerUID, err := svc.ResolveUID(strconv.FormatInt(userID, 10))
+	if err != nil {
+		return nil, fmt.Errorf("resolve private history peer: %w", err)
+	}
+	if anchorSeq <= 0 {
+		return l.recentEvents(ctx, svc, qq.ChatPrivate, peerUID, selfUIN, count)
+	}
+	return l.anchoredEvents(ctx, svc, qq.ChatPrivate, peerUID, selfUIN, count, anchorSeq, reverse)
+}
+
+func clampHistoryCount(count int) int {
+	if count <= 0 {
+		count = 20
+	}
+	if count > historyMaxPages {
+		count = historyMaxPages
+	}
+	return count
+}
+
+// anchoredEvents fetches messages around anchorSeq, filters by direction, and
+// falls back to the recent window when the native seq read is unavailable.
+func (l *qqLink) anchoredEvents(ctx context.Context, svc *qq.Service, chatType int, peerUID string, selfUIN int64, count int, anchorSeq int64, reverse bool) ([]model.Event, error) {
+	limit := count * historyOverfetch
+	if limit > historyMaxPages {
+		limit = historyMaxPages
+	}
+	if limit < count {
+		limit = count
+	}
+	seq := strconv.FormatInt(anchorSeq, 10)
+	var lastErr error
+	// The native desc flag decides which side of the anchor is fetched; retry
+	// the opposite side once in case the runtime build interprets it inverted.
+	for i, desc := range []bool{reverse, !reverse} {
+		raw, err := svc.RawMsgsFromSeq(ctx, chatType, peerUID, seq, limit, desc)
+		if err != nil {
+			if i == 0 {
+				lastErr = err
+			}
+			continue
+		}
+		var rows []json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			if i == 0 {
+				lastErr = fmt.Errorf("qq link: history reply: %w", err)
+			}
+			continue
+		}
+		page := pickAnchored(l.sortHistoryEvents(l.historyEvents(rows, chatType, svc, selfUIN)), count, anchorSeq, reverse)
+		if len(page) > 0 {
+			return page, nil
+		}
+	}
+	recent, err := l.recentEvents(ctx, svc, chatType, peerUID, selfUIN, historyMaxPages)
+	if err != nil {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, err
+	}
+	return pickAnchored(l.sortHistoryEvents(recent), count, anchorSeq, reverse), nil
+}
+
+func (l *qqLink) sortHistoryEvents(events []model.Event) []model.Event {
+	out := dedupeHistory(events)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Seq != out[j].Seq && out[i].Seq != 0 && out[j].Seq != 0 {
+			return out[i].Seq < out[j].Seq
+		}
+		return out[i].Time.Before(out[j].Time)
+	})
+	return out
+}
+
+// pickAnchored keeps seqs on the requested side of the anchor and trims to the
+// count closest to the anchor.
+func pickAnchored(events []model.Event, count int, anchorSeq int64, reverse bool) []model.Event {
+	kept := make([]model.Event, 0, len(events))
+	for _, ev := range events {
+		if ev.Seq <= 0 {
+			continue
+		}
+		if reverse {
+			if ev.Seq > anchorSeq {
+				continue
+			}
+		} else if ev.Seq < anchorSeq {
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	if reverse {
+		if len(kept) > count {
+			kept = kept[len(kept)-count:]
+		}
+	} else if len(kept) > count {
+		kept = kept[:count]
+	}
+	return kept
+}
+
 // historyOverfetch is how many raw DB rows to read per requested message. The
 // local DB stores gray tips and null records alongside real messages, and the
 // native read type-filters some of them away, so a 1:1 read returns a short

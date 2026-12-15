@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
-// groupNotify is one native group system notice. Only the fields the OneBot
-// contract exposes are decoded; the rest stays on the bridge.
+// groupNotify is one native group system notice. user2 is the actor who
+// handled or triggered the notice; absent when the notice is still pending.
 type groupNotify struct {
 	Seq    string `json:"seq"`
 	Type   int    `json:"type"`
@@ -23,6 +25,10 @@ type groupNotify struct {
 		UID      string `json:"uid"`
 		NickName string `json:"nickName"`
 	} `json:"user1"`
+	User2 struct {
+		UID      string `json:"uid"`
+		NickName string `json:"nickName"`
+	} `json:"user2"`
 	Postscript string `json:"postscript"`
 }
 
@@ -39,9 +45,24 @@ type doubtFriend struct {
 	GroupCode string `json:"groupCode"`
 }
 
-// GroupSystemMsg returns group system notices filtered by status: pending keeps
-// unhandled rows, handled keeps processed ones, all keeps everything.
-func (s *Service) GroupSystemMsg(ctx context.Context, status string, count int32) ([]map[string]any, error) {
+// notifyUin resolves a conversation uid to the numeric account number; 0 when
+// the account is unknown so the OneBot shape stays numeric.
+func (s *Service) notifyUin(uid string) int64 {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return 0
+	}
+	uin, err := s.ResolveUin(uid)
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.ParseInt(strings.TrimSpace(uin), 10, 64)
+	return n
+}
+
+// GroupSystemMsg returns the LLOneBot-shaped invited/join request lists with
+// optional status, group and pending filters.
+func (s *Service) GroupSystemMsg(ctx context.Context, status string, count int32, groupID int64, onlyPending bool) (map[string]any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -67,24 +88,52 @@ func (s *Service) GroupSystemMsg(ctx context.Context, status string, count int32
 		}
 		notifies = wrapper.Notifies
 	}
-	out := make([]map[string]any, 0, len(notifies))
+	wantGroup := ""
+	if groupID > 0 {
+		wantGroup = strconv.FormatInt(groupID, 10)
+	}
+	invited := []map[string]any{}
+	joins := []map[string]any{}
 	for _, n := range notifies {
 		if !groupNotifyStatusMatch(status, n.Status) {
 			continue
 		}
-		out = append(out, map[string]any{
-			"request_id":     n.Seq,
-			"type":           n.Type,
-			"status":         n.Status,
-			"group_id":       n.Group.GroupCode,
-			"group_name":     n.Group.GroupName,
-			"requester_uid":  n.User1.UID,
-			"requester_nick": n.User1.NickName,
-			"message":        n.Postscript,
-			"checked":        n.Status != 1,
-		})
+		if onlyPending && n.Status != 1 {
+			continue
+		}
+		if wantGroup != "" && strings.TrimSpace(n.Group.GroupCode) != wantGroup {
+			continue
+		}
+		actor := s.notifyUin(n.User2.UID)
+		checked := n.Status != 1
+		switch n.Type {
+		case 1:
+			invited = append(invited, map[string]any{
+				"request_id":   parseNumericID(n.Seq),
+				"invitor_uin":  s.notifyUin(n.User1.UID),
+				"invitor_nick": n.User1.NickName,
+				"group_id":     parseNumericID(n.Group.GroupCode),
+				"group_name":   n.Group.GroupName,
+				"checked":      checked,
+				"actor":        actor,
+			})
+		case 7:
+			joins = append(joins, map[string]any{
+				"request_id":     parseNumericID(n.Seq),
+				"requester_uin":  s.notifyUin(n.User1.UID),
+				"requester_nick": n.User1.NickName,
+				"message":        n.Postscript,
+				"group_id":       parseNumericID(n.Group.GroupCode),
+				"group_name":     n.Group.GroupName,
+				"checked":        checked,
+				"actor":          actor,
+			})
+		}
 	}
-	return out, nil
+	return map[string]any{
+		"invited_requests": invited,
+		"join_requests":    joins,
+	}, nil
 }
 
 // DoubtFriendsAddRequest returns the pending suspicious-friend requests.
@@ -107,8 +156,11 @@ func (s *Service) DoubtFriendsAddRequest(ctx context.Context, count int32) ([]ma
 	}
 	out := make([]map[string]any, 0, len(reply.DoubtList))
 	for _, d := range reply.DoubtList {
+		reqTime, _ := strconv.ParseInt(strings.TrimSpace(d.ReqTime), 10, 64)
 		out = append(out, map[string]any{
 			"flag":       d.UID,
+			"uid":        d.UID,
+			"user_id":    s.notifyUin(d.UID),
 			"nick":       d.Nick,
 			"age":        d.Age,
 			"sex":        d.Sex,
@@ -117,6 +169,7 @@ func (s *Service) DoubtFriendsAddRequest(ctx context.Context, count int32) ([]ma
 			"reason":     d.Reason,
 			"group_code": d.GroupCode,
 			"time":       d.ReqTime,
+			"reqTime":    reqTime,
 			"type":       "doubt",
 		})
 	}

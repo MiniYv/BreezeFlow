@@ -18,17 +18,17 @@ import (
 // the actions stay registered but answer "unsupported" until it does.
 type GroupFileControl interface {
 	// UploadGroupFile uploads one file into a group directory and returns its id.
-	UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string) (string, error)
+	UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string, uploadFile bool) (string, error)
 	// UploadPrivateFile uploads one file to a private contact and returns its id.
-	UploadPrivateFile(ctx context.Context, userID int64, file, name string) (string, error)
+	UploadPrivateFile(ctx context.Context, userID int64, file, name string, uploadFile bool) (string, error)
 	// GroupRootFiles lists the group's root directory.
 	GroupRootFiles(ctx context.Context, groupID int64) (model.GroupFileListing, error)
 	// GroupFilesByFolder lists one directory of a group.
 	GroupFilesByFolder(ctx context.Context, groupID int64, folderID string) (model.GroupFileListing, error)
 	// CreateGroupFolder creates a directory and returns its info.
 	CreateGroupFolder(ctx context.Context, groupID int64, name, parentID string) (model.GroupFolderInfo, error)
-	// MoveGroupFile moves one file into targetFolderID; an empty target means root.
-	MoveGroupFile(ctx context.Context, groupID int64, fileID, targetFolderID string) error
+	// MoveGroupFile moves one file from parentDirectory into targetDirectory.
+	MoveGroupFile(ctx context.Context, groupID int64, fileID, parentDirectory, targetDirectory string) error
 }
 
 // fileControl returns the group-file capability, or nil when the host lacks it.
@@ -47,6 +47,7 @@ func groupFileActions(deps Deps) []def {
 					{Name: "file", Type: "string", Required: true, Desc: "本地路径、URL、Base64 或二进制流"},
 					{Name: "name", Type: "string", Desc: "文件名，默认取路径文件名"},
 					{Name: "folder", Type: "string", Desc: "目标目录 ID，默认根目录 /"},
+					{Name: "upload_file", Type: "boolean", Desc: "是否上传文件内容，默认 true"},
 				},
 				Returns: "{ file_id }",
 			},
@@ -65,6 +66,7 @@ func groupFileActions(deps Deps) []def {
 				if !b.Has("folder") {
 					folder, _ = b.Str("folder_id")
 				}
+				uploadFile := b.BoolDefault("upload_file", true)
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
@@ -78,7 +80,7 @@ func groupFileActions(deps Deps) []def {
 				if gf == nil {
 					return model.Fail(model.RetFailed, "当前消息源不支持群文件操作")
 				}
-				fileID, err := gf.UploadGroupFile(ctx, groupID, file, name, folder)
+				fileID, err := gf.UploadGroupFile(ctx, groupID, file, name, folder, uploadFile)
 				if err != nil {
 					return hostFailure(err)
 				}
@@ -92,6 +94,7 @@ func groupFileActions(deps Deps) []def {
 					{Name: "user_id", Type: "integer", Required: true, Desc: "接收者 QQ 号"},
 					{Name: "file", Type: "string", Required: true, Desc: "本地路径、URL、Base64 或二进制流"},
 					{Name: "name", Type: "string", Desc: "文件名，默认取路径文件名"},
+					{Name: "upload_file", Type: "boolean", Desc: "是否上传文件内容，默认 true"},
 				},
 				Returns: "{ file_id }",
 			},
@@ -106,6 +109,7 @@ func groupFileActions(deps Deps) []def {
 					b.Required("file")
 				}
 				name, _ := b.Str("name")
+				uploadFile := b.BoolDefault("upload_file", true)
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
@@ -116,7 +120,7 @@ func groupFileActions(deps Deps) []def {
 				if gf == nil {
 					return model.Fail(model.RetFailed, "当前消息源不支持群文件操作")
 				}
-				fileID, err := gf.UploadPrivateFile(ctx, userID, file, name)
+				fileID, err := gf.UploadPrivateFile(ctx, userID, file, name, uploadFile)
 				if err != nil {
 					return hostFailure(err)
 				}
@@ -154,7 +158,8 @@ func groupFileActions(deps Deps) []def {
 				Name: "get_group_files_by_folder", Category: "群文件", Summary: "获取指定目录文件列表",
 				Params: []ParamDoc{
 					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
-					{Name: "folder_id", Type: "string", Required: true, Desc: "目录 ID"},
+					{Name: "folder_id", Type: "string", Desc: "目录 ID（与 folder 二选一）"},
+					{Name: "folder", Type: "string", Desc: "目录 ID（folder_id 的别名，二选一）"},
 				},
 				Returns: "{ files: [...], folders: [...] }",
 			},
@@ -165,14 +170,15 @@ func groupFileActions(deps Deps) []def {
 					b.Required("group_id")
 				}
 				folderID, _ := b.Str("folder_id")
-				if !b.Has("folder_id") {
-					b.Required("folder_id")
+				folder, _ := b.Str("folder")
+				if folderID == "" {
+					folderID = folder
 				}
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
 				if folderID == "" {
-					return model.Fail(model.RetBadRequest, "folder_id is required")
+					return model.Fail(model.RetBadRequest, "folder_id or folder is required")
 				}
 				gf := fileControl(deps)
 				if gf == nil {
@@ -193,7 +199,7 @@ func groupFileActions(deps Deps) []def {
 					{Name: "name", Type: "string", Required: true, Desc: "目录名"},
 					{Name: "parent_id", Type: "string", Desc: "父目录 ID，默认根目录 /"},
 				},
-				Returns: "{ folder_id, folder_name }",
+				Returns: "{ result: { retCode, retMsg }, groupItem: { folderInfo: { folderId, folderName, folderPath, createTime, modifyTime, createUin, modifyUin } }, folder_id, folder_name }",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
@@ -223,7 +229,21 @@ func groupFileActions(deps Deps) []def {
 				if err != nil {
 					return hostFailure(err)
 				}
-				return model.OK(info)
+				folderInfo := map[string]any{
+					"folderId":   info.FolderID,
+					"folderName": info.FolderName,
+					"folderPath": info.FolderPath,
+					"createTime": info.CreateTime,
+					"modifyTime": info.ModifyTime,
+					"createUin":  info.CreateUin,
+					"modifyUin":  info.ModifyUin,
+				}
+				return model.OK(map[string]any{
+					"folder_id":   info.FolderID,
+					"folder_name": info.FolderName,
+					"result":      map[string]any{"retCode": info.RetCode, "retMsg": info.RetMsg},
+					"groupItem":   map[string]any{"folderInfo": folderInfo},
+				})
 			},
 		},
 		{
@@ -232,7 +252,8 @@ func groupFileActions(deps Deps) []def {
 				Params: []ParamDoc{
 					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
 					{Name: "file_id", Type: "string", Required: true, Desc: "文件 ID"},
-					{Name: "target_folder_id", Type: "string", Desc: "目标目录 ID，默认根目录 /"},
+					{Name: "parent_directory", Type: "string", Required: true, Desc: "文件当前所在目录 ID"},
+					{Name: "target_directory", Type: "string", Required: true, Desc: "目标目录 ID"},
 				},
 				Returns: "null",
 			},
@@ -246,21 +267,31 @@ func groupFileActions(deps Deps) []def {
 				if !b.Has("file_id") {
 					b.Required("file_id")
 				}
-				target, _ := b.Str("target_folder_id")
+				parentDir, _ := b.Str("parent_directory")
+				if !b.Has("parent_directory") {
+					b.Required("parent_directory")
+				}
+				targetDir, _ := b.Str("target_directory")
+				if !b.Has("target_directory") {
+					b.Required("target_directory")
+				}
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
 				if fileID == "" {
 					return model.Fail(model.RetBadRequest, "file_id is required")
 				}
-				if target == "" {
-					target = "/"
+				if parentDir == "" {
+					return model.Fail(model.RetBadRequest, "parent_directory is required")
+				}
+				if targetDir == "" {
+					return model.Fail(model.RetBadRequest, "target_directory is required")
 				}
 				gf := fileControl(deps)
 				if gf == nil {
 					return model.Fail(model.RetFailed, "当前消息源不支持群文件操作")
 				}
-				if err := gf.MoveGroupFile(ctx, groupID, fileID, target); err != nil {
+				if err := gf.MoveGroupFile(ctx, groupID, fileID, parentDir, targetDir); err != nil {
 					return hostFailure(err)
 				}
 				return model.OK(nil)

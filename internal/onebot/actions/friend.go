@@ -22,6 +22,16 @@ type friendDeps interface {
 	FriendsWithCategory(ctx context.Context) ([]map[string]any, error)
 }
 
+// friendBlockDeleteDeps removes a friend with the optional block flag.
+type friendBlockDeleteDeps interface {
+	DeleteFriendBlock(ctx context.Context, userID int64, uid string, block bool) error
+}
+
+// friendCategoryProfileDeps passes the with_profile flag to the host.
+type friendCategoryProfileDeps interface {
+	FriendsWithCategoryProfile(ctx context.Context, withProfile bool) ([]map[string]any, error)
+}
+
 // friendUnsupported is the wording used when the host lacks the capability.
 const friendUnsupported = "当前消息源不支持该好友操作"
 
@@ -72,6 +82,7 @@ func friendActions(deps Deps) []def {
 				Params: []ParamDoc{
 					{Name: "user_id", Type: "integer", Desc: "好友 QQ 号，与 uid 二选一"},
 					{Name: "uid", Type: "string", Desc: "好友 uid（u_...），与 user_id 二选一"},
+					{Name: "block", Type: "boolean", Desc: "删除时是否加入黑名单，默认 false"},
 				},
 				Returns: "null",
 			},
@@ -79,6 +90,7 @@ func friendActions(deps Deps) []def {
 				b := actionkit.New(p)
 				userID := b.IntDefault("user_id", 0, actionkit.Positive())
 				uid, _ := b.Str("uid")
+				block := b.BoolDefault("block", false)
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
@@ -90,6 +102,12 @@ func friendActions(deps Deps) []def {
 				if !ok {
 					return model.Fail(model.RetFailed, friendUnsupported)
 				}
+				if bd, ok := deps.(friendBlockDeleteDeps); ok {
+					if err := bd.DeleteFriendBlock(ctx, userID, uid, block); err != nil {
+						return hostFailure(err)
+					}
+					return model.OK(nil)
+				}
 				if err := fd.DeleteFriend(ctx, userID, uid); err != nil {
 					return hostFailure(err)
 				}
@@ -100,14 +118,28 @@ func friendActions(deps Deps) []def {
 			doc: Doc{
 				Name: "get_friends_with_category", Category: "好友",
 				Summary: "按分组获取好友列表",
-				Returns: "[{ category_id, category_name, friends: [{ user_id, nickname, remark }] }]",
+				Params: []ParamDoc{
+					{Name: "with_profile", Type: "boolean", Desc: "补查好友资料，默认 false"},
+				},
+				Returns: "[{ category_id, category_name, friends: [{ user_id, nickname, remark }], categoryId, categoryName, categoryMbCount, buddyList }]",
 			},
-			run: func(ctx context.Context, _ map[string]json.RawMessage) model.ActionResult {
+			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
+				b := actionkit.New(p)
+				withProfile := b.BoolDefault("with_profile", false)
+				if b.Failed() {
+					return model.Fail(model.RetBadRequest, "%s", b.Error())
+				}
 				fd, ok := deps.(friendDeps)
 				if !ok {
 					return model.Fail(model.RetFailed, friendUnsupported)
 				}
-				cats, err := fd.FriendsWithCategory(ctx)
+				var cats []map[string]any
+				var err error
+				if cd, ok := deps.(friendCategoryProfileDeps); ok {
+					cats, err = cd.FriendsWithCategoryProfile(ctx, withProfile)
+				} else {
+					cats, err = fd.FriendsWithCategory(ctx)
+				}
 				if err != nil {
 					return hostFailure(err)
 				}

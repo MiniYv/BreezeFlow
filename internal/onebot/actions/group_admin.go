@@ -13,6 +13,11 @@ import (
 // maxBanSeconds caps a ban duration so it fits the int32 the host wants.
 const maxBanSeconds = 1<<31 - 1
 
+// typedGroupRequestDeps knows the OneBot request type/sub_type a flag came from.
+type typedGroupRequestDeps interface {
+	HandleGroupRequestTyped(context.Context, string, string, string, bool, string) error
+}
+
 func groupActions(deps Deps) []def {
 	return []def{
 		{
@@ -199,6 +204,8 @@ func groupActions(deps Deps) []def {
 					{Name: "flag", Type: "string", Required: true, Desc: "加群请求的 flag"},
 					{Name: "approve", Type: "boolean", Required: true, Desc: "true 同意，false 拒绝"},
 					{Name: "reason", Type: "string", Desc: "拒绝理由，可选"},
+					{Name: "type", Type: "string", Desc: "请求类型：add 加群请求，invite 邀请"},
+					{Name: "sub_type", Type: "string", Desc: "请求子类型：add、approve、invite"},
 				},
 				Returns: "null",
 			},
@@ -207,6 +214,8 @@ func groupActions(deps Deps) []def {
 				flag, _ := b.Str("flag")
 				approve := b.BoolDefault("approve", false)
 				reason, _ := b.Str("reason")
+				reqType, _ := b.Str("type")
+				subType, _ := b.Str("sub_type")
 				if !b.Has("flag") {
 					b.Required("flag")
 				}
@@ -219,7 +228,14 @@ func groupActions(deps Deps) []def {
 				if flag == "" {
 					return model.Fail(model.RetBadRequest, "flag is required")
 				}
-				if err := deps.HandleGroupRequest(ctx, flag, approve, reason); err != nil {
+				var err error
+				if typed, ok := deps.(typedGroupRequestDeps); ok {
+					err = typed.HandleGroupRequestTyped(ctx, flag, reqType, subType, approve, reason)
+				} else {
+					// The flag already encodes the native notice type, so flag-only hosts stay valid.
+					err = deps.HandleGroupRequest(ctx, flag, approve, reason)
+				}
+				if err != nil {
 					return hostFailure(err)
 				}
 				return model.OK(nil)

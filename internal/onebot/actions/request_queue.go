@@ -15,9 +15,9 @@ import (
 // source that does not implement it keeps the actions registered but answers
 // "not supported", so discovery never advertises something that cannot run.
 type requestQueueHost interface {
-	// GroupSystemMsg returns group system notices (join requests, invites).
-	// status narrows to pending (unhandled), handled, or all.
-	GroupSystemMsg(ctx context.Context, status string, count int32) ([]map[string]any, error)
+	// GroupSystemMsg returns group system notices (join requests, invites)
+	// already split into the LLOneBot invited_requests/join_requests shape.
+	GroupSystemMsg(ctx context.Context, status string, count int32, groupID int64, onlyPending bool) (map[string]any, error)
 	// DoubtFriendsAddRequest returns the pending suspicious-friend requests.
 	DoubtFriendsAddRequest(ctx context.Context, count int32) ([]map[string]any, error)
 	// SetDoubtFriendsAddRequest approves or dismisses one such request; the
@@ -38,13 +38,17 @@ func requestQueueActions(deps Deps) []def {
 				Params: []ParamDoc{
 					{Name: "status", Type: "string", Desc: "过滤：pending 未处理，handled 已处理，all 全部，默认 all"},
 					{Name: "count", Type: "integer", Desc: "条数，默认 20，上限 100"},
+					{Name: "group_id", Type: "integer", Desc: "限定群号，可选"},
+					{Name: "only_pending", Type: "boolean", Desc: "只返回待处理的申请"},
 				},
-				Returns: "[{ request_id, type, status, group_id, group_name, requester_uid, requester_nick, message, checked }]",
+				Returns: "{ invited_requests: [{ request_id, invitor_uin, invitor_nick, group_id, group_name, checked, actor }], join_requests: [{ request_id, requester_uin, requester_nick, message, group_id, group_name, checked, actor }] }",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
 				status, _ := b.Str("status")
 				count := b.IntDefault("count", 20, actionkit.Positive(), actionkit.Max(100))
+				groupID, _ := b.Int("group_id", actionkit.Positive())
+				onlyPending := b.BoolDefault("only_pending", false)
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
@@ -55,11 +59,14 @@ func requestQueueActions(deps Deps) []def {
 				if status != "pending" && status != "handled" && status != "all" {
 					return model.Fail(model.RetBadRequest, "status must be pending, handled or all")
 				}
+				if onlyPending {
+					status = "pending"
+				}
 				rq, ok := deps.(requestQueueHost)
 				if !ok {
 					return model.Fail(model.RetFailed, requestQueueUnsupported)
 				}
-				list, err := rq.GroupSystemMsg(ctx, status, int32(count))
+				list, err := rq.GroupSystemMsg(ctx, status, int32(count), groupID, onlyPending)
 				if err != nil {
 					return hostFailure(err)
 				}
@@ -74,7 +81,7 @@ func requestQueueActions(deps Deps) []def {
 				Params: []ParamDoc{
 					{Name: "count", Type: "integer", Desc: "条数，默认 20，上限 100"},
 				},
-				Returns: "[{ flag, nick, age, sex, msg, source, reason, group_code, time, type }]",
+				Returns: "[{ flag, uid, user_id, nick, age, sex, msg, source, reason, group_code, time, reqTime, type }]",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)

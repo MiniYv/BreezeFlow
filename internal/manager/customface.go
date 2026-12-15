@@ -56,7 +56,36 @@ func (l *qqLink) AddCustomFace(ctx context.Context, source, name string) (string
 	}); err != nil {
 		return "", err
 	}
-	return "", nil
+	// The native add reply carries no emoji_id, so resolve it from the list.
+	return l.resolveAddedFace(ctx, svc, md5hex)
+}
+
+// resolveAddedFace finds the new sticker resId, retrying briefly for list lag.
+func (l *qqLink) resolveAddedFace(ctx context.Context, svc *qq.Service, md5hex string) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+		list, err := svc.FetchCustomFaces(ctx, 1000)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		for _, f := range list {
+			if strings.EqualFold(f.MD5, md5hex) && f.ResID != "" {
+				return f.ResID, nil
+			}
+		}
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("custom face added but emoji_id not found for md5 %s", md5hex)
 }
 
 // DeleteCustomFace removes one saved sticker by its resId or md5.

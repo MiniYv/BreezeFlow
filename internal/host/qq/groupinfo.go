@@ -6,7 +6,12 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 )
+
+// groupDetailCache remembers the last native detail per group so group_list
+// can expose detail-only fields without a per-group fetch on every call.
+var groupDetailCache sync.Map
 
 // GroupDetail returns one group's raw detail record. The bridge collects it
 // from a listener because getGroupDetailInfo only answers with a result code.
@@ -25,6 +30,7 @@ func (s *Service) GroupDetail(ctx context.Context, groupCode int64) (map[string]
 		}
 		return nil, fmt.Errorf("group detail: empty")
 	}
+	groupDetailCache.Store(groupCode, reply.Detail)
 	return reply.Detail, nil
 }
 

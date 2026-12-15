@@ -2,6 +2,8 @@ package qq
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -70,6 +72,55 @@ type stagedElement struct {
 	Ark *struct {
 		BytesData string `json:"bytesData"`
 	} `json:"arkElement"`
+	// Reply identity is the target server id; QQ rewrites the quoted text.
+	Reply *struct {
+		SourceMsgID string `json:"sourceMsgIdInRecords"`
+	} `json:"replyElement"`
+	MarketFace *struct {
+		EmojiID string `json:"emojiId"`
+	} `json:"marketFaceElement"`
+	CustomFace *struct {
+		MD5      faceMD5 `json:"md5"`
+		FilePath string  `json:"filePath"`
+	} `json:"customFaceElement"`
+}
+
+// faceMD5 normalizes QQ's md5 field, which is hex, base64 (Go []byte JSON),
+// or a raw byte array, to lowercase hex.
+type faceMD5 string
+
+func normalizeFaceMD5(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) == 32 {
+		if _, err := hex.DecodeString(s); err == nil {
+			return strings.ToLower(s)
+		}
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 16 {
+		return hex.EncodeToString(b)
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil && len(b) == 16 {
+		return hex.EncodeToString(b)
+	}
+	return strings.ToLower(s)
+}
+
+func (m *faceMD5) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*m = faceMD5(normalizeFaceMD5(s))
+		return nil
+	}
+	var b []byte
+	if err := json.Unmarshal(data, &b); err == nil {
+		*m = faceMD5(hex.EncodeToString(b))
+		return nil
+	}
+	*m = ""
+	return nil
 }
 
 type stagedMessage struct {
@@ -144,6 +195,10 @@ func stagedElementRecordKey(elem stagedElement) string {
 	switch {
 	case elem.Text != nil:
 		if elem.Text.AtType != 0 {
+			// @all has no stable target: QQ writes atUid "0" while we send "all".
+			if elem.Text.AtType == atTypeAll {
+				return "A:[1]"
+			}
 			// QQ rewrites at content to the display name on echo; target fields identify it.
 			identity, _ := json.Marshal([]any{elem.Text.AtType, elem.Text.AtUID, elem.Text.AtNTUID})
 			return "A:" + string(identity)
@@ -172,6 +227,23 @@ func stagedElementRecordKey(elem stagedElement) string {
 			return "M:" + card.Meta.Detail.Resid
 		}
 		return ""
+	case elem.Reply != nil:
+		if elem.Reply.SourceMsgID == "" {
+			return ""
+		}
+		return "P:" + elem.Reply.SourceMsgID
+	case elem.MarketFace != nil:
+		id := strings.ToLower(strings.TrimSpace(elem.MarketFace.EmojiID))
+		if id == "" {
+			return ""
+		}
+		return "MF:" + id
+	case elem.CustomFace != nil:
+		md5 := string(elem.CustomFace.MD5)
+		if md5 == "" {
+			return ""
+		}
+		return "CF:" + md5
 	default:
 		return ""
 	}

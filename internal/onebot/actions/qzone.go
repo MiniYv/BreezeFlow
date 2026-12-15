@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"obrt/internal/model"
 	"obrt/internal/onebot/actionkit"
@@ -13,15 +14,53 @@ import (
 
 type qzoneDeps interface{ QzoneProvider() qzone.Provider }
 
+func qzoneScalarString(raw json.RawMessage) (string, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return "", false
+	}
+	if s[0] == '"' {
+		var v string
+		if err := json.Unmarshal(raw, &v); err == nil {
+			return v, true
+		}
+		return "", false
+	}
+	if s[0] == '{' || s[0] == '[' || s[0] == 't' || s[0] == 'f' {
+		return "", false
+	}
+	return s, true
+}
+
 func qzoneActions(deps Deps) []def {
 	run := func(ctx context.Context, p map[string]json.RawMessage, action string) model.ActionResult {
 		b := actionkit.New(p)
 		str := func(k string, required bool) string {
-			v, _ := b.Str(k)
-			if required && v == "" {
+			v := ""
+			if b.Has(k) {
+				if parsed, ok := qzoneScalarString(p[k]); ok {
+					v = parsed
+				} else {
+					b.Str(k)
+				}
+			}
+			v = strings.TrimSpace(v)
+			if required && v == "" && !b.Failed() {
 				b.Required(k)
 			}
-			return strings.TrimSpace(v)
+			return v
+		}
+		pick := func(primary, alias string, required bool) string {
+			if b.Has(primary) {
+				return str(primary, required)
+			}
+			if alias != "" && b.Has(alias) {
+				return str(alias, required)
+			}
+			if required {
+				b.Required(primary)
+			}
+			return ""
 		}
 		integer := func(k string, d int64) int64 {
 			if !b.Has(k) {
@@ -50,10 +89,11 @@ func qzoneActions(deps Deps) []def {
 		}
 		q := qd.QzoneProvider()
 		var res qzone.Response
+		var normalized map[string]any
 		var err error
 		switch action {
 		case "get_qzone_msg_list":
-			u := str("uin", false)
+			u := pick("target_uin", "uin", false)
 			if u == "" {
 				u = self
 			}
@@ -62,24 +102,73 @@ func qzoneActions(deps Deps) []def {
 			if pos < 0 || n < 1 || n > 100 {
 				return model.Fail(model.RetBadRequest, "pos must be non-negative and num in 1..100")
 			}
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
 			res, err = q.List(ctx, u, pos, n)
+			if err == nil {
+				normalized = qzone.NormalizeMsgList(res, pos, n)
+			}
 		case "get_qzone_msg_detail":
-			u := str("uin", false)
+			u := pick("target_uin", "uin", false)
 			if u == "" {
 				u = self
 			}
 			tid := str("tid", true)
-			res, err = q.Detail(ctx, u, tid, int(integer("num", 20)))
+			pos := int(integer("pos", 0))
+			n := int(integer("num", 20))
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			if pos < 0 || n < 1 || n > 100 {
+				return model.Fail(model.RetBadRequest, "pos must be non-negative and num in 1..100")
+			}
+			res, err = q.Detail(ctx, u, tid, pos, n)
+			if err == nil {
+				normalized = qzone.NormalizeMsgDetail(res, u)
+			}
 		case "get_qzone_profile":
-			u := str("uin", false)
+			u := pick("target_uin", "uin", false)
 			if u == "" {
 				u = self
 			}
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
 			res, err = q.Profile(ctx, u)
+			if err == nil {
+				normalized = qzone.NormalizeProfile(res, u)
+			}
 		case "send_qzone_msg":
 			content := str("content", true)
 			right := int(integer("ugc_right", 64))
-			res, err = q.PublishText(ctx, content, right, list("target_uins"))
+			targets := list("target_uins")
+			b.AtMostOne("publish_time", "delay")
+			var publishAt int64
+			scheduled := false
+			if b.Has("publish_time") {
+				publishAt, _ = b.Int("publish_time", actionkit.Positive())
+				scheduled = true
+			} else if b.Has("delay") {
+				delay, _ := b.Int("delay", actionkit.Positive())
+				publishAt = time.Now().Unix() + delay
+				scheduled = true
+			}
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			if scheduled {
+				res, err = q.PublishScheduled(ctx, content, right, targets, nil, publishAt)
+			} else {
+				res, err = q.PublishText(ctx, content, right, targets)
+			}
+			if err == nil {
+				if scheduled {
+					normalized = qzone.NormalizeScheduledPublish(res, publishAt)
+				} else {
+					normalized = qzone.NormalizePublish(res, 0)
+				}
+			}
 		case "send_qzone_msg_full":
 			content := str("content", true)
 			right := int(integer("ugc_right", 64))
@@ -100,11 +189,66 @@ func qzoneActions(deps Deps) []def {
 			}
 			res, err = q.Like(ctx, u, tid, abstime, !like)
 		case "comment_qzone":
-			u := str("host_uin", true)
+			u := pick("target_uin", "host_uin", true)
 			tid := str("tid", true)
 			content := str("content", true)
-			rv := str("richval", false)
-			res, err = q.Comment(ctx, u, tid, content, rv)
+			cid := str("comment_id", false)
+			cui := str("comment_uin", false)
+			replyUin := str("reply_uin", false)
+			replyName := str("reply_name", false)
+			images := list("images")
+			richval := str("richval", false)
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			if (cid == "") != (cui == "") {
+				return model.Fail(model.RetBadRequest, "comment_id and comment_uin must be provided together")
+			}
+			if (replyUin == "") != (replyName == "") {
+				return model.Fail(model.RetBadRequest, "reply_uin and reply_name must be provided together")
+			}
+			if replyUin != "" && cid == "" {
+				return model.Fail(model.RetBadRequest, "reply_uin/reply_name require comment_id/comment_uin")
+			}
+			isReply := cid != ""
+			if isReply && len(images) > 0 {
+				return model.Fail(model.RetBadRequest, "images are not supported for comment replies")
+			}
+			if isReply {
+				res, err = q.Reply(ctx, u, tid, content, cid, cui, replyUin, replyName)
+				if err == nil {
+					normalized = qzone.NormalizeReply(res, cid, cui)
+				}
+			} else {
+				if len(images) > 0 {
+					urls := make([]string, 0, len(images))
+					for i, source := range images {
+						uploaded, uerr := q.UploadImage(ctx, source)
+						if uerr != nil {
+							return model.Fail(model.RetFailed, "qzone %s: image %d upload: %v", action, i+1, uerr)
+						}
+						url := qzone.UploadURL(uploaded)
+						if url == "" {
+							return model.Fail(model.RetFailed, "qzone %s: image %d upload returned no url", action, i+1)
+						}
+						urls = append(urls, url)
+					}
+					richval = strings.Join(urls, "\t")
+				}
+				sentAt := time.Now().Unix()
+				res, err = q.Comment(ctx, u, tid, content, richval)
+				if err == nil {
+					normalized = qzone.NormalizeComment(res)
+					if normalized["comment_id"] == "" {
+						// The comment CGI omits the id, so read the page back to recover it.
+						if detail, derr := q.Detail(ctx, u, tid, 0, 40); derr == nil {
+							if found := qzone.FindCommentID(detail, self, content, sentAt); found != "" {
+								normalized["comment_id"] = found
+							}
+						}
+					}
+				}
+			}
 		case "reply_qzone_comment":
 			u := str("host_uin", true)
 			tid := str("tid", true)
@@ -118,11 +262,18 @@ func qzoneActions(deps Deps) []def {
 			if b.Has("reply_to") {
 				_ = json.Unmarshal(p["reply_to"], &to)
 			}
-			res, err = q.Reply(ctx, u, tid, content, cid, cu, to.Name)
+			res, err = q.Reply(ctx, u, tid, content, cid, cu, "", to.Name)
 		case "set_qzone_msg_right":
 			tid := str("tid", true)
 			right := int(integer("ugc_right", 1))
-			res, err = q.Rights(ctx, tid, right, list("target_uins"))
+			targets := list("target_uins")
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.Rights(ctx, tid, right, targets)
+			if err == nil {
+				normalized = qzone.NormalizeRights(res, tid, right, targets)
+			}
 		case "get_cookies":
 			cookies, bkn, cerr := q.CookieString(ctx)
 			if cerr != nil {
@@ -136,6 +287,9 @@ func qzoneActions(deps Deps) []def {
 		if err != nil {
 			return model.Fail(model.RetFailed, "qzone %s: %v", action, err)
 		}
+		if normalized != nil {
+			return model.OK(normalized)
+		}
 		return model.OK(res.Raw)
 	}
 	defs := []def{}
@@ -143,15 +297,15 @@ func qzoneActions(deps Deps) []def {
 		name, summary string
 		params        []ParamDoc
 	}{
-		{"get_qzone_msg_list", "获取说说列表", []ParamDoc{{Name: "uin", Type: "string", Desc: "QQ 号，不填使用当前账号"}, {Name: "pos", Type: "integer", Desc: "起始位置，默认 0"}, {Name: "num", Type: "integer", Desc: "条数，默认 20，上限 100"}}},
-		{"get_qzone_msg_detail", "获取说说详情", []ParamDoc{{Name: "uin", Type: "string", Desc: "QQ 号，不填使用当前账号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "num", Type: "integer", Desc: "评论条数，默认 20"}}},
-		{"get_qzone_profile", "获取 QQ 空间资料", []ParamDoc{{Name: "uin", Type: "string", Desc: "QQ 号，不填使用当前账号"}}},
-		{"send_qzone_msg", "发表文字说说，默认仅自己可见", []ParamDoc{{Name: "content", Type: "string", Required: true, Desc: "说说内容"}, {Name: "ugc_right", Type: "integer", Desc: "可见范围，1 所有人，4 好友，64 仅自己可见"}, {Name: "target_uins", Type: "string[]", Desc: "部分可见时的 QQ 号列表"}}},
+		{"get_qzone_msg_list", "获取说说列表", []ParamDoc{{Name: "target_uin", Type: "string", Desc: "目标 QQ 号，不填使用当前账号"}, {Name: "pos", Type: "integer", Desc: "起始位置，默认 0"}, {Name: "num", Type: "integer", Desc: "条数，默认 20，上限 100"}}},
+		{"get_qzone_msg_detail", "获取说说详情", []ParamDoc{{Name: "target_uin", Type: "string", Desc: "说说所属 QQ 号，不填使用当前账号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "pos", Type: "integer", Desc: "评论起始位置，默认 0"}, {Name: "num", Type: "integer", Desc: "评论条数，默认 20"}}},
+		{"get_qzone_profile", "获取 QQ 空间资料", []ParamDoc{{Name: "target_uin", Type: "string", Desc: "目标 QQ 号，不填使用当前账号"}}},
+		{"send_qzone_msg", "发表文字说说，默认仅自己可见", []ParamDoc{{Name: "content", Type: "string", Required: true, Desc: "说说内容"}, {Name: "ugc_right", Type: "integer", Desc: "可见范围，1 所有人，4 好友，64 仅自己可见"}, {Name: "target_uins", Type: "string[]", Desc: "部分可见时的 QQ 号列表"}, {Name: "publish_time", Type: "integer", Desc: "定时发布 Unix 时间戳（秒），与 delay 互斥"}, {Name: "delay", Type: "integer", Desc: "延迟发布秒数，与 publish_time 互斥"}}},
 		{"send_qzone_msg_full", "发表带图片的说说", []ParamDoc{{Name: "content", Type: "string", Required: true, Desc: "说说内容"}, {Name: "richvals", Type: "string[]", Desc: "上传图片返回的 richval 列表"}, {Name: "ugc_right", Type: "integer", Desc: "可见范围，默认仅自己可见"}}},
 		{"upload_qzone_image", "上传 QQ 空间图片", []ParamDoc{{Name: "file", Type: "string", Required: true, Desc: "本地路径、Base64、Data URI 或 HTTP 地址"}}},
 		{"delete_qzone_msg", "删除说说", []ParamDoc{{Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}}},
 		{"set_qzone_like", "给说说点赞或取消点赞", []ParamDoc{{Name: "target_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "like", Type: "boolean", Desc: "是否点赞，默认 true"}, {Name: "abstime", Type: "integer", Desc: "说说发布时间，秒级时间戳"}}},
-		{"comment_qzone", "评论说说", []ParamDoc{{Name: "host_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "评论内容"}, {Name: "richval", Type: "string", Desc: "图片评论 richval"}}},
+		{"comment_qzone", "评论说说", []ParamDoc{{Name: "target_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "评论内容"}, {Name: "comment_id", Type: "string", Desc: "一级父评论 ID，与 comment_uin 同时提供"}, {Name: "comment_uin", Type: "string", Desc: "一级父评论作者 QQ 号，与 comment_id 同时提供"}, {Name: "reply_uin", Type: "string", Desc: "楼中楼被回复者 QQ 号，与 reply_name 同时提供"}, {Name: "reply_name", Type: "string", Desc: "楼中楼被回复者昵称，与 reply_uin 同时提供"}, {Name: "images", Type: "string[]", Desc: "图片数组，本地路径、Base64、Data URI 或 HTTP 地址"}, {Name: "richval", Type: "string", Desc: "图片评论 richval"}}},
 		{"reply_qzone_comment", "回复说说评论", []ParamDoc{{Name: "host_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "回复内容"}, {Name: "comment_id", Type: "string", Required: true, Desc: "评论 ID"}, {Name: "comment_uin", Type: "string", Required: true, Desc: "被回复者 QQ 号"}}},
 		{"set_qzone_msg_right", "修改说说可见范围", []ParamDoc{{Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "ugc_right", Type: "integer", Required: true, Desc: "可见范围"}, {Name: "target_uins", Type: "string[]", Desc: "部分可见或不可见时的 QQ 号列表"}}},
 		{"get_cookies", "获取 QQ 空间登录 Cookies", []ParamDoc{{Name: "domain", Type: "string", Desc: "域名，默认 qzone.qq.com"}}},

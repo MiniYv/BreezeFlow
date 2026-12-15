@@ -175,11 +175,25 @@ func (e *Engine) AwaitPromise(promise NapiValue) (NapiValue, error) {
 	return e.awaitPromise(br, promise)
 }
 
+// AwaitPromiseTimeout bounds one promise await by timeout instead of the
+// bridge-wide default, so a fill loop can keep a short budget.
+func (e *Engine) AwaitPromiseTimeout(promise NapiValue, timeout time.Duration) (NapiValue, error) {
+	br := currentBridge()
+	if br == nil || br.submit == nil || br.readEvent == nil || br.hub == nil {
+		return 0, ErrNoBridge
+	}
+	return e.awaitPromiseTimeout(br, promise, timeout)
+}
+
 // awaitRetryInterval re-attaches .then while waiting. A promise that settled
 // while its reaction was queued fires the new reaction immediately.
 var awaitRetryInterval = 2 * time.Second
 
 func (e *Engine) awaitPromise(br *Bridge, promise NapiValue) (NapiValue, error) {
+	return e.awaitPromiseTimeout(br, promise, br.timeout)
+}
+
+func (e *Engine) awaitPromiseTimeout(br *Bridge, promise NapiValue, timeout time.Duration) (NapiValue, error) {
 	resID, resCh := br.hub.register()
 	defer br.hub.unregister(resID)
 	rejID, rejCh := br.hub.register()
@@ -205,7 +219,7 @@ func (e *Engine) awaitPromise(br *Bridge, promise NapiValue) (NapiValue, error) 
 		return nil
 	}
 	t0 := time.Now()
-	deadline := t0.Add(br.timeout)
+	deadline := t0.Add(timeout)
 	attachErrs := 0
 	for {
 		err := attach()
@@ -221,7 +235,7 @@ func (e *Engine) awaitPromise(br *Bridge, promise NapiValue) (NapiValue, error) 
 			diagLog(fmt.Sprintf("awaitPromise id=%d timeout after=%dms retries=0 attach_errs=%d", resID, time.Since(t0).Milliseconds(), attachErrs))
 			return 0, errBridgeTimeout
 		}
-		if br.timeout > submitTimeout+500*time.Millisecond && remaining <= submitTimeout+500*time.Millisecond {
+		if timeout > submitTimeout+500*time.Millisecond && remaining <= submitTimeout+500*time.Millisecond {
 			time.Sleep(remaining)
 			diagLog(fmt.Sprintf("awaitPromise id=%d timeout after=%dms retries=0 attach_errs=%d", resID, time.Since(t0).Milliseconds(), attachErrs))
 			return 0, errBridgeTimeout
@@ -262,7 +276,7 @@ func (e *Engine) awaitPromise(br *Bridge, promise NapiValue) (NapiValue, error) 
 		// Keep the total wait bounded: only re-attach when another submit
 		// plus margin still fits before the deadline (short test timeouts
 		// have no room for the margin, so they retry while time remains).
-		if br.timeout > submitTimeout+500*time.Millisecond &&
+		if timeout > submitTimeout+500*time.Millisecond &&
 			remaining <= submitTimeout+500*time.Millisecond {
 			continue
 		}

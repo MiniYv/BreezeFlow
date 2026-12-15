@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -39,14 +40,16 @@ const sendEchoTimeout = 800 * time.Millisecond
 const echoFallbackTimeout = 2 * time.Second
 
 // sendTextConfirmed fires a non-media send and returns the server message id
-// from its onAddSendMsg echo. A message whose elements are not fingerprintable
-// (reply/market-face/custom-face) matches any self echo in the conversation
-// instead, so it is still confirmed without a recentMsgs poll.
+// from its onAddSendMsg echo. Elements without a stable identity match any self
+// echo in the conversation as a last resort.
 func (s *Service) sendTextConfirmed(ctx context.Context, chat int, peer string, elems []map[string]any) (string, error) {
 	key := nativeElementKey(elems)
 	waiter := s.registerEchoWaiter(chat, peer, key)
 	defer s.unregisterEchoWaiter(waiter, chat, peer)
 
+	// Filter fallback rows by send time instead of a pre-read snapshot: a slow
+	// recentMsgs read can return rows committed after the send started.
+	sendStart := time.Now().Unix()
 	var reply sendReply
 	if err := s.Call("sendMsg", chat, peer, elems).Do(ctx, &reply); err != nil {
 		return "", err
@@ -72,41 +75,89 @@ func (s *Service) sendTextConfirmed(ctx context.Context, chat int, peer string, 
 
 	if key != "" {
 		// The echo can arrive after QQ accepted the message (a slow native send).
-		// Reconcile from the local database so a committed message is not reported
-		// as a failure the caller would then retry into a duplicate.
-		return s.confirmSendByPoll(ctx, chat, peer, key)
+		// Reconcile from local history and keep listening for the late echo.
+		return s.confirmSendByPoll(ctx, chat, peer, key, sendStart, waiter)
 	}
 	return "", fmt.Errorf("send not confirmed: no echo for unidentifiable message")
 }
 
 // confirmSendByPoll reconciles a fingerprintable message from recent history.
-// It never re-sends: the send already fired, this only confirms it landed. No
-// baseline is needed because the message committed before the echo timeout, so
-// the newest row matching the key is the just-sent message.
-func (s *Service) confirmSendByPoll(ctx context.Context, chat int, peer, key string) (string, error) {
+// It never re-sends: the send already fired, this only confirms it landed.
+func (s *Service) confirmSendByPoll(ctx context.Context, chat int, peer, key string, sendStart int64, waiter *echoWaiter) (string, error) {
 	deadline := time.Now().Add(echoFallbackTimeout)
+	var lastRows []videoSendRow
+	var lastErr error
 	for time.Now().Before(deadline) {
-		rows, err := s.videoRows(ctx, chat, peer)
-		if err == nil {
-			if id := newestCompletedID(rows, key); id != "" {
+		// The history read can take seconds, so race it with the late echo.
+		type readResult struct {
+			rows []videoSendRow
+			err  error
+		}
+		readCh := make(chan readResult, 1)
+		readCtx, cancelRead := context.WithCancel(ctx)
+		go func() {
+			rows, err := s.videoRows(readCtx, chat, peer)
+			readCh <- readResult{rows, err}
+		}()
+		var res readResult
+		select {
+		case id := <-waiter.ch:
+			cancelRead()
+			return id, nil
+		case <-ctx.Done():
+			cancelRead()
+			return "", ctx.Err()
+		case res = <-readCh:
+			cancelRead()
+		}
+		lastRows, lastErr = res.rows, res.err
+		if res.err == nil {
+			if id := newestCompletedID(res.rows, key, sendStart); id != "" {
 				return id, nil
 			}
 		}
 		select {
+		case id := <-waiter.ch:
+			return id, nil
 		case <-ctx.Done():
 			return "", ctx.Err()
 		case <-time.After(videoConfirmInterval):
 		}
 	}
+	s.logSendPollFailure(chat, peer, key, sendStart, lastRows, lastErr)
 	return "", fmt.Errorf("message commit not confirmed in local history")
 }
 
-// newestCompletedID returns the server id of the newest self-sent completed
-// message matching key. Rows are oldest-first, so the last match is the newest.
-func newestCompletedID(rows []videoSendRow, key string) string {
+// logSendPollFailure records candidate rows so a key or status mismatch is
+// visible in the service log instead of only as a timeout error.
+func (s *Service) logSendPollFailure(chat int, peer, key string, sendStart int64, rows []videoSendRow, readErr error) {
+	if s.log == nil {
+		return
+	}
+	if readErr != nil {
+		s.log.Warnf("send poll failed: chat=%d peer=%s key=%q readErr=%v", chat, peer, key, readErr)
+		return
+	}
+	s.log.Warnf("send poll failed: chat=%d peer=%s key=%q sendStart=%d rows=%d", chat, peer, key, sendStart, len(rows))
+	for _, row := range rows {
+		rowKey := stagedMessageKey(row.stagedMessage)
+		ts, _ := strconv.ParseInt(row.MsgTime, 10, 64)
+		s.log.Infof("send poll candidate msgId=%s sendType=%d sendStatus=%d key=%q msgTime=%d afterStart=%v",
+			row.MsgID, row.SendType, row.SendStatus, rowKey, ts, ts >= sendStart)
+	}
+}
+
+// newestCompletedID returns the server id of the newest self-sent message
+// matching key that was committed at or after sendStart (unix seconds). Rows
+// are oldest-first, so the last match is the newest. A new row may still report
+// sendStatus != 2.
+func newestCompletedID(rows []videoSendRow, key string, sendStart int64) string {
 	var id string
 	for _, row := range rows {
-		if row.MsgID == "" || row.SendType != 1 || row.SendStatus != 2 || stagedMessageKey(row.stagedMessage) != key {
+		if row.MsgID == "" || row.SendType != 1 || stagedMessageKey(row.stagedMessage) != key {
+			continue
+		}
+		if ts, err := strconv.ParseInt(row.MsgTime, 10, 64); err != nil || ts < sendStart {
 			continue
 		}
 		id = row.MsgID
@@ -182,14 +233,33 @@ func (s *Service) handleEcho(ev RawEvent) {
 		return
 	}
 	matched := false
+	// A keyed waiter claims first; only one waiter receives each echo.
 	for _, w := range waiters {
-		if w.key != "" && w.key != key {
+		if w.key == "" || w.key != key {
 			continue
 		}
 		select {
 		case w.ch <- msg.MsgID:
 			matched = true
 		default:
+		}
+		if matched {
+			break
+		}
+	}
+	// Wildcard waiters (unknown elements) are the last resort. Delivering to a
+	// single wildcard avoids two concurrent senders claiming the same echo.
+	if !matched {
+		for _, w := range waiters {
+			if w.key != "" {
+				continue
+			}
+			select {
+			case w.ch <- msg.MsgID:
+				matched = true
+			default:
+			}
+			break
 		}
 	}
 	// Diagnostic: log every onAddSendMsg with a pending waiter so a key mismatch

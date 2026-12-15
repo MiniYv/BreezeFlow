@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -63,20 +64,49 @@ func readSKey(resp *http.Response) string {
 // login client key has expired (ptlogin answers 404 in that case).
 var errJumpKeyExpired = errors.New("qzone: jump auth client key expired")
 
+// ptloginBase is a variable so tests can point the jump at a local server.
+var ptloginBase = "https://ssl.ptlogin2.qq.com"
+
+// diagLog appends jump diagnostics when BF_QZONE_DIAG/BF_GOQ_DIAG names a file.
+func diagLog(s string) {
+	p := os.Getenv("BF_QZONE_DIAG")
+	if p == "" {
+		p = os.Getenv("BF_GOQ_DIAG")
+	}
+	if p == "" {
+		p = filepath.Join(os.TempDir(), "qzone-diag.log")
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.WriteString(fmt.Sprintf("%d %s\n", os.Getpid(), s))
+}
+
+func bodyHead(b []byte, n int) string {
+	if len(b) > n {
+		b = b[:n]
+	}
+	return string(b)
+}
+
 func fetchJumpSKey(ctx context.Context, base *http.Client, uin, clientKey string) (string, error) {
 	u1 := "https://qzone.qq.com/" + uin + "/infocenter"
-	endpoint := "https://ssl.ptlogin2.qq.com/jump?" + url.Values{"ptlang": {"1033"}, "clientuin": {uin}, "clientkey": {clientKey}, "u1": {u1}, "keyindex": {"19"}}.Encode()
+	// Match qzoneSKeySync's parameter order; ptlogin may be order-sensitive.
+	endpoint := ptloginBase + "/jump?ptlang=1033&clientuin=" + url.QueryEscape(uin) +
+		"&clientkey=" + url.QueryEscape(clientKey) +
+		"&u1=" + url.QueryEscape(u1) + "&keyindex=19"
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return "", err
 	}
 	client := *base
 	client.Jar = jar
-	client.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
-		if len(via) > 10 {
-			return fmt.Errorf("qzone: too many authentication redirects")
-		}
-		return nil
+	// Do not follow the jump redirect: skey arrives on the 302 response itself
+	// and the redirect target can 404, which used to be mistaken for a stale key.
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -86,10 +116,13 @@ func fetchJumpSKey(ctx context.Context, base *http.Client, uin, clientKey string
 	req.Header.Set("Referer", u1)
 	resp, err := client.Do(req)
 	if err != nil {
+		diagLog(fmt.Sprintf("fetchJumpSKey url=%s transport err=%v", endpoint, err))
 		return "", err
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
+	diagLog(fmt.Sprintf("fetchJumpSKey url=%s status=%s setCookieN=%d body=%q",
+		endpoint, resp.Status, len(resp.Header.Values("Set-Cookie")), bodyHead(body, 200)))
 	if resp.StatusCode == http.StatusNotFound {
 		return "", fmt.Errorf("%w (status=%s)", errJumpKeyExpired, resp.Status)
 	}
@@ -122,6 +155,7 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 	if d.cred.SKey != "" && d.cred.PSKey != "" && time.Now().Before(d.expires) {
 		c := NewClient(d.cred, d.httpClient, d.baseURL)
 		c.UploadBaseURL = defaultUploadURL
+		c.UserBaseURL = defaultUserURL
 		d.mu.Unlock()
 		return c, nil
 	}
@@ -149,6 +183,7 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 			d.mu.Unlock()
 			c := NewClient(cred, d.httpClient, d.baseURL)
 			c.UploadBaseURL = defaultUploadURL
+			c.UserBaseURL = defaultUserURL
 			return c, nil
 		}
 	}
@@ -168,6 +203,8 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 		// The cached client key is stale: force a fresh fetch and retry the
 		// jump once so a single expired key cannot wedge the send path.
 		fresh, ferr := d.source.ClientKeyForce(ctx)
+		diagLog(fmt.Sprintf("qzone jump retry oldKey=%s freshKey=%s changed=%v forceErr=%v",
+			key, fresh, fresh != key, ferr))
 		if ferr == nil && fresh != "" {
 			skey, err = fetchJumpSKey(ctx, d.httpClient, d.source.UIN(), fresh)
 		}
@@ -182,6 +219,7 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 	d.mu.Unlock()
 	c := NewClient(cred, d.httpClient, d.baseURL)
 	c.UploadBaseURL = defaultUploadURL
+	c.UserBaseURL = defaultUserURL
 	return c, nil
 }
 
@@ -201,8 +239,8 @@ func (d *DynamicClient) call(ctx context.Context, fn func(*Client) (Response, er
 func (d *DynamicClient) List(ctx context.Context, u string, p, n int) (Response, error) {
 	return d.call(ctx, func(c *Client) (Response, error) { return c.List(u, p, n) })
 }
-func (d *DynamicClient) Detail(ctx context.Context, u, t string, n int) (Response, error) {
-	return d.call(ctx, func(c *Client) (Response, error) { return c.Detail(u, t, n) })
+func (d *DynamicClient) Detail(ctx context.Context, u, t string, p, n int) (Response, error) {
+	return d.call(ctx, func(c *Client) (Response, error) { return c.Detail(u, t, p, n) })
 }
 func (d *DynamicClient) Profile(ctx context.Context, u string) (Response, error) {
 	return d.call(ctx, func(c *Client) (Response, error) { return c.Profile(u) })
@@ -212,6 +250,9 @@ func (d *DynamicClient) PublishText(ctx context.Context, x string, r int, a []st
 }
 func (d *DynamicClient) PublishFull(ctx context.Context, x string, r int, a, v []string) (Response, error) {
 	return d.call(ctx, func(c *Client) (Response, error) { return c.PublishFull(x, r, a, v) })
+}
+func (d *DynamicClient) PublishScheduled(ctx context.Context, x string, r int, a, v []string, at int64) (Response, error) {
+	return d.call(ctx, func(c *Client) (Response, error) { return c.PublishScheduled(x, r, a, v, at) })
 }
 func (d *DynamicClient) UploadImage(ctx context.Context, source string) (Response, error) {
 	var data []byte
@@ -266,8 +307,8 @@ func (d *DynamicClient) Like(ctx context.Context, u, t string, a int64, unlike b
 func (d *DynamicClient) Comment(ctx context.Context, u, t, x, r string) (Response, error) {
 	return d.call(ctx, func(c *Client) (Response, error) { return c.Comment(u, t, x, r) })
 }
-func (d *DynamicClient) Reply(ctx context.Context, u, t, x, c, cu, n string) (Response, error) {
-	return d.call(ctx, func(cl *Client) (Response, error) { return cl.Reply(u, t, x, c, cu, n) })
+func (d *DynamicClient) Reply(ctx context.Context, u, t, x, c, cu, ru, n string) (Response, error) {
+	return d.call(ctx, func(cl *Client) (Response, error) { return cl.Reply(u, t, x, c, cu, ru, n) })
 }
 func (d *DynamicClient) Rights(ctx context.Context, t string, r int, a []string) (Response, error) {
 	return d.call(ctx, func(c *Client) (Response, error) { return c.Rights(t, r, a) })

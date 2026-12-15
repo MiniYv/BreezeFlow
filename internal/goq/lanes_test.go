@@ -142,6 +142,47 @@ func TestLightQueriesBypassSlowMutationAndQzone(t *testing.T) {
 	}
 }
 
+func TestGroupMemberFastBypassesGroupLane(t *testing.T) {
+	if !fastActions["groupMemberFast"] {
+		t.Fatal("groupMemberFast must be a fast action")
+	}
+	if groupActions["groupMemberFast"] || mutationActions["groupMemberFast"] {
+		t.Fatal("groupMemberFast must not share group or mutation lanes")
+	}
+
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	defer srv.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	actions := map[string]Action{
+		"groupFileList": func(json.RawMessage) (any, error) {
+			close(started)
+			<-release
+			return map[string]any{"result": 0}, nil
+		},
+		"groupMemberFast": func(json.RawMessage) (any, error) {
+			return map[string]any{"errCode": 0, "errMsg": "", "members": []any{}}, nil
+		},
+	}
+	go func() { _ = serve(srv, actions) }()
+	c := newFrameConn(cli)
+	if _, err := c.ReadFrame(); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	writeCommand(t, c, "slow", "groupFileList")
+	<-started
+	writeCommand(t, c, "fast", "groupMemberFast")
+	if got := readAckID(t, c); got != "fast" {
+		t.Fatalf("groupMemberFast waited behind the group lane, first ack=%q", got)
+	}
+	close(release)
+	if got := readAckID(t, c); got != "slow" {
+		t.Fatalf("want slow ack, got %q", got)
+	}
+}
+
 func TestGroupActionsShareOneLane(t *testing.T) {
 	cli, srv := net.Pipe()
 	defer cli.Close()

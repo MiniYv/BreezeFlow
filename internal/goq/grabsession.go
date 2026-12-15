@@ -540,15 +540,21 @@ const jsQueueSetup = `return (function(){
    function s(x){ if(x===undefined||x===null) return ''; return String(x); }
    function n(x){ var v=Number(x); return isFinite(v)?v:0; }
    function b(x){ return x===true||x===1||x==='1'||x==='true'; }
+   function qqLv(q){ if(!q) return 0; if(typeof q==='number') return isFinite(q)?q:0; return (n(q.penguinNum)||0)*256+(n(q.crownNum)||0)*64+(n(q.sunNum)||0)*16+(n(q.moonNum)||0)*4+(n(q.starNum)||0); }
+   function ageY(rt){ if(!rt) return 0; var d=new Date(rt*1000); var now=new Date(); if(isNaN(d.getTime())||d>now) return 0; var y=now.getUTCFullYear()-d.getUTCFullYear(); var t=new Date(d.getTime()); t.setUTCFullYear(now.getUTCFullYear()); return y-(t>now?1:0); }
    function pick(info, uid){
+     info=info||{};
      var o={uid:s(info.uid)||uid, uin:s(info.uin),
        nick:s(info.nick||info.nickName||info.nickname),
        cardName:s(info.cardName), remark:s(info.remark||info.autoRemark),
        qid:s(info.qid), sex:s(info.sex), age:n(info.age),
-       memberLevel:n(info.memberLevel), joinTime:n(info.joinTime),
+       memberLevel:n(info.memberLevel!==undefined?info.memberLevel:info.memberRealLevel), joinTime:n(info.joinTime),
        lastSpeakTime:n(info.lastSpeakTime), role:n(info.role),
        shutUpTime:n(info.shutUpTime),
-       specialTitle:s(info.specialTitle),
+       qqLevel:qqLv(info.qqLevel||info.qqlevel),
+       isRobot:b(info.isRobot!==undefined?info.isRobot:info.is_robot),
+       qage:info.qage!==undefined?n(info.qage):ageY(info.regTime||info.reg_time),
+       specialTitle:s(info.specialTitle||info.memberSpecialTitle),
        specialTitleExpireTime:n(info.specialTitleExpireTime),
        isSpecialShielded:b(info.isSpecialShielded),
        country:s(info.country), province:s(info.province), city:s(info.city)};
@@ -581,21 +587,75 @@ const jsQueueSetup = `return (function(){
    function s(x){ if(x===undefined||x===null) return ''; return String(x); }
    function n(x){ var v=Number(x); return isFinite(v)?v:0; }
    function b(x){ return x===true||x===1||x==='1'||x==='true'; }
+   function qqLv(q){ if(!q) return 0; if(typeof q==='number') return isFinite(q)?q:0; return (n(q.penguinNum)||0)*256+(n(q.crownNum)||0)*64+(n(q.sunNum)||0)*16+(n(q.moonNum)||0)*4+(n(q.starNum)||0); }
+   function ageY(rt){ if(!rt) return 0; var d=new Date(rt*1000); var now=new Date(); if(isNaN(d.getTime())||d>now) return 0; var y=now.getUTCFullYear()-d.getUTCFullYear(); var t=new Date(d.getTime()); t.setUTCFullYear(now.getUTCFullYear()); return y-(t>now?1:0); }
    try{
      return JSON.stringify({
        uid:s(info.uid), uin:s(info.uin),
        nick:s(info.nick||info.nickName||info.nickname),
        cardName:s(info.cardName), remark:s(info.remark||info.autoRemark),
        qid:s(info.qid), sex:s(info.sex), age:n(info.age),
-       memberLevel:n(info.memberLevel), joinTime:n(info.joinTime),
+       memberLevel:n(info.memberLevel!==undefined?info.memberLevel:info.memberRealLevel), joinTime:n(info.joinTime),
        lastSpeakTime:n(info.lastSpeakTime), role:n(info.role),
        shutUpTime:n(info.shutUpTime),
-       specialTitle:s(info.specialTitle),
+       qqLevel:qqLv(info.qqLevel||info.qqlevel),
+       isRobot:b(info.isRobot!==undefined?info.isRobot:info.is_robot),
+       qage:info.qage!==undefined?n(info.qage):ageY(info.regTime||info.reg_time),
+       specialTitle:s(info.specialTitle||info.memberSpecialTitle),
        specialTitleExpireTime:n(info.specialTitleExpireTime),
        isSpecialShielded:b(info.isSpecialShielded),
        country:s(info.country), province:s(info.province), city:s(info.city)
      });
    }catch(e){ return ''; }
+ };
+ if(!globalThis.__goqPickProfile) globalThis.__goqPickProfile=function(v){
+   function s(x){ if(x===undefined||x===null) return ''; return String(x); }
+   function n(x){ var z=Number(x); return isFinite(z)?z:0; }
+   function b(x){ return x===true||x===1||x==='1'||x==='true'; }
+   function o(x){ return (x&&typeof x==='object')?x:{}; }
+   function ico(x){ x=o(x); return {type:n(x.type),level:n(x.level),flag:n(x.flag),is_big:n(x.isBig),jump_url:s(x.jumpUrl),icon_url:s(x.iconUrl),deluxe_icon_url:s(x.deluxeIconUrl)}; }
+   function icons(pi){ pi=o(pi); var op=[],cl=[]; var a=pi.openIconList||pi.open||[], c=pi.closeIconList||pi.closed||[]; for(var i=0;i<a.length&&i<64;i++){ op.push(ico(a[i])); } for(var j=0;j<c.length&&j<64;j++){ cl.push(ico(c[j])); } return {jump_url:s(pi.jumpUrl||pi.jump_url),open:op,closed:cl}; }
+   function lv(q){ q=o(q); return {penguinNum:n(q.penguinNum),crownNum:n(q.crownNum),sunNum:n(q.sunNum),moonNum:n(q.moonNum),starNum:n(q.starNum)}; }
+   try{
+     var src=o(v);
+     if(src.detail&&!src.baseInfo&&!src.coreInfo) src=o(src.detail);
+     var simple=o(src.simpleInfo);
+     if(!simple.coreInfo&&!simple.baseInfo) simple=src;
+     var core=o(simple.coreInfo), base=o(simple.baseInfo), vas=o(simple.vasInfo), st=o(simple.status);
+     var ce=o(src.commonExt);
+     if(!ce.qqLevel&&!ce.regTime&&!ce.country) ce=o(simple.commonExt);
+     var ql=o(src.qqLevel&&typeof src.qqLevel==='object'?src.qqLevel:simple.qqLevel);
+     return {
+       uid:s(src.uid||core.uid), uin:s(src.uin||core.uin),
+       coreInfo:{uid:s(core.uid),uin:s(core.uin),nick:s(core.nick||core.nickName),remark:s(core.remark||core.remarkName)},
+       baseInfo:{qid:s(base.qid),longNick:s(base.longNick||base.long_nick),
+         birthday_year:n(base.birthday_year||base.birthdayYear),
+         birthday_month:n(base.birthday_month||base.birthdayMonth),
+         birthday_day:n(base.birthday_day||base.birthdayDay),
+         age:n(base.age),sex:n(base.sex),eMail:s(base.eMail||base.email),
+         phoneNum:s(base.phoneNum||base.phone),categoryId:n(base.categoryId)},
+       vasInfo:{vipFlag:b(vas.vipFlag),yearVipFlag:b(vas.yearVipFlag),svipFlag:b(vas.svipFlag),
+         vipLevel:n(vas.vipLevel),privilegeIcon:icons(vas.privilegeIcon)},
+       status:{status:n(st.status),extStatus:n(st.extStatus),batteryStatus:n(st.batteryStatus)},
+       commonExt:{country:s(ce.country),province:s(ce.province),city:s(ce.city),regTime:n(ce.regTime),qqLevel:lv(ce.qqLevel)},
+       qqLevel:lv(ql),
+       loginDays:n(src.loginDays||src.login_days||ce.loginDays||ce.login_days)
+     };
+   }catch(e){ return {}; }
+ };
+ if(!globalThis.__goqPickProfileList) globalThis.__goqPickProfileList=function(arr){
+   var out=[];
+   try{ if(arr&&arr.length){ for(var i=0;i<arr.length;i++){ var e=arr[i]; out.push({key:e?String(e[0]):'',value:__goqPickProfile(e?e[1]:null)}); } } }catch(e){}
+   return JSON.stringify(out);
+ };
+ if(!globalThis.__goqPickProfileOne) globalThis.__goqPickProfileOne=function(v){ try{ return JSON.stringify(__goqPickProfile(v)); }catch(e){ return ''; } };
+ if(!globalThis.__goqPickBuddyFull) globalThis.__goqPickBuddyFull=function(v){
+   function n(x){ var z=Number(x); return isFinite(z)?z:0; }
+   var o={result:-1,errMsg:'',categories:[]};
+   try{ o.result=v.result; }catch(e){}
+   try{ o.errMsg=v.errMsg; }catch(e){}
+   try{ var d=v.data||[]; for(var i=0;i<d.length;i++){ var c=d[i]; o.categories.push({id:c.categoryId,name:c.categroyName,count:n(c.categroyMbCount),sortId:c.categorySortId,onlineCount:c.onlineCount,uids:c.buddyUids||[]}); } }catch(e){}
+   return JSON.stringify(o);
  };
  if(!globalThis.__goqSendMsg) globalThis.__goqSendMsg=function(svc, argsJSON){
    function repair(o){
@@ -1064,6 +1124,26 @@ func awaitIfNeeded(eng *Engine, ser *msgAtom, v NapiValue) (NapiValue, error) {
 	}
 	if ser != nil && ser.isPromise(v) {
 		out, err := eng.AwaitPromise(v)
+		release(v)
+		return out, err
+	}
+	return v, nil
+}
+
+// awaitIfNeededTimeout is awaitIfNeeded with a per-await deadline so one
+// unsettled promise cannot overrun the caller's fill budget.
+func awaitIfNeededTimeout(eng *Engine, ser *msgAtom, v NapiValue, timeout time.Duration) (NapiValue, error) {
+	if v == 0 {
+		return 0, nil
+	}
+	if r, err := eng.GetNamedProperty(v, "result"); err == nil && r != 0 && !isNullishValue(eng, r) {
+		release(r)
+		return v, nil
+	} else {
+		release(r)
+	}
+	if ser != nil && ser.isPromise(v) {
+		out, err := eng.AwaitPromiseTimeout(v, timeout)
 		release(v)
 		return out, err
 	}
@@ -1881,10 +1961,16 @@ func (a *groupAtom) parseGroupListValue(raw any) any {
 				name = decodeByteString(em["groupName"])
 			}
 			mc, mm, rm := a.groupMeta(em)
-			groups = append(groups, map[string]any{
+			g := map[string]any{
 				"groupCode": code, "groupName": name,
 				"memberCount": mc, "maxMember": mm, "remarkName": rm,
-			})
+			}
+			for _, k := range []string{"createTime", "groupCreateTime", "groupShutupExpireTime", "shutUpAllTimestamp", "isGroupFreeze", "groupMemo", "richFingerMemo", "groupGrade", "hasMemo", "isTop"} {
+				if v, ok := em[k]; ok && v != nil {
+					g[k] = v
+				}
+			}
+			groups = append(groups, g)
 		}
 		if len(groups) > 0 {
 			return map[string]any{"groups": groups}

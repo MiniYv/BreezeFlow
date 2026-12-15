@@ -70,7 +70,7 @@ func TestForwardMentionIdentityPreservesTargetAndType(t *testing.T) {
 	}
 	for _, changed := range []map[string]any{
 		mention(0, "", "", "@name"),
-		mention(1, "456", "u_other", "@name"),
+		mention(2, "123", "u_original", "@name"),
 		mention(2, "all", "all", "@name"),
 	} {
 		if got := nativeElementKey([]map[string]any{changed}); got == want {
@@ -113,6 +113,89 @@ func TestAtEchoKeyIgnoresRewrittenContent(t *testing.T) {
 	}
 	if plain == sent {
 		t.Fatal("plain text key collides with at key")
+	}
+}
+
+func TestAtAllEchoKeyIgnoresTarget(t *testing.T) {
+	sent := nativeElementKey([]map[string]any{
+		{"textElement": map[string]any{"content": "@全体成员", "atType": 1, "atUid": "all", "atNtUid": "all"}},
+	})
+	if want := "A:[1]\x00"; sent != want {
+		t.Fatalf("@all key=%q want=%q", sent, want)
+	}
+	echo := stagedMessage{Elements: []stagedElement{{Text: &stagedText{Content: "@全体成员", AtType: 1, AtUID: "0", AtNTUID: "0"}}}}
+	if got := stagedMessageKey(echo); got != sent {
+		t.Fatalf("echo key=%q want=%q", got, sent)
+	}
+	one := nativeElementKey([]map[string]any{
+		{"textElement": map[string]any{"content": "@x", "atType": 2, "atUid": "123", "atNtUid": "u_x"}},
+	})
+	if one == sent {
+		t.Fatal("@one collides with @all")
+	}
+}
+
+func TestReplyAndMediaEchoKey(t *testing.T) {
+	elems := []map[string]any{
+		{"replyElement": map[string]any{"sourceMsgIdInRecords": "src-1", "replayMsgId": "0", "sourceMsgText": "original"}},
+		{"picElement": map[string]any{"md5HexStr": "abc123", "fileName": "abc123.png"}},
+	}
+	key := nativeElementKey(elems)
+	if key == "" {
+		t.Fatal("reply+media key missing")
+	}
+	if want := "P:src-1\x00I:abc123\x00"; key != want {
+		t.Fatalf("key=%q want=%q", key, want)
+	}
+	if !containsMedia(elems) {
+		t.Fatal("reply+pic not treated as media")
+	}
+	if isStickerElems(elems) {
+		t.Fatal("reply+pic misdetected as sticker")
+	}
+	// QQ rewrites quoted text/replay id on echo; only the source id is stable.
+	echo := stagedMessage{Elements: []stagedElement{
+		{Reply: &struct {
+			SourceMsgID string `json:"sourceMsgIdInRecords"`
+		}{SourceMsgID: "src-1"}},
+		{Pic: &struct {
+			MD5      string `json:"md5HexStr"`
+			FileName string `json:"fileName"`
+		}{MD5: "abc123", FileName: "abc123.png"}},
+	}}
+	if got := stagedMessageKey(echo); got != key {
+		t.Fatalf("echo key=%q want=%q", got, key)
+	}
+}
+
+func TestMarketFaceAndCustomFaceEchoKey(t *testing.T) {
+	market := nativeElementKey([]map[string]any{{"marketFaceElement": map[string]any{"emojiId": "ABC"}}})
+	if market != "MF:abc\x00" {
+		t.Fatalf("market face key=%q", market)
+	}
+	if got := nativeElementKey([]map[string]any{{"marketFaceElement": map[string]any{}}}); got != "" {
+		t.Fatalf("market face without emoji id key=%q", got)
+	}
+	// 00..0f as base64 is how Go-encoded []byte JSON arrives; byte arrays also
+	// appear in raw QQ records. Both must normalize to the same hex identity.
+	bytes := make([]any, 16)
+	for i := range bytes {
+		bytes[i] = i
+	}
+	fromArray := nativeElementKey([]map[string]any{{"customFaceElement": map[string]any{"md5": bytes}}})
+	fromBase64 := nativeElementKey([]map[string]any{{"customFaceElement": map[string]any{"md5": "AAECAwQFBgcICQoLDA0ODw=="}}})
+	fromHex := nativeElementKey([]map[string]any{{"customFaceElement": map[string]any{"md5": "000102030405060708090A0B0C0D0E0F"}}})
+	want := "CF:000102030405060708090a0b0c0d0e0f\x00"
+	if fromArray != want || fromBase64 != want || fromHex != want {
+		t.Fatalf("custom face keys array=%q base64=%q hex=%q want=%q", fromArray, fromBase64, fromHex, want)
+	}
+	// custom face + media must stay identifiable so the media path can send it.
+	media := nativeElementKey([]map[string]any{
+		{"customFaceElement": map[string]any{"md5": "AAECAwQFBgcICQoLDA0ODw==", "filePath": "/tmp/a.png"}},
+		{"picElement": map[string]any{"md5HexStr": "abc123", "fileName": "abc123.png"}},
+	})
+	if media == "" {
+		t.Fatal("customface+media key missing")
 	}
 }
 

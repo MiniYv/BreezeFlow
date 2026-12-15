@@ -32,7 +32,7 @@ func userActions(deps Deps) []def {
 					{Name: "user_id", Type: "integer", Required: true, Desc: "QQ 号"},
 					{Name: "no_cache", Type: "boolean", Desc: "忽略缓存（当前总是实时查询）"},
 				},
-				Returns: "{ user_id, nickname, sex, age }",
+				Returns: "{ user_id, nickname, sex, age, uid, qid, remark, long_nick, level, qq_level, qqLevel, reg_time, birthday_year, birthday_month, birthday_day, is_vip, is_years_vip, vip_level, is_qq_vip }",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
@@ -45,16 +45,30 @@ func userActions(deps Deps) []def {
 				}
 				nick, _ := deps.UserNick(ctx, uin)
 				sex, age := "unknown", 0
+				info := model.StrangerInfo{}
 				if s, ok := deps.(strangerInfoDeps); ok {
-					if info, err := s.StrangerInfo(ctx, uin); err == nil {
-						if info.Nickname != "" {
-							nick = info.Nickname
+					if got, err := s.StrangerInfo(ctx, uin); err == nil {
+						if got.Nickname != "" {
+							nick = got.Nickname
 						}
-						sex, age = info.Sex, int(info.Age)
+						sex, age = got.Sex, int(got.Age)
+						info = got
 					}
+				}
+				qqLevel := info.QQLevel
+				if qqLevel == 0 {
+					qqLevel = info.Level
 				}
 				return model.OK(map[string]any{
 					"user_id": uin, "nickname": nick, "sex": sex, "age": age,
+					"uid": info.UID, "qid": info.Qid, "remark": info.Remark,
+					"long_nick": info.LongNick, "level": qqLevel,
+					"qq_level": qqLevel, "qqLevel": qqLevel,
+					"reg_time":      info.RegTime,
+					"birthday_year": info.BirthdayYear, "birthday_month": info.BirthdayMonth,
+					"birthday_day": info.BirthdayDay,
+					"is_vip":       info.IsVip, "is_years_vip": info.IsYearsVip,
+					"vip_level": info.VipLevel, "is_qq_vip": info.IsQQVip,
 				})
 			},
 		},

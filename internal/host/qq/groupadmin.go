@@ -163,12 +163,21 @@ func (s *Service) LeaveGroup(ctx context.Context, groupID int64, dismiss bool) e
 	return s.groupOp(ctx, op, strconv.FormatInt(groupID, 10))
 }
 
-// HandleGroupRequest answers one pending join request. QQ wants the numeric
-// notice type, so the flag carries it as text and it is parsed back here.
+// HandleGroupRequest answers one pending group request (join or invitation).
+// QQ wants the numeric notice type, so the flag carries it as text.
 func (s *Service) HandleGroupRequest(ctx context.Context, flag string, approve bool, reason string) error {
+	return s.HandleGroupRequestTyped(ctx, flag, "", "", approve, reason)
+}
+
+// HandleGroupRequestTyped validates the OneBot request type/sub_type against the
+// notice type encoded in the flag so a mismatched caller fails before QQ is hit.
+func (s *Service) HandleGroupRequestTyped(ctx context.Context, flag, reqType, subType string, approve bool, reason string) error {
 	groupCode, seq, typeText, ok := model.DecodeGroupFlag(flag)
 	if !ok || seq == "" {
 		return fmt.Errorf("bad group request flag: %q", flag)
+	}
+	if err := checkGroupRequestKind(reqType, subType, typeText); err != nil {
+		return err
 	}
 	noticeType, _ := strconv.Atoi(typeText)
 	operateType := 2
@@ -189,4 +198,37 @@ func (s *Service) HandleGroupRequest(ctx context.Context, flag string, approve b
 			"postscript": postscript,
 		},
 	})
+}
+
+// checkGroupRequestKind maps OneBot request kind names onto the notice type the
+// flag carries; empty names keep the legacy flag-only behavior.
+func checkGroupRequestKind(reqType, subType, notifyType string) error {
+	switch reqType {
+	case "", "add", "invite":
+	default:
+		return fmt.Errorf("bad group request type: %q", reqType)
+	}
+	switch subType {
+	case "", "add", "approve", "invite":
+	default:
+		return fmt.Errorf("bad group request sub_type: %q", subType)
+	}
+	effective := subType
+	if effective == "" {
+		effective = reqType
+	}
+	wantType := ""
+	switch effective {
+	case "":
+		return nil
+	case "invite":
+		// Kernel GroupNotifyType 1 is an invitation addressed to this account.
+		wantType = "1"
+	case "add", "approve":
+		wantType = "7"
+	}
+	if notifyType != wantType {
+		return fmt.Errorf("request kind %q does not match flag notice type %q", effective, notifyType)
+	}
+	return nil
 }

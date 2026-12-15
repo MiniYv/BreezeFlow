@@ -10,25 +10,50 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 // Friend is one entry of the friend list.
 type Friend struct {
-	UIN      int64
-	UID      string
-	Nickname string
-	Remark   string
+	UIN            int64
+	UID            string
+	Nickname       string
+	Remark         string
+	CategoryID     int64
+	CategoryName   string
+	LongNick       string
+	Sex            string
+	Age            int32
+	Level          int32
+	BirthdayYear   int32
+	BirthdayMonth  int32
+	BirthdayDay    int32
+	Country        string
+	Province       string
+	City           string
+	IsQQVip        bool
+	IsVip          bool
+	IsYearsVip     bool
+	VipLevel       int32
+	PrivilegeIcons map[string]any
+	Qid            string
+	LoginDays      int32
 }
 
 // Group is one entry of the group list.
 type Group struct {
-	Code           int64
-	Name           string
-	MemberCount    int64
-	MaxMemberCount int64
-	Remark         string
+	Code             int64
+	Name             string
+	MemberCount      int64
+	MaxMemberCount   int64
+	Remark           string
+	CreateTime       int64
+	GroupLevel       int64
+	GroupMemo        string
+	GroupDescription string
+	GroupAllShut     int64
 }
 
 // GroupMember is one member as the group service reports it.
@@ -51,6 +76,144 @@ type GroupMember struct {
 	Country    string `json:"country"`
 	Province   string `json:"province"`
 	City       string `json:"city"`
+	IsRobot    bool   `json:"isRobot"`
+	QQLevel    int32  `json:"qqLevel"`
+	Qage       int32  `json:"qage"`
+}
+
+// qqLevelCounts mirrors QQ's icon counters so the numeric level can be derived.
+type qqLevelCounts struct {
+	PenguinNum int32 `json:"penguinNum"`
+	CrownNum   int32 `json:"crownNum"`
+	SunNum     int32 `json:"sunNum"`
+	MoonNum    int32 `json:"moonNum"`
+	StarNum    int32 `json:"starNum"`
+}
+
+func (q qqLevelCounts) level() int32 {
+	return q.PenguinNum*256 + q.CrownNum*64 + q.SunNum*16 + q.MoonNum*4 + q.StarNum
+}
+
+type profileBaseInfo struct {
+	Qid           string `json:"qid"`
+	LongNick      string `json:"longNick"`
+	Nick          string `json:"nick"`
+	Remark        string `json:"remark"`
+	BirthdayYear  int32  `json:"birthday_year"`
+	BirthdayMonth int32  `json:"birthday_month"`
+	BirthdayDay   int32  `json:"birthday_day"`
+	Age           int32  `json:"age"`
+	Sex           int32  `json:"sex"`
+	EMail         string `json:"eMail"`
+	PhoneNum      string `json:"phoneNum"`
+	CategoryID    int64  `json:"categoryId"`
+}
+
+type privilegeIconInfo struct {
+	JumpURL string           `json:"jump_url"`
+	Open    []map[string]any `json:"open"`
+	Closed  []map[string]any `json:"closed"`
+}
+
+func (p privilegeIconInfo) mapValue() map[string]any {
+	open := p.Open
+	if open == nil {
+		open = []map[string]any{}
+	}
+	closed := p.Closed
+	if closed == nil {
+		closed = []map[string]any{}
+	}
+	return map[string]any{"jump_url": p.JumpURL, "open": open, "closed": closed}
+}
+
+type profileVasInfo struct {
+	VipFlag       bool              `json:"vipFlag"`
+	YearVipFlag   bool              `json:"yearVipFlag"`
+	SvipFlag      bool              `json:"svipFlag"`
+	VipLevel      int32             `json:"vipLevel"`
+	PrivilegeIcon privilegeIconInfo `json:"privilegeIcon"`
+}
+
+type profileStatusInfo struct {
+	Status        int32 `json:"status"`
+	ExtStatus     int32 `json:"extStatus"`
+	BatteryStatus int32 `json:"batteryStatus"`
+}
+
+type profileCommonExt struct {
+	Country  string        `json:"country"`
+	Province string        `json:"province"`
+	City     string        `json:"city"`
+	RegTime  int64         `json:"regTime"`
+	QQLevel  qqLevelCounts `json:"qqLevel"`
+}
+
+// profileValue is the decoded value object of one coreInfo entry.
+type profileValue struct {
+	UID      string `json:"uid"`
+	Uin      string `json:"uin"`
+	CoreInfo struct {
+		UID    string `json:"uid"`
+		Uin    string `json:"uin"`
+		Nick   string `json:"nick"`
+		Remark string `json:"remark"`
+	} `json:"coreInfo"`
+	BaseInfo  profileBaseInfo   `json:"baseInfo"`
+	VasInfo   profileVasInfo    `json:"vasInfo"`
+	Status    profileStatusInfo `json:"status"`
+	CommonExt profileCommonExt  `json:"commonExt"`
+	QQLevel   qqLevelCounts     `json:"qqLevel"`
+	LoginDays int32             `json:"loginDays"`
+}
+
+// profileEntryFromValue maps the native profile object onto the host cache.
+func profileEntryFromValue(v profileValue) profileEntry {
+	nick := v.CoreInfo.Nick
+	if nick == "" {
+		nick = v.BaseInfo.Nick
+	}
+	remark := v.CoreInfo.Remark
+	if remark == "" {
+		remark = v.BaseInfo.Remark
+	}
+	level := v.CommonExt.QQLevel.level()
+	if level == 0 {
+		level = v.QQLevel.level()
+	}
+	uid := v.UID
+	if uid == "" {
+		uid = v.CoreInfo.UID
+	}
+	uin := v.Uin
+	if uin == "" {
+		uin = v.CoreInfo.Uin
+	}
+	return profileEntry{
+		Nick:           nick,
+		Remark:         remark,
+		UID:            uid,
+		Uin:            uin,
+		Qid:            v.BaseInfo.Qid,
+		LongNick:       v.BaseInfo.LongNick,
+		Sex:            v.BaseInfo.Sex,
+		Age:            v.BaseInfo.Age,
+		Level:          level,
+		BirthdayYear:   v.BaseInfo.BirthdayYear,
+		BirthdayMonth:  v.BaseInfo.BirthdayMonth,
+		BirthdayDay:    v.BaseInfo.BirthdayDay,
+		Country:        v.CommonExt.Country,
+		Province:       v.CommonExt.Province,
+		City:           v.CommonExt.City,
+		IsQQVip:        v.VasInfo.VipFlag,
+		IsVip:          v.VasInfo.SvipFlag,
+		IsYearsVip:     v.VasInfo.YearVipFlag,
+		VipLevel:       v.VasInfo.VipLevel,
+		PrivilegeIcons: v.VasInfo.PrivilegeIcon.mapValue(),
+		CategoryID:     v.BaseInfo.CategoryID,
+		RegTime:        v.CommonExt.RegTime,
+		LoginDays:      v.LoginDays,
+	}
 }
 
 // Friends returns the friend list with account numbers resolved.
@@ -59,15 +222,47 @@ type GroupMember struct {
 // 200 uids per request on this build; both request types truncate the same way,
 // so 200 is what this call can deliver.
 func (s *Service) Friends(ctx context.Context) ([]Friend, error) {
+	return s.FriendsOptions(ctx, false, false)
+}
+
+// FriendsOptions carries the list flags into the buddy service and joins the
+// category metadata with each friend's profile.
+func (s *Service) FriendsOptions(ctx context.Context, withProfile, noCache bool) ([]Friend, error) {
 	var reply struct {
-		Result    int      `json:"result"`
-		ErrMsg    string   `json:"errMsg"`
-		BuddyUids []string `json:"buddyUids"`
+		Result     int      `json:"result"`
+		ErrMsg     string   `json:"errMsg"`
+		BuddyUids  []string `json:"buddyUids"`
+		Categories []struct {
+			ID   any      `json:"id"`
+			Name string   `json:"name"`
+			Uids []string `json:"uids"`
+		} `json:"categories"`
 	}
-	if err := s.Call("buddyList").Do(ctx, &reply); err != nil {
+	if err := s.Call("buddyList", noCache).Do(ctx, &reply); err != nil {
 		return nil, err
 	}
 	uids := reply.BuddyUids
+	if len(uids) == 0 && len(reply.Categories) > 0 {
+		for _, c := range reply.Categories {
+			uids = append(uids, c.Uids...)
+		}
+	}
+	if withProfile {
+		for _, uid := range uids {
+			hostProfileCache.Delete(uid)
+		}
+	}
+	type catInfo struct {
+		id   int64
+		name string
+	}
+	cats := make(map[string]catInfo, len(uids))
+	for _, c := range reply.Categories {
+		info := catInfo{id: categoryID(c.ID), name: c.Name}
+		for _, uid := range c.Uids {
+			cats[uid] = info
+		}
+	}
 	names := s.profileNames(ctx, uids)
 	out := make([]Friend, 0, len(uids))
 	for _, uid := range uids {
@@ -75,9 +270,32 @@ func (s *Service) Friends(ctx context.Context) ([]Friend, error) {
 		if uin, err := s.ResolveUin(uid); err == nil {
 			f.UIN = parseNumericID(uin)
 		}
-		if p, ok := names[uid]; ok {
-			f.Nickname = p.Nick
-			f.Remark = p.Remark
+		p := names[uid]
+		f.Nickname = p.Nick
+		f.Remark = p.Remark
+		f.LongNick = p.LongNick
+		f.Sex = sexName(strconv.Itoa(int(p.Sex)))
+		f.Age = p.Age
+		f.Level = p.Level
+		f.BirthdayYear = p.BirthdayYear
+		f.BirthdayMonth = p.BirthdayMonth
+		f.BirthdayDay = p.BirthdayDay
+		f.Country = p.Country
+		f.Province = p.Province
+		f.City = p.City
+		f.IsQQVip = p.IsQQVip
+		f.IsVip = p.IsVip
+		f.IsYearsVip = p.IsYearsVip
+		f.VipLevel = p.VipLevel
+		f.PrivilegeIcons = p.PrivilegeIcons
+		f.Qid = p.Qid
+		f.LoginDays = p.LoginDays
+		f.CategoryID = p.CategoryID
+		if c, ok := cats[uid]; ok {
+			if c.id != 0 {
+				f.CategoryID = c.id
+			}
+			f.CategoryName = c.name
 		}
 		out = append(out, f)
 	}
@@ -86,8 +304,29 @@ func (s *Service) Friends(ctx context.Context) ([]Friend, error) {
 
 // profileEntry is what the profile store knows about one account.
 type profileEntry struct {
-	Nick   string
-	Remark string
+	Nick           string
+	Remark         string
+	UID            string
+	Uin            string
+	Qid            string
+	LongNick       string
+	Sex            int32
+	Age            int32
+	Level          int32
+	BirthdayYear   int32
+	BirthdayMonth  int32
+	BirthdayDay    int32
+	Country        string
+	Province       string
+	City           string
+	IsQQVip        bool
+	IsVip          bool
+	IsYearsVip     bool
+	VipLevel       int32
+	PrivilegeIcons map[string]any
+	CategoryID     int64
+	RegTime        int64
+	LoginDays      int32
 }
 
 // SelfNick reads this account's own nickname through the same profile store
@@ -168,19 +407,8 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 	// batch small enough that one coreInfo call stays well under the ack timeout.
 	const batch = 20
 	type entryRow struct {
-		Key   string `json:"key"`
-		Value struct {
-			Uid      string `json:"uid"`
-			Uin      string `json:"uin"`
-			CoreInfo struct {
-				Nick   string `json:"nick"`
-				Remark string `json:"remark"`
-			} `json:"coreInfo"`
-			BaseInfo struct {
-				Nick   string `json:"nick"`
-				Remark string `json:"remark"`
-			} `json:"baseInfo"`
-		} `json:"value"`
+		Key   string       `json:"key"`
+		Value profileValue `json:"value"`
 	}
 	nBatches := (len(uids) + batch - 1) / batch
 	results := make([]map[string]profileEntry, nBatches)
@@ -204,15 +432,7 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 				}
 				local := make(map[string]profileEntry, len(entries))
 				for _, e := range entries {
-					nick := e.Value.CoreInfo.Nick
-					if nick == "" {
-						nick = e.Value.BaseInfo.Nick
-					}
-					remark := e.Value.CoreInfo.Remark
-					if remark == "" {
-						remark = e.Value.BaseInfo.Remark
-					}
-					pe := profileEntry{Nick: nick, Remark: remark}
+					pe := profileEntryFromValue(e.Value)
 					local[e.Key] = pe
 					hostProfileSet(e.Key, pe)
 				}
@@ -229,15 +449,68 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 	return out
 }
 
+// sexName maps QQ's numeric sex code onto OneBot's words.
+func sexName(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "male", "1":
+		return "male"
+	case "female", "2":
+		return "female"
+	}
+	return "unknown"
+}
+
+func anyInt64(v any) int64 {
+	switch x := v.(type) {
+	case float64:
+		return int64(x)
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case string:
+		return parseNumericID(x)
+	}
+	return 0
+}
+
+func anyStr(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func detailValueInt64(m map[string]any, key string) int64 {
+	if m == nil {
+		return 0
+	}
+	return anyInt64(m[key])
+}
+
+func detailValueStr(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	return anyStr(m[key])
+}
+
 // Groups returns the group list.
 func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 	var reply struct {
 		Groups []struct {
-			GroupCode   string `json:"groupCode"`
-			GroupName   string `json:"groupName"`
-			MemberCount int64  `json:"memberCount"`
-			MaxMember   int64  `json:"maxMember"`
-			RemarkName  string `json:"remarkName"`
+			GroupCode             any    `json:"groupCode"`
+			GroupName             string `json:"groupName"`
+			MemberCount           any    `json:"memberCount"`
+			MaxMember             any    `json:"maxMember"`
+			RemarkName            string `json:"remarkName"`
+			CreateTime            any    `json:"createTime"`
+			GroupCreateTime       any    `json:"groupCreateTime"`
+			GroupShutupExpireTime any    `json:"groupShutupExpireTime"`
+			ShutUpAllTimestamp    any    `json:"shutUpAllTimestamp"`
+			GroupMemo             string `json:"groupMemo"`
+			RichFingerMemo        string `json:"richFingerMemo"`
+			GroupGrade            any    `json:"groupGrade"`
 		} `json:"groups"`
 		Err string `json:"err"`
 	}
@@ -249,13 +522,48 @@ func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 	}
 	out := make([]Group, 0, len(reply.Groups))
 	for _, g := range reply.Groups {
-		out = append(out, Group{
-			Code:           parseNumericID(g.GroupCode),
-			Name:           g.GroupName,
-			MemberCount:    g.MemberCount,
-			MaxMemberCount: g.MaxMember,
-			Remark:         g.RemarkName,
-		})
+		code := parseNumericID(anyStr(g.GroupCode))
+		if code == 0 {
+			code = anyInt64(g.GroupCode)
+		}
+		row := Group{
+			Code:             code,
+			Name:             g.GroupName,
+			MemberCount:      anyInt64(g.MemberCount),
+			MaxMemberCount:   anyInt64(g.MaxMember),
+			Remark:           g.RemarkName,
+			CreateTime:       anyInt64(g.CreateTime),
+			GroupMemo:        g.GroupMemo,
+			GroupDescription: g.RichFingerMemo,
+			GroupLevel:       anyInt64(g.GroupGrade),
+		}
+		if row.CreateTime == 0 {
+			row.CreateTime = anyInt64(g.GroupCreateTime)
+		}
+		if anyInt64(g.GroupShutupExpireTime) > 0 {
+			row.GroupAllShut = -1
+		} else if v := anyInt64(g.ShutUpAllTimestamp); v > 0 && v != 0xFFFFFFFF {
+			row.GroupAllShut = -1
+		}
+		if v, ok := groupDetailCache.Load(code); ok {
+			if d, ok := v.(map[string]any); ok {
+				if row.GroupLevel == 0 {
+					row.GroupLevel = detailValueInt64(d, "groupGrade")
+				}
+				if row.GroupMemo == "" {
+					row.GroupMemo = detailValueStr(d, "groupMemo")
+				}
+				if row.GroupDescription == "" {
+					row.GroupDescription = detailValueStr(d, "richFingerMemo")
+				}
+				if row.GroupAllShut == 0 {
+					if v := detailValueInt64(d, "shutUpAllTimestamp"); v > 0 && v != 0xFFFFFFFF {
+						row.GroupAllShut = -1
+					}
+				}
+			}
+		}
+		out = append(out, row)
 	}
 	return out, nil
 }
@@ -278,13 +586,19 @@ func (s *Service) GroupMembers(ctx context.Context, groupCode int64, force bool)
 
 // MemberOf returns one member, or an error when the group has no such member.
 //
-// The single-member service waits on a server callback and times out on this
-// build, so the member list is the source: it is cached by QQ and answers at
-// once, which is also what no_cache=false asks for.
+// no_cache=false first tries the single-member fast path: goq's per-member
+// cache (mi:<group>:<uid>) backed by getMemberInfoCache for just that uid. That
+// keeps AstrBot's per-@ lookups off the serialized full-list lane. Only a miss
+// falls back to the group list, and force=true keeps the old refresh behavior.
 func (s *Service) MemberOf(ctx context.Context, groupCode, uin int64, force bool) (GroupMember, error) {
 	uid, err := s.ResolveUID(strconv.FormatInt(uin, 10))
 	if err != nil {
 		return GroupMember{}, fmt.Errorf("resolve %d: %w", uin, err)
+	}
+	if !force {
+		if m, ok := s.memberFast(ctx, groupCode, uid); ok {
+			return m, nil
+		}
 	}
 	if m, ok := s.memberFromList(ctx, groupCode, uid, uin); ok && !force {
 		return m, nil
@@ -296,6 +610,28 @@ func (s *Service) MemberOf(ctx context.Context, groupCode, uin int64, force bool
 		return m, nil
 	}
 	return GroupMember{}, fmt.Errorf("member %d not found in group %d", uin, groupCode)
+}
+
+// memberFastTimeout bounds the single-member lookup so a slow QQ call cannot
+// stall an event dispatch; a timeout just falls back to the list path.
+const memberFastTimeout = 3 * time.Second
+
+// memberFast asks goq for one member through the per-member cache only.
+func (s *Service) memberFast(ctx context.Context, groupCode int64, uid string) (GroupMember, bool) {
+	var reply struct {
+		ErrCode int           `json:"errCode"`
+		ErrMsg  string        `json:"errMsg"`
+		Members []GroupMember `json:"members"`
+	}
+	fctx, cancel := context.WithTimeout(ctx, memberFastTimeout)
+	defer cancel()
+	if err := s.Call("groupMemberFast", strconv.FormatInt(groupCode, 10), uid).Do(fctx, &reply); err != nil {
+		return GroupMember{}, false
+	}
+	if reply.ErrCode != 0 || len(reply.Members) == 0 {
+		return GroupMember{}, false
+	}
+	return reply.Members[0], true
 }
 
 // memberFromList looks the member up in the group's member list.
@@ -344,25 +680,65 @@ func (s *Service) StrangerNick(ctx context.Context, uin int64) (string, error) {
 // StrangerProfile is what the profile store reports about one stranger. Sex and
 // Age are QQ's raw numbers: 1 is male, 2 female, anything else unknown.
 type StrangerProfile struct {
-	Nick string
-	Sex  int32
-	Age  int32
+	Nick          string
+	Uin           string
+	UID           string
+	Qid           string
+	Remark        string
+	LongNick      string
+	Sex           int32
+	Age           int32
+	QQLevel       int32
+	RegTime       int64
+	BirthdayYear  int32
+	BirthdayMonth int32
+	BirthdayDay   int32
+	IsQQVip       bool
+	IsVip         bool
+	IsYearsVip    bool
+	VipLevel      int32
+	Country       string
+	Province      string
+	City          string
 }
 
-// StrangerProfile reads a stranger's nick, sex and age through the by-uin detail
-// route already used to resolve uids. A failure yields the zero value instead of
-// an error, so the caller keeps the record rather than dropping it.
+// StrangerProfile reads a stranger's native detail profile through the by-uin
+// route already used to resolve uids.
 func (s *Service) StrangerProfile(ctx context.Context, uin int64) (StrangerProfile, error) {
 	if uin <= 0 {
 		return StrangerProfile{}, nil
 	}
 	var reply struct {
-		Nick string `json:"nick"`
-		Sex  int32  `json:"sex"`
-		Age  int32  `json:"age"`
+		Nick          string `json:"nick"`
+		Sex           int32  `json:"sex"`
+		Age           int32  `json:"age"`
+		Uin           string `json:"uin"`
+		UID           string `json:"uid"`
+		Qid           string `json:"qid"`
+		Remark        string `json:"remark"`
+		LongNick      string `json:"long_nick"`
+		Level         int32  `json:"qq_level"`
+		RegTime       int64  `json:"reg_time"`
+		BirthdayYear  int32  `json:"birthday_year"`
+		BirthdayMonth int32  `json:"birthday_month"`
+		BirthdayDay   int32  `json:"birthday_day"`
+		IsQQVip       bool   `json:"is_qq_vip"`
+		IsVip         bool   `json:"is_vip"`
+		IsYearsVip    bool   `json:"is_years_vip"`
+		VipLevel      int32  `json:"vip_level"`
+		Country       string `json:"country"`
+		Province      string `json:"province"`
+		City          string `json:"city"`
 	}
 	if err := s.Call("strangerProfile", strconv.FormatInt(uin, 10)).Do(ctx, &reply); err != nil {
 		return StrangerProfile{}, err
 	}
-	return StrangerProfile{Nick: reply.Nick, Sex: reply.Sex, Age: reply.Age}, nil
+	return StrangerProfile{
+		Nick: reply.Nick, Uin: reply.Uin, UID: reply.UID, Qid: reply.Qid,
+		Remark: reply.Remark, LongNick: reply.LongNick, Sex: reply.Sex, Age: reply.Age,
+		QQLevel: reply.Level, RegTime: reply.RegTime,
+		BirthdayYear: reply.BirthdayYear, BirthdayMonth: reply.BirthdayMonth, BirthdayDay: reply.BirthdayDay,
+		IsQQVip: reply.IsQQVip, IsVip: reply.IsVip, IsYearsVip: reply.IsYearsVip, VipLevel: reply.VipLevel,
+		Country: reply.Country, Province: reply.Province, City: reply.City,
+	}, nil
 }

@@ -3,9 +3,51 @@ package qq
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"testing"
+
+	"obrt/internal/model"
 )
+
+// startFakeBridge starts a fake goq pipe and answers each command with handle.
+func startFakeBridge(t *testing.T, handle func(action string, params []json.RawMessage) any) *Service {
+	t.Helper()
+	g := newGoqClient()
+	f := newFakeGoq(g, t)
+	if err := f.hello(); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	waitReady(t, g)
+	svc := &Service{goq: g, uidCache: map[string]string{"10001": "u_a", "10002": "u_b"}}
+	go func() {
+		for {
+			raw, err := f.fc.ReadFrame()
+			if err != nil {
+				return
+			}
+			var frm goqFrame
+			if json.Unmarshal(raw, &frm) != nil {
+				return
+			}
+			var cmd struct {
+				Action string            `json:"action"`
+				Params []json.RawMessage `json:"params"`
+			}
+			if json.Unmarshal(frm.Body, &cmd) != nil {
+				return
+			}
+			data := handle(cmd.Action, cmd.Params)
+			b, _ := json.Marshal(data)
+			body, _ := json.Marshal(goqAck{OK: true, Data: b})
+			reply, _ := json.Marshal(goqFrame{V: 1, T: goqTAck, ID: frm.ID, Body: body})
+			if err := f.fc.WriteFrame(reply); err != nil {
+				return
+			}
+		}
+	}()
+	return svc
+}
+
+func noticeIntPtr(v int) *int { return &v }
 
 func TestShapeShutListKeepsOnlyActiveMutes(t *testing.T) {
 	now := int64(1700000000)
@@ -35,126 +77,155 @@ func TestShapeShutListFallsBackToCard(t *testing.T) {
 
 func TestShapeNoticesProjectsFeeds(t *testing.T) {
 	feeds := []bulletinFeed{{
+		Fid:         "fid-1",
 		Uin:         "10001",
 		PublishTime: "1700000000",
+		Type:        noticeIntPtr(7),
+		Pinned:      noticeIntPtr(1),
+		ReadNum:     12,
+		Settings:    json.RawMessage(`{"isShowEditCard":1,"tipWindowType":1,"confirmRequired":0}`),
 		Msg: bulletinMsg{Text: "hello", Pics: []bulletinPic{
 			{ID: "pic-1", Width: float64(640), Height: float64(480)},
 		}},
 	}}
-	got := shapeNotices(feeds)
-	if len(got) != 1 {
-		t.Fatalf("got %d notices, want 1: %+v", len(got), got)
+	inst := []bulletinFeed{{
+		Fid:         "fid-2",
+		Uin:         "10001",
+		PublishTime: "1700000100",
+		Type:        noticeIntPtr(20),
+		Pinned:      noticeIntPtr(0),
+		Msg:         bulletinMsg{Text: "welcome"},
+	}}
+	got := shapeNotices(feeds, inst)
+	if len(got) != 2 {
+		t.Fatalf("got %d notices, want 2: %+v", len(got), got)
 	}
 	row := got[0]
-	if row["sender_id"] != int64(10001) || row["publish_time"] != int64(1700000000) {
+	if row["notice_id"] != "fid-1" || row["sender_id"] != int64(10001) ||
+		row["publish_time"] != int64(1700000000) || row["read_num"] != 12 ||
+		row["type"] != 7 || row["pinned"] != 1 || row["send_to_new_members"] != false {
 		t.Fatalf("row: %+v", row)
+	}
+	settings, ok := row["settings"].(map[string]any)
+	if !ok || settings["isShowEditCard"] != float64(1) {
+		t.Fatalf("settings: %+v", row["settings"])
 	}
 	msg := row["message"].(map[string]any)
 	if msg["text"] != "hello" {
 		t.Fatalf("text: %+v", msg)
 	}
 	images := msg["images"].([]map[string]any)
-	if len(images) != 1 || images[0]["id"] != "pic-1" || images[0]["width"] != "640" || images[0]["height"] != "480" {
+	if len(images) != 1 || images[0]["id"] != "pic-1" ||
+		images[0]["url"] != "https://gdynamic.qpic.cn/gdynamic/pic-1/0" ||
+		images[0]["width"] != "640" || images[0]["height"] != "480" {
 		t.Fatalf("images: %+v", images)
 	}
-}
-
-func TestShapeNoticesEmptyImages(t *testing.T) {
-	got := shapeNotices([]bulletinFeed{{Uin: "1", PublishTime: "1", Msg: bulletinMsg{Text: "no pics"}}})
-	if len(got) != 1 {
-		t.Fatalf("got %d, want 1: %+v", len(got), got)
+	alias := msg["image"].([]map[string]any)
+	if len(alias) != 1 || alias[0]["url"] != images[0]["url"] {
+		t.Fatalf("image alias: %+v", alias)
 	}
-	images := got[0]["message"].(map[string]any)["images"].([]map[string]any)
-	if images == nil || len(images) != 0 {
+	second := got[1]
+	if second["notice_id"] != "fid-2" || second["send_to_new_members"] != true {
+		t.Fatalf("new-member notice: %+v", second)
+	}
+	if images := second["message"].(map[string]any)["images"].([]map[string]any); len(images) != 0 {
 		t.Fatalf("images must be an empty array, got %+v", images)
 	}
 }
 
-func TestGroupShutListCallsMemberList(t *testing.T) {
-	var gotName string
-	svc := &Service{http: &http.Client{Transport: rqTransport(func(r *http.Request) (*http.Response, error) {
-		var req struct {
-			Name string            `json:"name"`
-			Args []json.RawMessage `json:"args"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			return nil, err
-		}
-		gotName = req.Name
-		return rqRespond(`{"errCode":0,"members":[` +
-			`{"uin":"10001","nick":"alice","shutUpTime":1893456000},` +
-			`{"uin":"10002","nick":"bob","shutUpTime":0}]}`), nil
-	})}}
-	list, err := svc.GroupShutList(context.Background(), 30001)
-	if err != nil {
-		t.Fatalf("GroupShutList: %v", err)
-	}
-	if gotName != "groupMembers" {
-		t.Fatalf("call name: %s", gotName)
-	}
-	// 1893456000 is 2030-01-01, still in the future relative to any test run.
-	if len(list) != 1 || list[0]["user_id"] != int64(10001) || list[0]["nickname"] != "alice" {
-		t.Fatalf("list: %+v", list)
+func TestShapeNoticesPrefersInstForDuplicateId(t *testing.T) {
+	feeds := []bulletinFeed{{Fid: "same", Msg: bulletinMsg{Text: "regular"}}}
+	inst := []bulletinFeed{{Fid: "same", Msg: bulletinMsg{Text: "new"}}}
+	got := shapeNotices(feeds, inst)
+	if len(got) != 1 || got[0]["send_to_new_members"] != true {
+		t.Fatalf("duplicate merge: %+v", got)
 	}
 }
 
-func TestGroupNoticeShapesBulletinFeeds(t *testing.T) {
-	var gotName string
-	var gotArgs []json.RawMessage
-	svc := &Service{http: &http.Client{Transport: rqTransport(func(r *http.Request) (*http.Response, error) {
-		var req struct {
-			Name string            `json:"name"`
-			Args []json.RawMessage `json:"args"`
+func TestGroupNoticeCallsBridgeWithCount(t *testing.T) {
+	paramsCh := make(chan []json.RawMessage, 1)
+	svc := startFakeBridge(t, func(action string, params []json.RawMessage) any {
+		if action == "groupBulletinList" {
+			paramsCh <- params
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			return nil, err
+		return map[string]any{
+			"feeds": []any{map[string]any{
+				"feedId": "f1", "uin": "10001", "publishTime": "1700000000",
+				"msg": map[string]any{"text": "hi", "pics": []any{}},
+			}},
+			"inst": []any{},
 		}
-		gotName = req.Name
-		gotArgs = req.Args
-		return rqRespond(`{"feeds":[` +
-			`{"uin":"10001","publishTime":"1700000000","msg":{"text":"hi","pics":[{"id":"p","width":"640","height":"480"}]}}]}`), nil
-	})}}
-	list, err := svc.GroupNotice(context.Background(), 30001)
+	})
+	list, err := svc.GroupNotice(context.Background(), 30001, 30)
 	if err != nil {
 		t.Fatalf("GroupNotice: %v", err)
 	}
-	if gotName != "groupBulletinList" {
-		t.Fatalf("call name: %s", gotName)
-	}
-	if len(gotArgs) != 1 || string(gotArgs[0]) != `"30001"` {
-		t.Fatalf("args: %s", gotArgs)
-	}
-	if len(list) != 1 || list[0]["sender_id"] != int64(10001) {
+	if len(list) != 1 || list[0]["notice_id"] != "f1" {
 		t.Fatalf("list: %+v", list)
+	}
+	params := <-paramsCh
+	if len(params) != 2 || string(params[0]) != `"30001"` || string(params[1]) != "30" {
+		t.Fatalf("args: %s", params)
 	}
 }
 
-func TestSendGroupNoticeChecksResult(t *testing.T) {
-	var gotArgs []json.RawMessage
-	svc := &Service{http: &http.Client{Transport: rqTransport(func(r *http.Request) (*http.Response, error) {
-		var req struct {
-			Name string            `json:"name"`
-			Args []json.RawMessage `json:"args"`
+func TestSendGroupNoticeReturnsNoticeID(t *testing.T) {
+	pubCh := make(chan []json.RawMessage, 1)
+	svc := startFakeBridge(t, func(action string, params []json.RawMessage) any {
+		if action == "publishGroupBulletin" {
+			pubCh <- params
+			return map[string]any{"result": 0, "errMsg": ""}
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			return nil, err
+		return map[string]any{
+			"feeds": []any{map[string]any{
+				"feedId": "fid-9", "uin": "10001", "publishTime": "1700000000",
+				"msg": map[string]any{"text": "hello world", "pics": []any{}},
+			}},
+			"inst": []any{},
 		}
-		gotArgs = req.Args
-		return rqRespond(`{"result":0,"errMsg":""}`), nil
-	})}}
-	if err := svc.SendGroupNotice(context.Background(), 30001, "hello", ""); err != nil {
+	})
+	pinned := 1
+	noticeType := 20
+	sendNew := true
+	showCard := 0
+	tip := 0
+	confirm := 1
+	id, err := svc.SendGroupNotice(context.Background(), 30001, model.GroupNoticeOptions{
+		Content:          "hello world",
+		Image:            "/tmp/pic.png",
+		Pinned:           &pinned,
+		Type:             &noticeType,
+		SendToNewMembers: &sendNew,
+		IsShowEditCard:   &showCard,
+		TipWindowType:    &tip,
+		ConfirmRequired:  &confirm,
+	})
+	if err != nil {
 		t.Fatalf("SendGroupNotice: %v", err)
 	}
-	if len(gotArgs) != 3 || string(gotArgs[0]) != `"30001"` || string(gotArgs[1]) != `"hello"` || string(gotArgs[2]) != `""` {
-		t.Fatalf("args: %s", gotArgs)
+	if id != "fid-9" {
+		t.Fatalf("notice id: %q", id)
+	}
+	params := <-pubCh
+	if len(params) != 4 || string(params[0]) != `"30001"` || string(params[1]) != `"hello world"` || string(params[2]) != `"/tmp/pic.png"` {
+		t.Fatalf("publish args: %s", params)
+	}
+	var opts map[string]any
+	if err := json.Unmarshal(params[3], &opts); err != nil {
+		t.Fatalf("opts: %v", err)
+	}
+	if opts["pinned"] != float64(1) || opts["type"] != float64(20) ||
+		opts["send_to_new_members"] != true || opts["is_show_edit_card"] != float64(0) ||
+		opts["tip_window_type"] != float64(0) || opts["confirm_required"] != float64(1) {
+		t.Fatalf("opts content: %+v", opts)
 	}
 }
 
 func TestSendGroupNoticeRejectsNonZeroResult(t *testing.T) {
-	svc := &Service{http: &http.Client{Transport: rqTransport(func(r *http.Request) (*http.Response, error) {
-		return rqRespond(`{"result":1,"errMsg":"permission denied"}`), nil
-	})}}
-	if err := svc.SendGroupNotice(context.Background(), 30001, "hello", ""); err == nil {
+	svc := startFakeBridge(t, func(action string, params []json.RawMessage) any {
+		return map[string]any{"result": 1, "errMsg": "permission denied"}
+	})
+	if _, err := svc.SendGroupNotice(context.Background(), 30001, model.GroupNoticeOptions{Content: "hello"}); err == nil {
 		t.Fatal("non-zero result must surface as an error")
 	}
 }

@@ -6,14 +6,186 @@ package qq
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
 
 	"obrt/internal/model"
 )
+
+// groupFileUploadHashes carries the digests QQ's upload preflight requires.
+type groupFileUploadHashes struct {
+	Size    int64
+	MD5     string
+	SHA1    string
+	MD5Head string
+}
+
+// fileHeadHashLimit is the 10 MiB prefix QQ hashes for the c2c head digest.
+const fileHeadHashLimit = 10002432
+
+// hashGroupFile streams one file once to produce MD5, SHA1 and head MD5.
+func hashGroupFile(path string) (groupFileUploadHashes, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return groupFileUploadHashes{}, err
+	}
+	defer f.Close()
+	hMD5 := md5.New()
+	hSHA1 := sha1.New()
+	hHead := md5.New()
+	buf := make([]byte, 64*1024)
+	var total, head int64
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			_, _ = hMD5.Write(chunk)
+			_, _ = hSHA1.Write(chunk)
+			if head < fileHeadHashLimit {
+				remain := int64(fileHeadHashLimit) - head
+				take := int64(n)
+				if take > remain {
+					take = remain
+				}
+				_, _ = hHead.Write(chunk[:take])
+				head += take
+			}
+			total += int64(n)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return groupFileUploadHashes{}, rerr
+		}
+	}
+	return groupFileUploadHashes{
+		Size:    total,
+		MD5:     hex.EncodeToString(hMD5.Sum(nil)),
+		SHA1:    hex.EncodeToString(hSHA1.Sum(nil)),
+		MD5Head: hex.EncodeToString(hHead.Sum(nil)),
+	}, nil
+}
+
+type groupFileUploadInitReply struct {
+	RetCode       int    `json:"retCode"`
+	RetMsg        string `json:"retMsg"`
+	ClientWording string `json:"clientWording"`
+	FileID        string `json:"fileId"`
+	BusID         int    `json:"busId"`
+	BoolFileExist bool   `json:"boolFileExist"`
+}
+
+type privateFileUploadInitReply struct {
+	RetCode       int    `json:"retCode"`
+	RetMsg        string `json:"retMsg"`
+	FileID        string `json:"fileId"`
+	UUID          string `json:"uuid"`
+	BoolFileExist bool   `json:"boolFileExist"`
+}
+
+// registerGroupFile asks QQ to create a group-file record without uploading
+// bytes or posting a chat card; used when upload_file is false.
+func (s *Service) registerGroupFile(ctx context.Context, groupID int64, path, name, folder string) (string, error) {
+	hashes, err := hashGroupFile(path)
+	if err != nil {
+		return "", fmt.Errorf("group file upload: %w", err)
+	}
+	if hashes.Size == 0 {
+		return "", fmt.Errorf("group file upload: file is empty")
+	}
+	if folder == "" {
+		folder = "/"
+	}
+	busID := 102
+	var reply groupFileUploadInitReply
+	initAt := func(bus int) error {
+		var out groupFileUploadInitReply
+		if err := s.Call("groupFileUploadInit", strconv.FormatInt(groupID, 10), folder, name, hashes.Size, hashes.SHA1, hashes.MD5, bus).Do(ctx, &out); err != nil {
+			return err
+		}
+		reply = out
+		return nil
+	}
+	if err := initAt(busID); err != nil {
+		return "", fmt.Errorf("group file upload: %w", err)
+	}
+	// QQ falls back to temporary storage on storage-limit rejections.
+	if reply.RetCode == -403 || reply.RetCode == -9801 || reply.RetCode == -98090 {
+		busID = 104
+		if err := initAt(busID); err != nil {
+			return "", fmt.Errorf("group file upload: %w", err)
+		}
+	}
+	if reply.RetCode != 0 {
+		return "", fmt.Errorf("QQ rejected group file preflight: code=%d %s %s", reply.RetCode, reply.RetMsg, reply.ClientWording)
+	}
+	if reply.FileID == "" {
+		return "", fmt.Errorf("group file preflight returned no file id")
+	}
+	bus := int32(busID)
+	if reply.BusID > 0 {
+		bus = int32(reply.BusID)
+	}
+	s.fileMeta.Store(fileMetaKey(groupID, reply.FileID), groupFileMeta{BusID: bus, ParentID: folder})
+	return reply.FileID, nil
+}
+
+// registerPrivateFile asks QQ to create a c2c-file record without uploading
+// bytes or sending a message; used when upload_file is false.
+func (s *Service) registerPrivateFile(ctx context.Context, userID int64, path, name string) (string, error) {
+	if userID <= 0 {
+		return "", fmt.Errorf("private file upload: user_id must be positive")
+	}
+	hashes, err := hashGroupFile(path)
+	if err != nil {
+		return "", fmt.Errorf("private file upload: %w", err)
+	}
+	if hashes.Size == 0 {
+		return "", fmt.Errorf("private file upload: file is empty")
+	}
+	var self struct {
+		Uin string `json:"uin"`
+	}
+	if err := s.Call("getSelfUin").Do(ctx, &self); err != nil {
+		return "", fmt.Errorf("private file upload: resolve self uin: %w", err)
+	}
+	selfUIN, err := strconv.ParseInt(self.Uin, 10, 64)
+	if err != nil || selfUIN <= 0 {
+		return "", fmt.Errorf("private file upload: invalid self uin %q", self.Uin)
+	}
+	senderUID, err := s.ResolveUID(strconv.FormatInt(selfUIN, 10))
+	if err != nil {
+		return "", fmt.Errorf("private file upload: resolve self uid: %w", err)
+	}
+	receiverUID, err := s.ResolveUID(strconv.FormatInt(userID, 10))
+	if err != nil {
+		return "", fmt.Errorf("private file upload: resolve peer uid: %w", err)
+	}
+	var reply privateFileUploadInitReply
+	if err := s.Call("privateFileUploadInit", senderUID, receiverUID, name, hashes.Size, hashes.MD5Head, hashes.SHA1, hashes.MD5).Do(ctx, &reply); err != nil {
+		return "", fmt.Errorf("private file upload: %w", err)
+	}
+	if reply.RetCode != 0 {
+		return "", fmt.Errorf("QQ rejected private file preflight: code=%d %s", reply.RetCode, reply.RetMsg)
+	}
+	fileID := reply.UUID
+	if fileID == "" {
+		fileID = reply.FileID
+	}
+	if fileID == "" {
+		return "", fmt.Errorf("private file preflight returned no file id")
+	}
+	return fileID, nil
+}
 
 // groupFilePage is one page of a group file listing as the bridge reports it.
 type groupFilePage struct {
@@ -30,6 +202,11 @@ type groupFileOpResult struct {
 	RetMsg     string `json:"retMsg"`
 	FolderID   string `json:"folderId"`
 	FolderName string `json:"folderName"`
+	FolderPath string `json:"folderPath"`
+	CreateTime int64  `json:"createTime"`
+	ModifyTime int64  `json:"modifyTime"`
+	CreateUin  int64  `json:"createUin"`
+	ModifyUin  int64  `json:"modifyUin"`
 }
 
 // groupFileMeta remembers the bus id and parent folder of a listed file.
@@ -132,7 +309,7 @@ func (s *Service) findGroupFile(ctx context.Context, groupID int64, fileID strin
 // UploadGroupFile uploads through a file element with the target folder id;
 // QQ uploads the bytes and creates the group-file entry, then we read the new
 // file id back from the folder listing.
-func (s *Service) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string) (string, error) {
+func (s *Service) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string, uploadFile bool) (string, error) {
 	path, err := s.resolveFile(file)
 	if err != nil {
 		return "", fmt.Errorf("group file upload: %w", err)
@@ -142,6 +319,9 @@ func (s *Service) UploadGroupFile(ctx context.Context, groupID int64, file, name
 	}
 	if folder == "" {
 		folder = "/"
+	}
+	if !uploadFile {
+		return s.registerGroupFile(ctx, groupID, path, name, folder)
 	}
 	_ = s.invalidateGroupFileCache(ctx, groupID)
 	el, err := s.fileElementInFolder(path, name, folder)
@@ -190,13 +370,16 @@ func (s *Service) UploadGroupFile(ctx context.Context, groupID int64, file, name
 
 // UploadPrivateFile sends the file as a private file message and reads the
 // resulting file uuid back from the confirmed message record.
-func (s *Service) UploadPrivateFile(ctx context.Context, userID int64, file, name string) (string, error) {
+func (s *Service) UploadPrivateFile(ctx context.Context, userID int64, file, name string, uploadFile bool) (string, error) {
 	path, err := s.resolveFile(file)
 	if err != nil {
 		return "", fmt.Errorf("private file upload: %w", err)
 	}
 	if name == "" {
 		name = filepath.Base(path)
+	}
+	if !uploadFile {
+		return s.registerPrivateFile(ctx, userID, path, name)
 	}
 	el, err := s.fileElement(path, name)
 	if err != nil {
@@ -300,6 +483,53 @@ func (s *Service) GroupFileURL(ctx context.Context, groupID int64, fileID string
 	return "", err
 }
 
+// GroupFileURLBus resolves a group file URL pinned to the caller's bus id; a
+// non-positive bus id keeps the automatic detection path.
+func (s *Service) GroupFileURLBus(ctx context.Context, groupID int64, fileID string, busID int32) (string, error) {
+	if fileID == "" {
+		return "", fmt.Errorf("file_id is required")
+	}
+	if busID <= 0 {
+		return s.GroupFileURL(ctx, groupID, fileID)
+	}
+	return s.groupFileURLWithBus(ctx, groupID, fileID, busID)
+}
+
+// PrivateFileURL resolves a private file's download URL via OIDB 0xE37_1200.
+func (s *Service) PrivateFileURL(ctx context.Context, selfUIN, userID int64, fileID, fileHash string) (string, error) {
+	if fileID == "" {
+		return "", fmt.Errorf("file_id is required")
+	}
+	if fileHash == "" {
+		return "", fmt.Errorf("file_hash is required")
+	}
+	selfUID := s.SelfUIDCached(selfUIN)
+	if selfUID == "" && selfUIN > 0 {
+		uid, err := s.ResolveUID(strconv.FormatInt(selfUIN, 10))
+		if err != nil {
+			return "", err
+		}
+		selfUID = uid
+	}
+	if selfUID == "" {
+		return "", fmt.Errorf("private file url: self uid unavailable")
+	}
+	var reply struct {
+		URL string `json:"url"`
+		Err string `json:"err"`
+	}
+	if err := s.Call("privateFileUrl", selfUID, fileID, fileHash).Do(ctx, &reply); err != nil {
+		return "", err
+	}
+	if reply.URL == "" {
+		if reply.Err != "" {
+			return "", fmt.Errorf("private file url: %s", reply.Err)
+		}
+		return "", fmt.Errorf("private file url: empty url")
+	}
+	return reply.URL, nil
+}
+
 func (s *Service) groupFileURLWithBus(ctx context.Context, groupID int64, fileID string, busID int32) (string, error) {
 	var reply struct {
 		URL string `json:"url"`
@@ -336,29 +566,38 @@ func (s *Service) CreateGroupFolder(ctx context.Context, groupID int64, name, pa
 	if r.FolderName == "" {
 		r.FolderName = name
 	}
-	return model.GroupFolderInfo{FolderID: r.FolderID, FolderName: r.FolderName}, nil
+	return model.GroupFolderInfo{
+		FolderID:   r.FolderID,
+		FolderName: r.FolderName,
+		FolderPath: r.FolderPath,
+		CreateTime: r.CreateTime,
+		ModifyTime: r.ModifyTime,
+		CreateUin:  r.CreateUin,
+		ModifyUin:  r.ModifyUin,
+		RetCode:    r.RetCode,
+		RetMsg:     r.RetMsg,
+	}, nil
 }
 
-// MoveGroupFile moves one file into targetFolderID; an empty target means root.
-func (s *Service) MoveGroupFile(ctx context.Context, groupID int64, fileID, targetFolderID string) error {
+// MoveGroupFile moves one file from parentDirectory into targetDirectory;
+// an empty directory means root.
+func (s *Service) MoveGroupFile(ctx context.Context, groupID int64, fileID, parentDirectory, targetDirectory string) error {
+	currentDir := parentDirectory
+	if currentDir == "" {
+		currentDir = "/"
+	}
+	targetFolderID := targetDirectory
 	if targetFolderID == "" {
 		targetFolderID = "/"
 	}
 	busID := int32(102)
-	currentDir := "/"
 	if m, ok := s.lookupFileMeta(groupID, fileID); ok {
 		if m.BusID > 0 {
 			busID = m.BusID
 		}
-		if m.ParentID != "" {
-			currentDir = m.ParentID
-		}
 	} else if f, ok, err := s.findGroupFile(ctx, groupID, fileID); err == nil && ok {
 		if f.BusID > 0 {
 			busID = f.BusID
-		}
-		if f.ParentFolderID != "" {
-			currentDir = f.ParentFolderID
 		}
 	}
 	var r groupFileOpResult

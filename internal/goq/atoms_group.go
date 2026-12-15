@@ -1,6 +1,6 @@
 package main
 
-// atoms_group.go — the "group" family migrated to goq (19 atoms).
+// atoms_group.go — the "group" family migrated to goq (20 atoms).
 //
 // Every atom reproduces the goq closure one-for-one: the argument shape,
 // the group-service lookup, the temporary-listener callback for the list/detail/
@@ -55,6 +55,7 @@ func registerGroup(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["groupList"] = a.groupList
 	actions["groupMembers"] = a.groupMembers
 	actions["groupMemberInfo"] = a.groupMemberInfo
+	actions["groupMemberFast"] = a.groupMemberFast
 	actions["groupDetailInfo"] = a.groupDetailInfo
 	actions["groupRemainAtTimes"] = a.groupRemainAtTimes
 	actions["groupBulletinList"] = a.groupBulletinList
@@ -73,7 +74,10 @@ func registerGroup(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["groupFileCreateFolder"] = a.groupFileCreateFolder
 	actions["groupFileMove"] = a.groupFileMove
 	actions["groupFileUrl"] = a.groupFileUrl
+	actions["privateFileUrl"] = a.privateFileUrl
 	actions["groupFileInvalidate"] = a.groupFileInvalidate
+	actions["groupFileUploadInit"] = a.groupFileUploadInit
+	actions["privateFileUploadInit"] = a.privateFileUploadInit
 }
 
 // invalidateGroupList drops the cached group list (groups:*) so the next
@@ -1062,6 +1066,17 @@ func (a *groupAtom) numField(m map[string]any, keys ...string) int64 {
 // groupMeta reads a getGroupList entry's member counts and remark. The list
 // reply uses the Group shape (memberCount/maxMember/remarkName); some builds
 // fall back to the detail-style memberNum/maxMemberNum aliases.
+// copyGroupExtras carries native group-list fields the host projects into the
+// OneBot group_list response, avoiding a per-group detail fetch.
+func (a *groupAtom) copyGroupExtras(dst, src map[string]any) map[string]any {
+	for _, k := range []string{"createTime", "groupCreateTime", "groupShutupExpireTime", "shutUpAllTimestamp", "isGroupFreeze", "groupMemo", "richFingerMemo", "groupGrade", "hasMemo", "isTop"} {
+		if v, ok := src[k]; ok && v != nil {
+			dst[k] = v
+		}
+	}
+	return dst
+}
+
 func (a *groupAtom) groupMeta(m map[string]any) (memberCount, maxMember int64, remark string) {
 	memberCount = a.numField(m, "memberCount", "memberNum", "groupMemberNum")
 	maxMember = a.numField(m, "maxMember", "maxMemberNum", "maxMemberCount")
@@ -1250,13 +1265,14 @@ func (a *groupAtom) groupListReplyJSON(raw json.RawMessage) any {
 		if g == nil {
 			continue
 		}
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"groupCode":   a.toStr(g["groupCode"]),
 			"groupName":   a.toStr(g["groupName"]),
 			"memberCount": a.numField(g, "memberCount", "memberNum"),
 			"maxMember":   a.numField(g, "maxMember", "maxMemberNum"),
 			"remarkName":  a.fieldStr(g["remarkName"]),
-		})
+		}
+		out = append(out, a.copyGroupExtras(entry, g))
 	}
 	diagLog(fmt.Sprintf("groupListReplyJSON groups=%d", len(out)))
 	return map[string]any{"groups": out}
@@ -1289,13 +1305,14 @@ func (a *groupAtom) groupListReply(ev *CallbackEvent) any {
 		if g == nil {
 			continue
 		}
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"groupCode":   a.toStr(g["groupCode"]),
 			"groupName":   a.toStr(g["groupName"]),
 			"memberCount": a.numField(g, "memberCount", "memberNum"),
 			"maxMember":   a.numField(g, "maxMember", "maxMemberNum"),
 			"remarkName":  a.fieldStr(g["remarkName"]),
-		})
+		}
+		out = append(out, a.copyGroupExtras(entry, g))
 	}
 	return map[string]any{"groups": out}
 }
@@ -1321,9 +1338,10 @@ func (a *groupAtom) groupMembers(params json.RawMessage) (any, error) {
 }
 
 // groupMembersFresh returns members immediately: base uid/uin list is cached in
-// gcache (mb:<group>), nick/card come from the mi:<group>:<uid> cache filled by a
-// background worker; it waits briefly (2s) for the first few fills so the first
-// call still carries some nicknames.
+// gcache (mb:<group>), nick/card come from the mi:<group>:<uid> cache filled in
+// the background. Missing entries are never awaited on this call, because one
+// stuck promise used to stretch a groupMembers call past 100s while holding the
+// group lane and every queued caller behind it.
 func (a *groupAtom) groupMembersFresh(groupCode string, force bool) any {
 	var base map[string]any
 	if v, ok := a.gcache.Load("mb:" + groupCode); ok {
@@ -1341,17 +1359,53 @@ func (a *groupAtom) groupMembersFresh(groupCode string, force bool) any {
 	if len(uids) == 0 {
 		return out
 	}
-	// No background worker: fill nicknames synchronously within a 3s budget so
-	// other bridge atoms are never starved between calls. Cached entries make
-	// later calls fast and let each call extend the filled set.
-	a.fillMembersBudget(groupCode, uids, 3*time.Second)
-	out = a.mergeMemberCache(base, groupCode)
+	a.scheduleMemberFill(groupCode, uids)
 	diagLog(fmt.Sprintf("groupMembers %s returning n=%d nicks=%d", groupCode, countMembers(out), nickCount(out)))
 	return out
 }
 
+// memberFillBudget bounds one background fill pass. memberAwaitTimeout bounds
+// a single uid's promise await so the budget also bounds wall-clock cost.
+const (
+	memberFillBudget       = 3 * time.Second
+	memberAwaitTimeout     = 500 * time.Millisecond
+	memberFastAwaitTimeout = 2 * time.Second
+)
+
+// scheduleMemberFill starts one deduped background fill for missing per-member
+// cache entries; later calls see the filled entries without blocking.
+func (a *groupAtom) scheduleMemberFill(groupCode string, uids []string) {
+	missing := make([]string, 0, len(uids))
+	for _, uid := range uids {
+		if v, ok := a.gcache.Load("mi:" + groupCode + ":" + uid); ok {
+			if _, ok2 := v.(map[string]any); ok2 {
+				continue
+			}
+		}
+		missing = append(missing, uid)
+	}
+	if len(missing) == 0 {
+		return
+	}
+	key := "mifill:" + groupCode
+	if _, loaded := a.fillInFlight.LoadOrStore(key, true); loaded {
+		return
+	}
+	go func() {
+		defer a.fillInFlight.Delete(key)
+		select {
+		case fillSem <- struct{}{}:
+			defer func() { <-fillSem }()
+		default:
+			return
+		}
+		a.fillMembersBudget(groupCode, missing, memberFillBudget)
+	}()
+}
+
 // fillMembersBudget fetches missing memberInfo entries one uid at a time,
-// stopping when budget expires. It runs on the caller's goroutine.
+// stopping when the budget expires. Every await is also bounded so an
+// unsettled promise cannot overrun the budget.
 func (a *groupAtom) fillMembersBudget(groupCode string, uids []string, budget time.Duration) {
 	if err := ensureJSQueue(a.napi); err != nil {
 		return
@@ -1369,7 +1423,8 @@ func (a *groupAtom) fillMembersBudget(groupCode string, uids []string, budget ti
 	start := time.Now()
 	fetched := 0
 	for _, uid := range uids {
-		if time.Since(start) > budget {
+		remaining := budget - time.Since(start)
+		if remaining <= 0 {
 			diagLog(fmt.Sprintf("fillMembersBudget %s budget hit fetched=%d cost=%v", groupCode, fetched, time.Since(start)))
 			return
 		}
@@ -1388,7 +1443,11 @@ func (a *groupAtom) fillMembersBudget(groupCode string, uids []string, budget ti
 			release(r)
 			continue
 		}
-		v, werr := awaitIfNeeded(a.napi, a.ser, r)
+		wait := remaining
+		if wait > memberAwaitTimeout {
+			wait = memberAwaitTimeout
+		}
+		v, werr := awaitIfNeededTimeout(a.napi, a.ser, r, wait)
 		if werr != nil || v == 0 {
 			release(v)
 			continue
@@ -2274,6 +2333,113 @@ func (a *groupAtom) groupMemberInfo(params json.RawMessage) (any, error) {
 	return a.ser.callAndSer(svc, "getMemberInfo", gcV, uidsV, fb)
 }
 
+// groupMemberFast returns one member without walking the group list. It reads
+// mi:<group>:<uid> from gcache and, on a miss, asks only that uid through
+// getMemberInfoCache. A miss returns an empty members list so the host can
+// decide whether to fall back; this atom never calls the slow full-list path.
+func (a *groupAtom) groupMemberFast(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	empty := map[string]any{"errCode": 0, "errMsg": "", "members": []any{}}
+	groupCode := argString(args, 0)
+	uid := argString(args, 1)
+	if groupCode == "" || uid == "" {
+		return empty, nil
+	}
+	key := "mi:" + groupCode + ":" + uid
+	if v, ok := a.gcache.Load(key); ok {
+		if mi, ok2 := v.(map[string]any); ok2 && len(mi) > 0 {
+			return map[string]any{"errCode": 0, "errMsg": "", "members": []any{a.normalizeFastMember(mi, uid)}}, nil
+		}
+	}
+	if a.napi == nil {
+		return empty, nil
+	}
+	if err := ensureJSQueue(a.napi); err != nil {
+		return empty, nil
+	}
+	svc, err := a.groupService()
+	if err != nil {
+		return empty, nil
+	}
+	defer release(svc)
+	gcV, err := a.napi.String(groupCode)
+	if err != nil {
+		return empty, nil
+	}
+	defer release(gcV)
+	uidV, err := a.napi.String(uid)
+	if err != nil {
+		return empty, nil
+	}
+	r, cerr := a.napi.CallMethod(svc, "getMemberInfoCache", gcV, uidV)
+	release(uidV)
+	if cerr != nil {
+		release(r)
+		return empty, nil
+	}
+	v, werr := awaitIfNeededTimeout(a.napi, a.ser, r, memberFastAwaitTimeout)
+	if werr != nil || v == 0 {
+		release(v)
+		return empty, nil
+	}
+	miObj, merr := a.napi.GetNamedProperty(v, "memberInfo")
+	release(v)
+	if merr != nil || miObj == 0 || isNullishValue(a.napi, miObj) {
+		release(miObj)
+		return empty, nil
+	}
+	sJSON, jerr := callJSString(a.napi, jsPickMemberFn, miObj)
+	release(miObj)
+	if jerr != nil || sJSON == "" {
+		return empty, nil
+	}
+	mi := map[string]any{}
+	if json.Unmarshal([]byte(sJSON), &mi) != nil || len(mi) == 0 {
+		return empty, nil
+	}
+	mi = a.normalizeFastMember(mi, uid)
+	if a.toStr(mi["uin"]) == "" {
+		if cached, ok := a.gcache.Load("uin:" + uid); ok {
+			if s, ok2 := cached.(string); ok2 && s != "" {
+				mi["uin"] = s
+			}
+		}
+	}
+	a.gcache.Store(key, mi)
+	if uin := a.toStr(mi["uin"]); uin != "" {
+		a.gcache.Store("uin:"+uid, uin)
+	}
+	diagLog(fmt.Sprintf("groupMemberFast %s %s ok", groupCode, uid))
+	return map[string]any{"errCode": 0, "errMsg": "", "members": []any{mi}}, nil
+}
+
+// normalizeFastMember makes a cached member safe for the host's typed decode:
+// role is numeric even in older entries that stored it as a string, and uid is
+// always present.
+func (a *groupAtom) normalizeFastMember(mi map[string]any, uid string) map[string]any {
+	out := make(map[string]any, len(mi))
+	for k, v := range mi {
+		out[k] = v
+	}
+	if a.toStr(out["uid"]) == "" {
+		out["uid"] = uid
+	}
+	switch r := out["role"].(type) {
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(r), 10, 32); err == nil {
+			out["role"] = n
+		} else {
+			out["role"] = int64(0)
+		}
+	case float64:
+		out["role"] = int64(r)
+	}
+	return out
+}
+
 // groupDetailInfo answers on a listener callback (source 2, the data-card source
 // the client itself uses), so a temporary listener collects it the way groupList
 // does.
@@ -2416,12 +2582,13 @@ func (a *groupAtom) groupBulletinList(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	groupCode := argString(args, 0)
-	return a.bulletinSync(groupCode)
+	count := argInt(args, 1)
+	return a.bulletinSync(groupCode, count)
 }
 
 // bulletinSync waits for the listener callback and returns its reply or the
 // underlying failure, never a placeholder that looks like an empty list.
-func (a *groupAtom) bulletinSync(groupCode string) (any, error) {
+func (a *groupAtom) bulletinSync(groupCode string, count int) (any, error) {
 	psKey, err := a.qunPSkey()
 	if err != nil {
 		return nil, err
@@ -2443,7 +2610,7 @@ func (a *groupAtom) bulletinSync(groupCode string) (any, error) {
 		return nil, err
 	}
 	defer cleanup()
-	paramsV, err := a.bulletinParams()
+	paramsV, err := a.bulletinParams(count)
 	if err != nil {
 		return nil, err
 	}
@@ -2476,15 +2643,21 @@ func (a *groupAtom) bulletinSync(groupCode string) (any, error) {
 	}
 }
 
-func (a *groupAtom) bulletinParams() (NapiValue, error) {
+func (a *groupAtom) bulletinParams(count int) (NapiValue, error) {
 	obj, err := a.napi.Object()
 	if err != nil {
 		return 0, err
 	}
+	if count <= 0 {
+		count = 20
+	}
+	if count > 100 {
+		count = 100
+	}
 	if err := a.ser.setInt(obj, "startIndex", -1); err != nil {
 		return 0, err
 	}
-	if err := a.ser.setInt(obj, "num", 20); err != nil {
+	if err := a.ser.setInt(obj, "num", count); err != nil {
 		return 0, err
 	}
 	if err := a.ser.setInt(obj, "needInstructionsForJoinGroup", 1); err != nil {
@@ -2521,7 +2694,12 @@ func (a *groupAtom) bulletinReply(ev *CallbackEvent) (any, error) {
 	if feeds == nil {
 		feeds = []any{}
 	}
-	return map[string]any{"feeds": feeds}, nil
+	// inst carries the new-member notices; the host merges both collections.
+	inst, _ := obj["inst"].([]any)
+	if inst == nil {
+		inst = []any{}
+	}
+	return map[string]any{"feeds": feeds, "inst": inst}, nil
 }
 
 // publishGroupBulletin sends one notice. An optional image uploads first
@@ -2535,12 +2713,29 @@ func (a *groupAtom) publishGroupBulletin(params json.RawMessage) (any, error) {
 	groupCode := argString(args, 0)
 	text := argString(args, 1)
 	imagePath := argString(args, 2)
-	return a.bulletinPublishSync(groupCode, text, imagePath)
+	opts := map[string]any{}
+	if len(args) > 3 {
+		if m, ok := args[3].(map[string]any); ok {
+			opts = m
+		}
+	}
+	return a.bulletinPublish(groupCode, text, imagePath, opts)
 }
 
-// bulletinPublishSync runs the whole publish synchronously so pskey, upload
+// bulletinPublish picks the native call for plain notices and the qun web
+// endpoint when edit-card/popup/new-member switches are present.
+func (a *groupAtom) bulletinPublish(groupCode, text, imagePath string, opts map[string]any) (any, error) {
+	if noticeHasKey(opts, "type", "send_to_new_members", "is_show_edit_card", "tip_window_type") {
+		return a.bulletinWebPublish(groupCode, text, imagePath, opts)
+	}
+	pinned := noticeOptInt(opts, "pinned", 0)
+	confirm := noticeOptInt(opts, "confirm_required", 0)
+	return a.bulletinNativePublish(groupCode, text, imagePath, pinned, confirm)
+}
+
+// bulletinNativePublish runs the whole publish synchronously so pskey, upload
 // and publish failures surface to the caller instead of a fake result 0.
-func (a *groupAtom) bulletinPublishSync(groupCode, text, imagePath string) (any, error) {
+func (a *groupAtom) bulletinNativePublish(groupCode, text, imagePath string, pinned, confirmRequired int) (any, error) {
 	psKey, err := a.qunPSkey()
 	if err != nil {
 		return nil, err
@@ -2573,38 +2768,16 @@ func (a *groupAtom) bulletinPublishSync(groupCode, text, imagePath string) (any,
 		return nil, err
 	}
 	if imagePath != "" {
-		if err := a.ser.hasMethod(svc, "uploadGroupBulletinPic"); err != nil {
+		pv, uerr := a.uploadBulletinPic(svc, groupCode, psKey, imagePath)
+		if uerr != nil {
 			release(picInfo)
-			return nil, err
+			return nil, uerr
 		}
-		ipV, err := a.napi.String(imagePath)
-		if err != nil {
-			release(picInfo)
-			return nil, err
-		}
-		defer release(ipV)
-		ur, err := a.napi.CallMethod(svc, "uploadGroupBulletinPic", gcV, psV, ipV)
-		if err != nil {
-			release(picInfo)
-			return nil, err
-		}
-		uv, err := a.awaitIfPromise(ur)
-		if err != nil {
-			release(picInfo)
-			return nil, err
-		}
-		defer release(uv)
-		if n, ok := a.ser.readIntField(uv, "errCode"); ok && n != 0 {
-			release(picInfo)
-			return nil, fmt.Errorf("uploadGroupBulletinPic errCode=%d", n)
-		}
-		if pv, perr := a.napi.GetNamedProperty(uv, "picInfo"); perr == nil && pv != 0 {
-			release(picInfo)
-			picInfo = pv
-		}
+		release(picInfo)
+		picInfo = pv
 	}
 	defer release(picInfo)
-	dataV, err := a.bulletinData(text, picInfo)
+	dataV, err := a.bulletinData(text, picInfo, pinned, confirmRequired)
 	if err != nil {
 		return nil, err
 	}
@@ -2632,7 +2805,205 @@ func (a *groupAtom) bulletinPublishSync(groupCode, text, imagePath string) (any,
 	return map[string]any{"result": result, "errMsg": errMsg}, nil
 }
 
-func (a *groupAtom) bulletinData(text string, picInfo NapiValue) (NapiValue, error) {
+// uploadBulletinPic uploads one notice image and returns its native picInfo.
+func (a *groupAtom) uploadBulletinPic(svc NapiValue, groupCode, psKey, imagePath string) (NapiValue, error) {
+	if err := a.ser.hasMethod(svc, "uploadGroupBulletinPic"); err != nil {
+		return 0, err
+	}
+	gcV, err := a.napi.String(groupCode)
+	if err != nil {
+		return 0, err
+	}
+	defer release(gcV)
+	psV, err := a.napi.String(psKey)
+	if err != nil {
+		return 0, err
+	}
+	defer release(psV)
+	ipV, err := a.napi.String(imagePath)
+	if err != nil {
+		return 0, err
+	}
+	defer release(ipV)
+	ur, err := a.napi.CallMethod(svc, "uploadGroupBulletinPic", gcV, psV, ipV)
+	if err != nil {
+		return 0, err
+	}
+	uv, err := a.awaitIfPromise(ur)
+	if err != nil {
+		return 0, err
+	}
+	defer release(uv)
+	if n, ok := a.ser.readIntField(uv, "errCode"); ok && n != 0 {
+		return 0, fmt.Errorf("uploadGroupBulletinPic errCode=%d", n)
+	}
+	pv, perr := a.napi.GetNamedProperty(uv, "picInfo")
+	if perr != nil || pv == 0 {
+		release(pv)
+		return 0, fmt.Errorf("uploadGroupBulletinPic missing picInfo")
+	}
+	return pv, nil
+}
+
+// bulletinWebPublish posts the notice through qun.qq.com, which is the only
+// route that applies edit-card, popup and new-member flags.
+func (a *groupAtom) bulletinWebPublish(groupCode, text, imagePath string, opts map[string]any) (any, error) {
+	typeVal := noticeOptInt(opts, "type", 0)
+	if v, ok := opts["send_to_new_members"].(bool); ok && v && typeVal == 0 {
+		typeVal = 20
+	}
+	if typeVal == 0 {
+		typeVal = 1
+	}
+	pinned := noticeOptInt(opts, "pinned", 0)
+	isShow := noticeOptInt(opts, "is_show_edit_card", 1)
+	tip := noticeOptInt(opts, "tip_window_type", 1)
+	confirm := noticeOptInt(opts, "confirm_required", 1)
+
+	picID, imgW, imgH := "", 0, 0
+	if imagePath != "" {
+		psKey, err := a.qunPSkey()
+		if err != nil {
+			return nil, err
+		}
+		if psKey == "" {
+			return nil, fmt.Errorf("qun pskey empty")
+		}
+		svc, err := a.groupService()
+		if err != nil {
+			return nil, err
+		}
+		pv, uerr := a.uploadBulletinPic(svc, groupCode, psKey, imagePath)
+		release(svc)
+		if uerr != nil {
+			return nil, uerr
+		}
+		m, serr := a.ser.serValue(pv, 0, map[uintptr]bool{})
+		release(pv)
+		if serr != nil {
+			return nil, serr
+		}
+		if pi, ok := m.(map[string]any); ok {
+			picID = a.toStr(pi["id"])
+			imgW = a.toInt(pi["width"])
+			imgH = a.toInt(pi["height"])
+		}
+	}
+	cookie, _, err := a.honorCookies(a.selfUinGlobal())
+	if err != nil {
+		return nil, err
+	}
+	skey, pskey := noticeCookiePair(cookie)
+	if pskey == "" {
+		pskey = skey
+	}
+	settings, _ := json.Marshal(map[string]int{
+		"is_show_edit_card": isShow,
+		"tip_window_type":   tip,
+		"confirm_required":  confirm,
+	})
+	form := url.Values{}
+	form.Set("qid", groupCode)
+	form.Set("bkn", noticeBkn(skey))
+	form.Set("text", text)
+	form.Set("pinned", strconv.Itoa(pinned))
+	form.Set("type", strconv.Itoa(typeVal))
+	form.Set("settings", string(settings))
+	if picID != "" {
+		form.Set("pic", picID)
+		form.Set("imgWidth", strconv.Itoa(imgW))
+		form.Set("imgHeight", strconv.Itoa(imgH))
+	}
+	endpoint := "add_qun_notice"
+	if typeVal == 20 {
+		endpoint = "add_qun_instruction"
+	}
+	u := "https://web.qun.qq.com/cgi-bin/announce/" + endpoint + "?bkn=" + url.QueryEscape(noticeBkn(pskey))
+	req, err := http.NewRequest("POST", u, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", "https://web.qun.qq.com/mannounce/index.html?_wv=1031&_bid=148")
+	req.Header.Set("Cookie", cookie)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return nil, rerr
+	}
+	var ret struct {
+		Ec int    `json:"ec"`
+		Em string `json:"em"`
+	}
+	if jerr := json.Unmarshal(body, &ret); jerr != nil {
+		return nil, fmt.Errorf("group notice web: bad reply status=%d", resp.StatusCode)
+	}
+	if ret.Ec != 0 {
+		return nil, fmt.Errorf("group notice web: ec=%d em=%s", ret.Ec, ret.Em)
+	}
+	diagLog(fmt.Sprintf("bulletinWebPublish group=%s type=%d pinned=%d settings=%s", groupCode, typeVal, pinned, settings))
+	return map[string]any{"result": 0, "errMsg": ""}, nil
+}
+
+// noticeHasKey reports whether any named option was supplied by the caller.
+func noticeHasKey(m map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// noticeOptInt reads an option that may arrive as a JSON number or string.
+func noticeOptInt(m map[string]any, key string, def int) int {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case string:
+		if n, err := strconv.Atoi(t); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+// noticeCookiePair splits skey and p_skey out of a cookie header string.
+func noticeCookiePair(cookie string) (string, string) {
+	skey, pskey := "", ""
+	for _, part := range strings.Split(cookie, ";") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "skey=") {
+			skey = strings.TrimPrefix(part, "skey=")
+		} else if strings.HasPrefix(part, "p_skey=") {
+			pskey = strings.TrimPrefix(part, "p_skey=")
+		}
+	}
+	return skey, pskey
+}
+
+// noticeBkn reproduces the QQ web bkn hash from a skey/pskey value.
+func noticeBkn(skey string) string {
+	var hash int32 = 5381
+	for i := 0; i < len(skey); i++ {
+		hash = hash + ((hash << 5) + int32(skey[i]))
+	}
+	return strconv.Itoa(int(hash & 0x7fffffff))
+}
+
+func (a *groupAtom) bulletinData(text string, picInfo NapiValue, pinned, confirmRequired int) (NapiValue, error) {
 	obj, err := a.napi.Object()
 	if err != nil {
 		return 0, err
@@ -2646,10 +3017,10 @@ func (a *groupAtom) bulletinData(text string, picInfo NapiValue) (NapiValue, err
 	if err := a.ser.setStr(obj, "oldFeedsId", ""); err != nil {
 		return 0, err
 	}
-	if err := a.ser.setInt(obj, "pinned", 0); err != nil {
+	if err := a.ser.setInt(obj, "pinned", pinned); err != nil {
 		return 0, err
 	}
-	if err := a.ser.setInt(obj, "confirmRequired", 0); err != nil {
+	if err := a.ser.setInt(obj, "confirmRequired", confirmRequired); err != nil {
 		return 0, err
 	}
 	return obj, nil
@@ -3620,37 +3991,40 @@ func (a *groupAtom) findKeyStr(v any, keys ...string) (string, bool) {
 	return "", false
 }
 
-// findFolder locates the first map carrying a non-empty folderId.
-func (a *groupAtom) findFolder(v any) (string, string, bool) {
+// findFolderMap locates the first map carrying a non-empty folderId.
+func (a *groupAtom) findFolderMap(v any) map[string]any {
 	switch x := v.(type) {
 	case map[string]any:
 		if id := a.toStr(x["folderId"]); id != "" {
-			return id, a.toStr(x["folderName"]), true
+			return x
 		}
 		for _, k := range []string{"folderInfo", "groupItem", "resultWithGroupItem", "result"} {
 			if vv, ok := x[k]; ok {
-				if id, name, ok2 := a.findFolder(vv); ok2 {
-					return id, name, true
+				if fm := a.findFolderMap(vv); fm != nil {
+					return fm
 				}
 			}
 		}
 		for _, vv := range x {
-			if id, name, ok2 := a.findFolder(vv); ok2 {
-				return id, name, true
+			if fm := a.findFolderMap(vv); fm != nil {
+				return fm
 			}
 		}
 	case []any:
 		for _, e := range x {
-			if id, name, ok2 := a.findFolder(e); ok2 {
-				return id, name, true
+			if fm := a.findFolderMap(e); fm != nil {
+				return fm
 			}
 		}
 	}
-	return "", "", false
+	return nil
 }
 
 func (a *groupAtom) createFolderReplyValue(raw any, fallbackName string) map[string]any {
-	out := map[string]any{"retCode": 0, "retMsg": "", "folderId": "", "folderName": fallbackName}
+	out := map[string]any{
+		"retCode": 0, "retMsg": "", "folderId": "", "folderName": fallbackName,
+		"folderPath": "", "createTime": 0, "modifyTime": 0, "createUin": 0, "modifyUin": 0,
+	}
 	if m, ok := raw.(map[string]any); ok {
 		if code, ok2 := a.findKeyNum(m, "retCode", "retcode"); ok2 {
 			out["retCode"] = code
@@ -3658,11 +4032,16 @@ func (a *groupAtom) createFolderReplyValue(raw any, fallbackName string) map[str
 		if msg, ok2 := a.findKeyStr(m, "retMsg", "errMsg", "clientWording"); ok2 {
 			out["retMsg"] = msg
 		}
-		if id, name, ok2 := a.findFolder(m); ok2 {
-			out["folderId"] = id
-			if name != "" {
+		if fm := a.findFolderMap(m); fm != nil {
+			out["folderId"] = a.toStr(fm["folderId"])
+			if name := a.toStr(fm["folderName"]); name != "" {
 				out["folderName"] = name
 			}
+			out["folderPath"] = a.toStr(fm["folderPath"])
+			out["createTime"] = a.toInt(fm["createTime"])
+			out["modifyTime"] = a.toInt(fm["modifyTime"])
+			out["createUin"] = a.toInt(fm["createUin"])
+			out["modifyUin"] = a.toInt(fm["modifyUin"])
 		}
 	}
 	return out
@@ -3791,6 +4170,224 @@ func (a *groupAtom) groupFileInvalidate(params json.RawMessage) (any, error) {
 	}
 	a.clearGroupFileCache(groupCode)
 	return map[string]any{"ok": true}, nil
+}
+
+// oidbCmdName spells an OIDB command the way QQ's SSO router expects it.
+func oidbCmdName(cmd, sub int) string {
+	return fmt.Sprintf("OidbSvcTrpcTcp.0x%X_%d", cmd, sub)
+}
+
+// buildOidbRequestEnvelope wraps one OIDB body in OidbBase tags.
+func buildOidbRequestEnvelope(cmd, sub uint64, body []byte, uinForm bool) []byte {
+	env := pbUint(1, cmd)
+	env = append(env, pbUint(2, sub)...)
+	env = append(env, pbBytes(4, body)...)
+	if uinForm {
+		env = append(env, pbUint(12, 1)...)
+	}
+	return env
+}
+
+// buildGroupFileUploadInitBody encodes OidbGroupFileReq.file (0x6D6_0).
+func buildGroupFileUploadInitBody(groupID uint64, folderID, fileName string, fileSize uint64, sha1Raw, md5Raw []byte, busID uint32) []byte {
+	if folderID == "" {
+		folderID = "/"
+	}
+	file := pbUint(1, groupID)
+	file = append(file, pbUint(2, 4)...)
+	file = append(file, pbUint(3, uint64(busID))...)
+	file = append(file, pbUint(4, 6)...)
+	file = append(file, pbStr(5, folderID)...)
+	file = append(file, pbStr(6, fileName)...)
+	file = append(file, pbStr(7, "/"+fileName)...)
+	file = append(file, pbUint(8, fileSize)...)
+	if len(sha1Raw) > 0 {
+		file = append(file, pbBytes(9, sha1Raw)...)
+	}
+	if len(md5Raw) > 0 {
+		file = append(file, pbBytes(11, md5Raw)...)
+	}
+	file = append(file, pbUint(15, 1)...)
+	return pbBytes(1, file)
+}
+
+// buildPrivateFileUploadInitBody encodes OidbSvcTrpcTcp0XE37_1700.
+func buildPrivateFileUploadInitBody(senderUID, receiverUID, fileName string, fileSize uint64, md5Head, sha1Raw, md5Raw []byte) []byte {
+	inner := pbStr(10, senderUID)
+	inner = append(inner, pbStr(20, receiverUID)...)
+	inner = append(inner, pbUint(30, fileSize)...)
+	inner = append(inner, pbStr(40, fileName)...)
+	if len(md5Head) > 0 {
+		inner = append(inner, pbBytes(50, md5Head)...)
+	}
+	if len(sha1Raw) > 0 {
+		inner = append(inner, pbBytes(60, sha1Raw)...)
+	}
+	inner = append(inner, pbStr(70, "/")...)
+	if len(md5Raw) > 0 {
+		inner = append(inner, pbBytes(110, md5Raw)...)
+	}
+	body := pbUint(1, 1700)
+	body = append(body, pbBytes(19, inner)...)
+	body = append(body, pbUint(101, 3)...)
+	body = append(body, pbUint(102, 1)...)
+	body = append(body, pbUint(200, 1)...)
+	return body
+}
+
+// decodeOidbBody checks the OidbBase envelope and returns its body bytes.
+func decodeOidbBody(raw []byte) ([]byte, error) {
+	env := pbDecode(raw)
+	if code, ok := env[3].(uint64); ok && code != 0 {
+		return nil, fmt.Errorf("oidb error %d: %s", int64(code), pbPBString(env[5]))
+	}
+	if b, ok := env[4].([]byte); ok {
+		return b, nil
+	}
+	return raw, nil
+}
+
+func pbInt64(v any) int64 {
+	switch x := v.(type) {
+	case uint64:
+		return int64(x)
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	}
+	return 0
+}
+
+func pbHexBytes(v any) string {
+	b, _ := v.([]byte)
+	if len(b) == 0 {
+		return ""
+	}
+	return hex.EncodeToString(b)
+}
+
+// parseGroupFileUploadInitResponse shapes OidbSvcTrpcTcp0x6D6Response.upload.
+func parseGroupFileUploadInitResponse(raw []byte) (map[string]any, error) {
+	body, err := decodeOidbBody(raw)
+	if err != nil {
+		return nil, err
+	}
+	m := pbDecode(body)
+	upBytes, ok := m[1].([]byte)
+	if !ok {
+		return nil, fmt.Errorf("group file upload init response missing upload")
+	}
+	u := pbDecode(upBytes)
+	return map[string]any{
+		"retCode":       int(pbInt64(u[1])),
+		"retMsg":        pbPBString(u[2]),
+		"clientWording": pbPBString(u[3]),
+		"uploadIp":      pbPBString(u[4]),
+		"serverDns":     pbPBString(u[5]),
+		"busId":         int(pbInt64(u[6])),
+		"fileId":        pbPBString(u[7]),
+		"checkKey":      pbHexBytes(u[8]),
+		"fileKey":       pbHexBytes(u[9]),
+		"boolFileExist": pbInt64(u[10]) != 0,
+		"uploadPort":    int(pbInt64(u[14])),
+	}, nil
+}
+
+// parsePrivateFileUploadInitResponse shapes OidbSvcTrpcTcp0XE37Response.upload.
+func parsePrivateFileUploadInitResponse(raw []byte) (map[string]any, error) {
+	body, err := decodeOidbBody(raw)
+	if err != nil {
+		return nil, err
+	}
+	m := pbDecode(body)
+	upBytes, ok := m[19].([]byte)
+	if !ok {
+		return nil, fmt.Errorf("private file upload init response missing upload")
+	}
+	u := pbDecode(upBytes)
+	fileID := pbPBString(u[90])
+	return map[string]any{
+		"retCode":       int(pbInt64(u[10])),
+		"retMsg":        pbPBString(u[20]),
+		"uploadIp":      pbPBString(u[60]),
+		"uploadPort":    int(pbInt64(u[80])),
+		"fileId":        fileID,
+		"uuid":          fileID,
+		"fileAddon":     pbPBString(u[200]),
+		"boolFileExist": pbInt64(u[110]) != 0,
+	}, nil
+}
+
+// groupFileUploadInit performs the QQ group-file preflight without sending a
+// chat message, returning the server-issued file id and upload metadata.
+func (a *groupAtom) groupFileUploadInit(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	groupCode := argString(args, 0)
+	folderID := argString(args, 1)
+	fileName := argString(args, 2)
+	fileSize := uint64(argInt(args, 3))
+	sha1Raw, _ := hex.DecodeString(argString(args, 4))
+	md5Raw, _ := hex.DecodeString(argString(args, 5))
+	busID := argInt(args, 6)
+	if busID <= 0 {
+		busID = 102
+	}
+	groupUin, perr := strconv.ParseUint(groupCode, 10, 64)
+	if perr != nil || groupUin == 0 || fileName == "" {
+		return nil, fmt.Errorf("groupFileUploadInit requires groupId and fileName")
+	}
+	if len(sha1Raw) == 0 || len(md5Raw) == 0 {
+		return nil, fmt.Errorf("groupFileUploadInit requires sha1 and md5")
+	}
+	body := buildGroupFileUploadInitBody(groupUin, folderID, fileName, fileSize, sha1Raw, md5Raw, uint32(busID))
+	env := buildOidbRequestEnvelope(0x6d6, 0, body, true)
+	raw, err := a.sendSsoOidb(oidbCmdName(0x6d6, 0), env)
+	if err != nil {
+		return nil, fmt.Errorf("group file upload init: %w", err)
+	}
+	out, err := parseGroupFileUploadInitResponse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if out["busId"] == 0 {
+		out["busId"] = busID
+	}
+	return out, nil
+}
+
+// privateFileUploadInit performs the QQ c2c-file preflight without sending a
+// chat message, returning the server-issued file uuid and upload metadata.
+func (a *groupAtom) privateFileUploadInit(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	senderUID := argString(args, 0)
+	receiverUID := argString(args, 1)
+	fileName := argString(args, 2)
+	fileSize := uint64(argInt(args, 3))
+	md5Head, _ := hex.DecodeString(argString(args, 4))
+	sha1Raw, _ := hex.DecodeString(argString(args, 5))
+	md5Raw, _ := hex.DecodeString(argString(args, 6))
+	if senderUID == "" || receiverUID == "" || fileName == "" {
+		return nil, fmt.Errorf("privateFileUploadInit requires senderUid, receiverUid and fileName")
+	}
+	if len(md5Head) == 0 || len(sha1Raw) == 0 || len(md5Raw) == 0 {
+		return nil, fmt.Errorf("privateFileUploadInit requires md5, sha1 and head md5")
+	}
+	body := buildPrivateFileUploadInitBody(senderUID, receiverUID, fileName, fileSize, md5Head, sha1Raw, md5Raw)
+	env := buildOidbRequestEnvelope(0xe37, 1700, body, false)
+	raw, err := a.sendSsoOidb(oidbCmdName(0xe37, 1700), env)
+	if err != nil {
+		return nil, fmt.Errorf("private file upload init: %w", err)
+	}
+	return parsePrivateFileUploadInitResponse(raw)
 }
 
 func pbPBString(v any) string {
@@ -4006,6 +4603,103 @@ func (a *groupAtom) groupFileUrl(params json.RawMessage) (any, error) {
 		errs = append(errs, at.label+": "+perr.Error())
 	}
 	return nil, fmt.Errorf("groupFileUrl failed: %s", strings.Join(errs, " | "))
+}
+
+// privateFileUrl resolves a private file uuid+hash to a download URL through
+// OIDB 0xE37_1200. The server deserializer requires the field99999 cookie.
+func (a *groupAtom) privateFileUrl(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	selfUid, fileID, fileHash := argString(args, 0), argString(args, 1), argString(args, 2)
+	if selfUid == "" || fileID == "" || fileHash == "" {
+		return nil, fmt.Errorf("privateFileUrl requires selfUid, fileId and fileHash")
+	}
+	cmd := "OidbSvcTrpcTcp.0xe37_1200"
+	if s, jerr := evalJS(a.napi, `return (function(){try{
+		var w=globalThis.__goqWrapperFound;
+		var u=w&&w.NodeQQNTWrapperUtil;
+		if(!u||typeof u.getSsoCmdOfOidbReq!=="function") return "";
+		var r=u.getSsoCmdOfOidbReq(0xe37,1200);
+		if(typeof r==="string") return r;
+		if(r&&r.cmd) return String(r.cmd);
+		return "";
+	}catch(e){return "";}})()`); jerr == nil && strings.HasPrefix(s, "OidbSvc") {
+		cmd = s
+	}
+	env := buildPrivateFileRequestEnv(selfUid, fileID, fileHash)
+	body := buildPrivateFileRequestBody(selfUid, fileID, fileHash)
+	var errs []string
+	// The contend API may wrap the OIDB envelope itself, so try both shapes.
+	for _, payload := range [][]byte{env, body} {
+		raw, serr := a.sendSsoOidb(cmd, payload)
+		if serr != nil {
+			errs = append(errs, serr.Error())
+			continue
+		}
+		u, perr := parsePrivateFileURL(raw)
+		if perr == nil {
+			return map[string]any{"url": u}, nil
+		}
+		errs = append(errs, perr.Error())
+	}
+	return nil, fmt.Errorf("privateFileUrl failed: %s", strings.Join(errs, " | "))
+}
+
+// buildPrivateFileRequestBody encodes OidbPrivateFileDownloadReq.
+func buildPrivateFileRequestBody(selfUid, fileID, fileHash string) []byte {
+	inner := pbStr(10, selfUid)
+	inner = append(inner, pbStr(20, fileID)...)
+	inner = append(inner, pbUint(30, 2)...)
+	inner = append(inner, pbStr(60, fileHash)...)
+	inner = append(inner, pbUint(601, 0)...)
+	body := pbUint(1, 1200)
+	body = append(body, pbUint(2, 1)...)
+	body = append(body, pbBytes(14, inner)...)
+	body = append(body, pbUint(101, 3)...)
+	body = append(body, pbUint(102, 103)...)
+	body = append(body, pbUint(200, 1)...)
+	body = append(body, pbBytes(99999, []byte{0xc0, 0x85, 0x2c, 0x01})...)
+	return body
+}
+
+// buildPrivateFileRequestEnv wraps the request body in the OidbBase envelope.
+func buildPrivateFileRequestEnv(selfUid, fileID, fileHash string) []byte {
+	env := pbUint(1, 0xe37)
+	env = append(env, pbUint(2, 1200)...)
+	env = append(env, pbBytes(4, buildPrivateFileRequestBody(selfUid, fileID, fileHash))...)
+	return env
+}
+
+// parsePrivateFileURL decodes the 0xE37_1200 reply into the download URL.
+func parsePrivateFileURL(raw []byte) (string, error) {
+	env := pbDecode(raw)
+	body := raw
+	if cmd, ok := env[1].(uint64); ok && cmd == 0xe37 {
+		if code, ok2 := env[3].(uint64); ok2 && code != 0 {
+			return "", fmt.Errorf("oidb 0xe37_1200 error %d: %s", code, pbPBString(env[5]))
+		}
+		if b, ok2 := env[4].([]byte); ok2 {
+			body = b
+		}
+	}
+	m := pbDecode(body)
+	inner := m
+	if b, ok2 := m[14].([]byte); ok2 {
+		inner = pbDecode(b)
+	}
+	res := inner
+	if b, ok2 := inner[30].([]byte); ok2 {
+		res = pbDecode(b)
+	}
+	server := pbPBString(res[20])
+	port, _ := res[40].(uint64)
+	urlStr := pbPBString(res[50])
+	if server == "" || port == 0 || urlStr == "" {
+		return "", fmt.Errorf("private file url response invalid")
+	}
+	return fmt.Sprintf("http://%s:%d%s&isthumb=0", server, uint32(port), urlStr), nil
 }
 
 // tryJsOidbFallbacks tries the numeric OIDB APIs exposed on the live session

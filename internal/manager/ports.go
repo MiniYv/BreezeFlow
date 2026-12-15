@@ -1155,19 +1155,32 @@ func (l *qqLink) ReplyTargetBySeq(chat int, peerUID string) (int64, bool) {
 
 // Friends returns the friend list.
 func (l *qqLink) Friends(ctx context.Context) ([]model.Friend, error) {
+	return l.FriendsWithOptions(ctx, false, false)
+}
+
+// FriendsWithOptions returns friends with the list flags applied.
+func (l *qqLink) FriendsWithOptions(ctx context.Context, withProfile, noCache bool) ([]model.Friend, error) {
 	l.mu.Lock()
 	svc := l.svc
 	l.mu.Unlock()
 	if svc == nil {
 		return nil, fmt.Errorf("qq link: pipe not attached")
 	}
-	list, err := svc.Friends(ctx)
+	list, err := svc.FriendsOptions(ctx, withProfile, noCache)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]model.Friend, 0, len(list))
 	for _, f := range list {
-		out = append(out, model.Friend{UIN: f.UIN, Nickname: f.Nickname, Remark: f.Remark})
+		out = append(out, model.Friend{
+			UIN: f.UIN, Nickname: f.Nickname, Remark: f.Remark,
+			CategoryID: f.CategoryID, CategoryName: f.CategoryName,
+			LongNick: f.LongNick, Sex: f.Sex, Age: f.Age, Level: f.Level,
+			BirthdayYear: f.BirthdayYear, BirthdayMonth: f.BirthdayMonth, BirthdayDay: f.BirthdayDay,
+			Country: f.Country, Province: f.Province, City: f.City,
+			IsQQVip: f.IsQQVip, IsVip: f.IsVip, IsYearsVip: f.IsYearsVip, VipLevel: f.VipLevel,
+			PrivilegeIcons: f.PrivilegeIcons, Qid: f.Qid, LoginDays: f.LoginDays,
+		})
 	}
 	return out, nil
 }
@@ -1318,11 +1331,16 @@ func (l *qqLink) Groups(ctx context.Context, force bool) ([]model.Group, error) 
 	out := make([]model.Group, 0, len(list))
 	for _, g := range list {
 		out = append(out, model.Group{
-			Code:           g.Code,
-			Name:           g.Name,
-			MemberCount:    g.MemberCount,
-			MaxMemberCount: g.MaxMemberCount,
-			Remark:         g.Remark,
+			Code:             g.Code,
+			Name:             g.Name,
+			MemberCount:      g.MemberCount,
+			MaxMemberCount:   g.MaxMemberCount,
+			Remark:           g.Remark,
+			CreateTime:       g.CreateTime,
+			GroupLevel:       g.GroupLevel,
+			GroupMemo:        g.GroupMemo,
+			GroupDescription: g.GroupDescription,
+			GroupAllShut:     g.GroupAllShut,
 		})
 	}
 	return out, nil
@@ -1371,20 +1389,24 @@ func (l *qqLink) toMember(svc *qq.Service, m qq.GroupMember) model.GroupMember {
 		}
 	}
 	out := model.GroupMember{
-		UIN:            uin,
-		Nickname:       m.Nick,
-		Card:           m.CardName,
-		Sex:            sexName(m.Sex),
-		Age:            m.Age,
-		Area:           joinArea(m.Country, m.Province, m.City),
-		JoinTime:       m.JoinTime,
-		LastSentTime:   m.LastTime,
-		Level:          strconv.FormatInt(int64(m.Level), 10),
-		Role:           roleName(m.Role),
-		Unfriendly:     m.Unfriendly,
-		Title:          m.Title,
-		TitleExpire:    m.TitleExp,
-		CardChangeable: m.Role == 3 || m.Role == 4,
+		UIN:             uin,
+		Nickname:        m.Nick,
+		Card:            m.CardName,
+		Sex:             sexName(m.Sex),
+		Age:             m.Age,
+		Area:            joinArea(m.Country, m.Province, m.City),
+		JoinTime:        m.JoinTime,
+		LastSentTime:    m.LastTime,
+		Level:           strconv.FormatInt(int64(m.Level), 10),
+		Role:            roleName(m.Role),
+		Unfriendly:      m.Unfriendly,
+		Title:           m.Title,
+		TitleExpire:     m.TitleExp,
+		CardChangeable:  m.Role == 3 || m.Role == 4,
+		IsRobot:         m.IsRobot,
+		ShutUpTimestamp: m.ShutUp,
+		QQLevel:         m.QQLevel,
+		Qage:            m.Qage,
 	}
 	return out
 }
@@ -1412,10 +1434,20 @@ func (l *qqLink) StrangerInfo(ctx context.Context, uin int64) (model.StrangerInf
 	if err != nil {
 		return model.StrangerInfo{}, err
 	}
+	uid := p.UID
 	return model.StrangerInfo{
-		Nickname: p.Nick,
-		Sex:      sexName(strconv.FormatInt(int64(p.Sex), 10)),
-		Age:      p.Age,
+		Nickname:     p.Nick,
+		Sex:          sexName(strconv.FormatInt(int64(p.Sex), 10)),
+		Age:          p.Age,
+		UID:          uid,
+		Qid:          p.Qid,
+		Remark:       p.Remark,
+		LongNick:     p.LongNick,
+		Level:        p.QQLevel,
+		QQLevel:      p.QQLevel,
+		RegTime:      p.RegTime,
+		BirthdayYear: p.BirthdayYear, BirthdayMonth: p.BirthdayMonth, BirthdayDay: p.BirthdayDay,
+		IsQQVip: p.IsQQVip, IsVip: p.IsVip, IsYearsVip: p.IsYearsVip, VipLevel: p.VipLevel,
 	}, nil
 }
 
@@ -1589,11 +1621,16 @@ func (l *qqLink) HandleFriendRequest(ctx context.Context, flag string, approve b
 }
 
 func (l *qqLink) DeleteFriend(ctx context.Context, userID int64, uid string) error {
+	return l.DeleteFriendBlock(ctx, userID, uid, false)
+}
+
+// DeleteFriendBlock removes a friend and optionally blocks them.
+func (l *qqLink) DeleteFriendBlock(ctx context.Context, userID int64, uid string, block bool) error {
 	svc, err := l.groupSvc()
 	if err != nil {
 		return err
 	}
-	return svc.DeleteFriend(ctx, userID, uid)
+	return svc.DeleteFriendBlock(ctx, userID, uid, block)
 }
 
 func (l *qqLink) SetFriendRemark(ctx context.Context, userID int64, remark string) error {
@@ -1605,27 +1642,32 @@ func (l *qqLink) SetFriendRemark(ctx context.Context, userID int64, remark strin
 }
 
 func (l *qqLink) FriendsWithCategory(ctx context.Context) ([]map[string]any, error) {
+	return l.FriendsWithCategoryProfile(ctx, false)
+}
+
+// FriendsWithCategoryProfile is the profile-aware variant.
+func (l *qqLink) FriendsWithCategoryProfile(ctx context.Context, withProfile bool) ([]map[string]any, error) {
 	svc, err := l.groupSvc()
 	if err != nil {
 		return nil, err
 	}
-	return svc.FriendsWithCategory(ctx)
+	return svc.FriendsWithCategoryProfile(ctx, withProfile)
 }
 
-func (l *qqLink) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string) (string, error) {
+func (l *qqLink) UploadGroupFile(ctx context.Context, groupID int64, file, name, folder string, uploadFile bool) (string, error) {
 	svc, err := l.groupSvc()
 	if err != nil {
 		return "", err
 	}
-	return svc.UploadGroupFile(ctx, groupID, file, name, folder)
+	return svc.UploadGroupFile(ctx, groupID, file, name, folder, uploadFile)
 }
 
-func (l *qqLink) UploadPrivateFile(ctx context.Context, userID int64, file, name string) (string, error) {
+func (l *qqLink) UploadPrivateFile(ctx context.Context, userID int64, file, name string, uploadFile bool) (string, error) {
 	svc, err := l.groupSvc()
 	if err != nil {
 		return "", err
 	}
-	return svc.UploadPrivateFile(ctx, userID, file, name)
+	return svc.UploadPrivateFile(ctx, userID, file, name, uploadFile)
 }
 
 func (l *qqLink) GroupRootFiles(ctx context.Context, groupID int64) (model.GroupFileListing, error) {
@@ -1652,6 +1694,22 @@ func (l *qqLink) GroupFileURL(ctx context.Context, groupID int64, fileID string)
 	return svc.GroupFileURL(ctx, groupID, fileID)
 }
 
+func (l *qqLink) GroupFileURLBus(ctx context.Context, groupID int64, fileID string, busID int32) (string, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return "", err
+	}
+	return svc.GroupFileURLBus(ctx, groupID, fileID, busID)
+}
+
+func (l *qqLink) PrivateFileURL(ctx context.Context, userID int64, fileID, fileHash string) (string, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return "", err
+	}
+	return svc.PrivateFileURL(ctx, l.selfUIN, userID, fileID, fileHash)
+}
+
 func (l *qqLink) CreateGroupFolder(ctx context.Context, groupID int64, name, parentID string) (model.GroupFolderInfo, error) {
 	svc, err := l.groupSvc()
 	if err != nil {
@@ -1660,20 +1718,20 @@ func (l *qqLink) CreateGroupFolder(ctx context.Context, groupID int64, name, par
 	return svc.CreateGroupFolder(ctx, groupID, name, parentID)
 }
 
-func (l *qqLink) MoveGroupFile(ctx context.Context, groupID int64, fileID, targetFolderID string) error {
+func (l *qqLink) MoveGroupFile(ctx context.Context, groupID int64, fileID, parentDirectory, targetDirectory string) error {
 	svc, err := l.groupSvc()
 	if err != nil {
 		return err
 	}
-	return svc.MoveGroupFile(ctx, groupID, fileID, targetFolderID)
+	return svc.MoveGroupFile(ctx, groupID, fileID, parentDirectory, targetDirectory)
 }
 
-func (l *qqLink) GroupSystemMsg(ctx context.Context, status string, count int32) ([]map[string]any, error) {
+func (l *qqLink) GroupSystemMsg(ctx context.Context, status string, count int32, groupID int64, onlyPending bool) (map[string]any, error) {
 	svc, err := l.groupSvc()
 	if err != nil {
 		return nil, err
 	}
-	return svc.GroupSystemMsg(ctx, status, count)
+	return svc.GroupSystemMsg(ctx, status, count, groupID, onlyPending)
 }
 
 func (l *qqLink) DoubtFriendsAddRequest(ctx context.Context, count int32) ([]map[string]any, error) {
@@ -1698,6 +1756,15 @@ func (l *qqLink) OnlineClients(ctx context.Context) ([]map[string]any, error) {
 		return nil, err
 	}
 	return svc.OnlineClients(ctx)
+}
+
+// OnlineClientsNoCache forwards the cache-bypass flag to the QQ service.
+func (l *qqLink) OnlineClientsNoCache(ctx context.Context, noCache bool) ([]map[string]any, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return nil, err
+	}
+	return svc.OnlineClientsNoCache(ctx, noCache)
 }
 
 func (l *qqLink) SetOnlineStatus(ctx context.Context, status, extStatus, batteryStatus int) error {
@@ -1740,20 +1807,20 @@ func (l *qqLink) GroupShutList(ctx context.Context, groupID int64) ([]map[string
 	return svc.GroupShutList(ctx, groupID)
 }
 
-func (l *qqLink) GroupNotice(ctx context.Context, groupID int64) ([]map[string]any, error) {
+func (l *qqLink) GroupNotice(ctx context.Context, groupID int64, count int32) ([]map[string]any, error) {
 	svc, err := l.groupSvc()
 	if err != nil {
 		return nil, err
 	}
-	return svc.GroupNotice(ctx, groupID)
+	return svc.GroupNotice(ctx, groupID, count)
 }
 
-func (l *qqLink) SendGroupNotice(ctx context.Context, groupID int64, content, image string) error {
+func (l *qqLink) SendGroupNotice(ctx context.Context, groupID int64, opt model.GroupNoticeOptions) (string, error) {
 	svc, err := l.groupSvc()
 	if err != nil {
-		return err
+		return "", err
 	}
-	return svc.SendGroupNotice(ctx, groupID, content, image)
+	return svc.SendGroupNotice(ctx, groupID, opt)
 }
 
 func (l *qqLink) PttText(ctx context.Context, messageID int64) (string, error) {

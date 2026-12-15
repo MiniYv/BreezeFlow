@@ -13,11 +13,23 @@ import (
 // OnlineClients returns the logged-in account's online device snapshot, already
 // shaped by the bridge into OneBot's {app_id, device_name, device_kind} entries.
 func (s *Service) OnlineClients(ctx context.Context) ([]map[string]any, error) {
+	return s.onlineClients(ctx)
+}
+
+// OnlineClientsNoCache skips the goq device cache when noCache is set.
+func (s *Service) OnlineClientsNoCache(ctx context.Context, noCache bool) ([]map[string]any, error) {
+	if !noCache {
+		return s.onlineClients(ctx)
+	}
+	return s.onlineClients(ctx, true)
+}
+
+func (s *Service) onlineClients(ctx context.Context, args ...any) ([]map[string]any, error) {
 	var reply struct {
 		Clients []map[string]any `json:"clients"`
 		Err     string           `json:"err"`
 	}
-	if err := s.Call("getOnLineDev").Do(ctx, &reply); err != nil {
+	if err := s.Call("getOnLineDev", args...).Do(ctx, &reply); err != nil {
 		return nil, err
 	}
 	if reply.Clients == nil {

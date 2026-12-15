@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -41,6 +42,11 @@ func (s *Service) HandleFriendRequest(ctx context.Context, flag string, approve 
 
 // DeleteFriend removes a friend. uid wins over userID when both are given.
 func (s *Service) DeleteFriend(ctx context.Context, userID int64, uid string) error {
+	return s.DeleteFriendBlock(ctx, userID, uid, false)
+}
+
+// DeleteFriendBlock removes a friend and optionally blocks them.
+func (s *Service) DeleteFriendBlock(ctx context.Context, userID int64, uid string, block bool) error {
 	uid = strings.TrimSpace(uid)
 	if uid == "" {
 		if userID <= 0 {
@@ -51,7 +57,7 @@ func (s *Service) DeleteFriend(ctx context.Context, userID int64, uid string) er
 			return fmt.Errorf("delete friend %d: %w", userID, err)
 		}
 	}
-	if err := s.friendOp(ctx, "friendDelete", uid); err != nil {
+	if err := s.friendOp(ctx, "friendDelete", uid, block); err != nil {
 		return err
 	}
 	hostProfileCache.Delete(uid)
@@ -82,13 +88,19 @@ func (s *Service) SetFriendRemark(ctx context.Context, userID int64, remark stri
 // FriendsWithCategory returns friends grouped by their buddy category, shaped
 // for the OneBot action.
 func (s *Service) FriendsWithCategory(ctx context.Context) ([]map[string]any, error) {
+	return s.FriendsWithCategoryProfile(ctx, false)
+}
+
+// FriendsWithCategoryProfile is the profile-aware variant of FriendsWithCategory.
+func (s *Service) FriendsWithCategoryProfile(ctx context.Context, withProfile bool) ([]map[string]any, error) {
 	var reply struct {
 		Result     int    `json:"result"`
 		ErrMsg     string `json:"errMsg"`
 		Categories []struct {
-			ID   any      `json:"id"`
-			Name string   `json:"name"`
-			Uids []string `json:"uids"`
+			ID    any      `json:"id"`
+			Name  string   `json:"name"`
+			Count int      `json:"count"`
+			Uids  []string `json:"uids"`
 		} `json:"categories"`
 	}
 	if err := s.Call("friendsWithCategory", false).Do(ctx, &reply); err != nil {
@@ -101,28 +113,75 @@ func (s *Service) FriendsWithCategory(ctx context.Context) ([]map[string]any, er
 	for _, c := range reply.Categories {
 		all = append(all, c.Uids...)
 	}
+	if withProfile {
+		for _, uid := range all {
+			hostProfileCache.Delete(uid)
+		}
+	}
 	names := s.profileNames(ctx, all)
 	out := make([]map[string]any, 0, len(reply.Categories))
 	for _, c := range reply.Categories {
+		id := categoryID(c.ID)
 		friends := make([]map[string]any, 0, len(c.Uids))
 		for _, uid := range c.Uids {
-			entry := map[string]any{"user_id": int64(0), "nickname": "", "remark": ""}
-			if uin, err := s.ResolveUin(uid); err == nil {
-				entry["user_id"] = parseNumericID(uin)
+			var uin int64
+			if v, err := s.ResolveUin(uid); err == nil {
+				uin = parseNumericID(v)
 			}
-			if p, ok := names[uid]; ok {
-				entry["nickname"] = p.Nick
-				entry["remark"] = p.Remark
-			}
-			friends = append(friends, entry)
+			friends = append(friends, friendCategoryMap(uin, names[uid], id, c.Name))
+		}
+		count := c.Count
+		if count == 0 {
+			count = len(c.Uids)
 		}
 		out = append(out, map[string]any{
-			"category_id":   categoryID(c.ID),
-			"category_name": c.Name,
-			"friends":       friends,
+			"category_id":     id,
+			"category_name":   c.Name,
+			"friends":         friends,
+			"categoryId":      id,
+			"categoryName":    c.Name,
+			"categoryMbCount": count,
+			"buddyList":       friends,
 		})
 	}
 	return out, nil
+}
+
+// friendCategoryMap projects one friend into the OneBot shape with profile fields.
+func friendCategoryMap(uin int64, p profileEntry, categoryID int64, categoryName string) map[string]any {
+	icons := p.PrivilegeIcons
+	if icons == nil {
+		icons = map[string]any{"jump_url": "", "open": []map[string]any{}, "closed": []map[string]any{}}
+	}
+	catID := p.CategoryID
+	if catID == 0 {
+		catID = categoryID
+	}
+	return map[string]any{
+		"user_id":         uin,
+		"nickname":        p.Nick,
+		"remark":          p.Remark,
+		"category_id":     catID,
+		"categoryId":      catID,
+		"categroyName":    categoryName,
+		"long_nick":       p.LongNick,
+		"sex":             sexName(strconv.Itoa(int(p.Sex))),
+		"age":             p.Age,
+		"level":           p.Level,
+		"birthday_year":   p.BirthdayYear,
+		"birthday_month":  p.BirthdayMonth,
+		"birthday_day":    p.BirthdayDay,
+		"country":         p.Country,
+		"province":        p.Province,
+		"city":            p.City,
+		"is_qq_vip":       p.IsQQVip,
+		"is_vip":          p.IsVip,
+		"is_years_vip":    p.IsYearsVip,
+		"vip_level":       p.VipLevel,
+		"privilege_icons": icons,
+		"qid":             p.Qid,
+		"login_days":      p.LoginDays,
+	}
 }
 
 // categoryID reads a buddy category id that may arrive as a number or a string.

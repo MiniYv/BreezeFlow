@@ -252,6 +252,28 @@ func TestAwaitPromiseRetriesFailedAttach(t *testing.T) {
 	}
 }
 
+func TestAwaitPromiseTimeoutOverride(t *testing.T) {
+	old := awaitRetryInterval
+	awaitRetryInterval = 20 * time.Millisecond
+	t.Cleanup(func() { awaitRetryInterval = old })
+
+	b := &Bridge{
+		timeout: 5 * time.Second,
+		hub:     newCallbackHub(),
+		submit: func(fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
+			return bridgeRes{status: NapiOK}, nil
+		},
+	}
+	e := NewEngine(0, nil)
+	start := time.Now()
+	if _, err := e.awaitPromiseTimeout(b, NapiValue(52), 150*time.Millisecond); err != errBridgeTimeout {
+		t.Fatalf("want timeout, got %v", err)
+	}
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Fatalf("per-await timeout ignored: %v", d)
+	}
+}
+
 func TestAwaitPromiseRetryHonorsDeadline(t *testing.T) {
 	old := awaitRetryInterval
 	awaitRetryInterval = 20 * time.Millisecond

@@ -145,7 +145,7 @@ func TestMethodsEncodeArguments(t *testing.T) {
 	if _, e := c.Comment("9", "t", "hi", ""); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := c.Reply("9", "t", "hi", "c", "8", "N"); e != nil {
+	if _, e := c.Reply("9", "t", "hi", "c", "8", "", "N"); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := c.Delete("t"); e != nil {

@@ -104,10 +104,10 @@ func (docDeps) ModifyCustomFace(context.Context, string, string) error {
 func (docDeps) MoveCustomFaceToFront(context.Context, string) error { return nil }
 
 // GroupFileControl
-func (docDeps) UploadGroupFile(context.Context, int64, string, string, string) (string, error) {
+func (docDeps) UploadGroupFile(context.Context, int64, string, string, string, bool) (string, error) {
 	return "", nil
 }
-func (docDeps) UploadPrivateFile(context.Context, int64, string, string) (string, error) {
+func (docDeps) UploadPrivateFile(context.Context, int64, string, string, bool) (string, error) {
 	return "", nil
 }
 func (docDeps) GroupRootFiles(context.Context, int64) (model.GroupFileListing, error) {
@@ -119,7 +119,7 @@ func (docDeps) GroupFilesByFolder(context.Context, int64, string) (model.GroupFi
 func (docDeps) CreateGroupFolder(context.Context, int64, string, string) (model.GroupFolderInfo, error) {
 	return model.GroupFolderInfo{}, nil
 }
-func (docDeps) MoveGroupFile(context.Context, int64, string, string) error { return nil }
+func (docDeps) MoveGroupFile(context.Context, int64, string, string, string) error { return nil }
 
 // groupHonorDeps
 func (docDeps) GroupHonor(context.Context, int64, string) (model.GroupHonorInfo, error) {
@@ -130,10 +130,12 @@ func (docDeps) GroupHonor(context.Context, int64, string) (model.GroupHonorInfo,
 func (docDeps) GroupShutList(context.Context, int64) ([]map[string]any, error) {
 	return nil, nil
 }
-func (docDeps) GroupNotice(context.Context, int64) ([]map[string]any, error) {
+func (docDeps) GroupNotice(context.Context, int64, int32) ([]map[string]any, error) {
 	return nil, nil
 }
-func (docDeps) SendGroupNotice(context.Context, int64, string, string) error { return nil }
+func (docDeps) SendGroupNotice(context.Context, int64, model.GroupNoticeOptions) (string, error) {
+	return "", nil
+}
 
 // pttTextDeps
 func (docDeps) PttText(context.Context, int64) (string, error) { return "", nil }

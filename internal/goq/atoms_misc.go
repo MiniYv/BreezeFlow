@@ -1429,7 +1429,21 @@ func (a *miscAtom) moveCustomFace(params json.RawMessage) (any, error) {
 // getOnLineDev answers through a temporary kernel listener, not its return
 // value; a 15s deadline mirrors goq's setTimeout.
 func (a *miscAtom) getOnLineDev(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
 	const key = "onLineDev"
+	if argBool(args, 0) {
+		// no_cache must not serve or wait on a stale in-flight fill.
+		a.mcache.Delete(key)
+		a.fillInFlight.Delete(key)
+		if v := a.onLineDevSync(); v != nil {
+			a.mcache.Store(key, v)
+			return v, nil
+		}
+		return map[string]any{"clients": []any{}, "err": "timeout"}, nil
+	}
 	if v := asyncCache(&a.mcache, &a.fillInFlight, key, func() any { return a.onLineDevSync() }); v != nil {
 		return v, nil
 	}
@@ -1581,13 +1595,84 @@ func (a *miscAtom) qzoneClientKey(params json.RawMessage) (any, error) {
 // refreshes the cached copy so the next qzoneClientKey call returns the fresh
 // key. It is used when the jump endpoint rejects a stale key with 404.
 func (a *miscAtom) qzoneClientKeyForce(params json.RawMessage) (any, error) {
-	out, err := a.qzoneClientKeySync()
+	var old string
+	if v, ok := a.mcache.Load("clientKey"); ok {
+		old, _ = v.(string)
+	}
+	out, err := a.qzoneClientKeyForceSync()
 	if err != nil {
 		return nil, err
 	}
+	fresh, _ := out.(string)
+	diagLog(fmt.Sprintf("qzoneClientKeyForce changed=%v oldLen=%d freshLen=%d forceOnlyKey=%v",
+		fresh != old, len(old), len(fresh), fresh != ""))
 	a.mcache.Store("clientKey", out)
 	a.mcache.Store("clientKeyExp", time.Now().Add(qzoneClientKeyTTL).Unix())
 	return out, nil
+}
+
+// qzoneClientKeyForceSync asks the ticket service's forceFetchClientKey first.
+// The cached-getter walk in qzoneClientKeySync can stop at an earlier service
+// that hands back the stale key, which made the "force" retry a no-op.
+func (a *miscAtom) qzoneClientKeyForceSync() (any, error) {
+	s, err := a.sess()
+	if err != nil {
+		return nil, fmt.Errorf("session not ready")
+	}
+	getters := []string{
+		"getKernelTicketService", "getTicketService", "getKernelLoginService", "getLoginService",
+		"getCoreService", "getUserService", "getUixService", "getUixServiceV2",
+		"getKernelUserService", "getWiFiPhotoClientService",
+	}
+	for _, getter := range getters {
+		fn, err := a.napi.GetNamedProperty(s, getter)
+		if err != nil || !a.isFunction(fn) {
+			release(fn)
+			continue
+		}
+		svc, err := a.napi.CallFunction(s, fn, nil)
+		release(fn)
+		if err != nil || svc == 0 {
+			continue
+		}
+		mfn, err := a.napi.GetNamedProperty(svc, "forceFetchClientKey")
+		if err != nil || !a.isFunction(mfn) {
+			release(mfn)
+			release(svc)
+			continue
+		}
+		empty, err := a.napi.String("")
+		if err != nil {
+			release(mfn)
+			release(svc)
+			continue
+		}
+		r, err := a.napi.CallFunction(svc, mfn, []NapiValue{empty})
+		release(empty)
+		release(mfn)
+		release(svc)
+		if err != nil {
+			continue
+		}
+		v, err := a.awaitReply(r)
+		if err != nil {
+			continue
+		}
+		if n, ok := a.readIntField(v, "result"); ok && n != 0 {
+			msg := a.readStrField(v, "errMsg")
+			release(v)
+			return nil, fmt.Errorf("ticket service result=%d %s", n, msg)
+		}
+		ck := a.readStrField(v, "clientKey")
+		release(v)
+		if ck != "" {
+			diagLog(fmt.Sprintf("qzoneClientKeyForceSync service=%s forceCall=ok", getter))
+			return ck, nil
+		}
+	}
+	// No ticket service exposed forceFetchClientKey; fall back to the full walk.
+	diagLog("qzoneClientKeyForceSync no forceFetchClientKey; falling back to cached walk")
+	return a.qzoneClientKeySync()
 }
 
 // qzoneClientKeySync walks goq's candidate service/method chain until one

@@ -19,6 +19,11 @@ type onlineClientsDeps interface {
 	OnlineClients(context.Context) ([]map[string]any, error)
 }
 
+// onlineClientsNoCacheDeps forces a fresh device snapshot when the source caches it.
+type onlineClientsNoCacheDeps interface {
+	OnlineClientsNoCache(context.Context, bool) ([]map[string]any, error)
+}
+
 // onlineStatusDeps sets the presence status (10 online, 40 invisible, ...).
 type onlineStatusDeps interface {
 	SetOnlineStatus(context.Context, int, int, int) error
@@ -51,10 +56,14 @@ func profileStatusActions(deps Deps) []def {
 		{
 			doc: Doc{
 				Name: "get_online_clients", Category: "账号", Summary: "获取当前账号的在线客户端列表",
+				Params: []ParamDoc{
+					{Name: "no_cache", Type: "boolean", Desc: "忽略缓存强制向 QQ 重新查询，默认 false"},
+				},
 				Returns: `{"clients": [{"app_id": int, "device_name": string, "device_kind": string}]}`,
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
+				noCache := b.BoolDefault("no_cache", false)
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
@@ -62,7 +71,20 @@ func profileStatusActions(deps Deps) []def {
 				if !ok {
 					return model.Fail(model.RetFailed, "当前消息源不支持查询在线客户端")
 				}
-				clients, err := h.OnlineClients(ctx)
+				var (
+					clients []map[string]any
+					err     error
+				)
+				if noCache {
+					if nc, ok := deps.(onlineClientsNoCacheDeps); ok {
+						clients, err = nc.OnlineClientsNoCache(ctx, true)
+					} else {
+						// Sources without a device cache always answer live queries.
+						clients, err = h.OnlineClients(ctx)
+					}
+				} else {
+					clients, err = h.OnlineClients(ctx)
+				}
 				if err != nil {
 					return hostFailure(err)
 				}
@@ -139,14 +161,18 @@ func profileStatusActions(deps Deps) []def {
 		{
 			doc: Doc{
 				Name: "set_self_longnick", Category: "账号", Summary: "设置个性签名（长昵称）",
-				Params:  []ParamDoc{{Name: "longnick", Type: "string", Required: true, Desc: "新的个性签名内容，空串表示清除"}},
+				Params:  []ParamDoc{{Name: "longNick", Type: "string", Required: true, Desc: "新的个性签名内容，空串表示清除"}},
 				Returns: "null",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
-				longnick, _ := b.Str("longnick")
-				if !b.Has("longnick") {
-					b.Required("longnick")
+				longnick, ok := b.Str("longNick")
+				if !ok {
+					// Legacy callers still send longnick; read it without advertising it.
+					longnick, ok = b.Str("longnick")
+				}
+				if !ok {
+					b.Required("longNick")
 				}
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())

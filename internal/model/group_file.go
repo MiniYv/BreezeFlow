@@ -42,4 +42,12 @@ type GroupFileListing struct {
 type GroupFolderInfo struct {
 	FolderID   string `json:"folder_id"`
 	FolderName string `json:"folder_name"`
+	FolderPath string `json:"folder_path,omitempty"`
+	CreateTime int64  `json:"create_time,omitempty"`
+	ModifyTime int64  `json:"modify_time,omitempty"`
+	CreateUin  int64  `json:"create_uin,omitempty"`
+	ModifyUin  int64  `json:"modify_uin,omitempty"`
+	// Result fields come from QQ's native create reply; not JSON-serialized.
+	RetCode int    `json:"-"`
+	RetMsg  string `json:"-"`
 }

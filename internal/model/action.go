@@ -109,44 +109,86 @@ type LikeResult struct {
 
 // GroupMember is one group member as the host reports it.
 type GroupMember struct {
-	UIN            int64
-	Nickname       string
-	Card           string
-	Sex            string
-	Age            int32
-	Area           string
-	JoinTime       int64
-	LastSentTime   int64
-	Level          string
-	Role           string
-	Unfriendly     bool
-	Title          string
-	TitleExpire    int64
-	CardChangeable bool
+	UIN             int64
+	Nickname        string
+	Card            string
+	Sex             string
+	Age             int32
+	Area            string
+	JoinTime        int64
+	LastSentTime    int64
+	Level           string
+	Role            string
+	Unfriendly      bool
+	Title           string
+	TitleExpire     int64
+	CardChangeable  bool
+	IsRobot         bool
+	ShutUpTimestamp int64
+	QQLevel         int32
+	Qage            int32
 }
 
 // Friend is one entry of the friend list.
 type Friend struct {
-	UIN      int64
-	Nickname string
-	Remark   string
+	UIN            int64
+	Nickname       string
+	Remark         string
+	CategoryID     int64
+	CategoryName   string
+	LongNick       string
+	Sex            string
+	Age            int32
+	Level          int32
+	BirthdayYear   int32
+	BirthdayMonth  int32
+	BirthdayDay    int32
+	Country        string
+	Province       string
+	City           string
+	IsQQVip        bool
+	IsVip          bool
+	IsYearsVip     bool
+	VipLevel       int32
+	PrivilegeIcons map[string]any
+	Qid            string
+	LoginDays      int32
 }
 
 // StrangerInfo is one stranger's profile as the host reports it. Sex is already
 // normalised to OneBot's words: "male", "female", or "unknown".
 type StrangerInfo struct {
-	Nickname string
-	Sex      string
-	Age      int32
+	Nickname      string
+	Sex           string
+	Age           int32
+	UID           string
+	Qid           string
+	Remark        string
+	LongNick      string
+	Level         int32
+	QQLevel       int32
+	RegTime       int64
+	BirthdayYear  int32
+	BirthdayMonth int32
+	BirthdayDay   int32
+	IsQQVip       bool
+	IsVip         bool
+	IsYearsVip    bool
+	VipLevel      int32
 }
 
 // Group is one entry of the group list.
 type Group struct {
-	Code           int64
-	Name           string
-	MemberCount    int64
-	MaxMemberCount int64
-	Remark         string
+	Code             int64
+	Name             string
+	MemberCount      int64
+	MaxMemberCount   int64
+	Remark           string
+	CreateTime       int64
+	GroupLevel       int64
+	GroupMemo        string
+	GroupDescription string
+	GroupAllShut     int64
 }
 
 // GroupInfo is one group's profile as the host reports it. The curated fields

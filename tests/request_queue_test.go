@@ -14,13 +14,15 @@ import (
 // Deps, and overrides only the request-queue capabilities the actions call.
 type requestQueueFake struct {
 	actions.Deps
-	groupMsgs   []map[string]any
-	doubts      []map[string]any
-	groupStatus string
-	groupCount  int32
-	doubtCount  int32
-	calls       []doubtCall
-	err         error
+	groupMsgs    map[string]any
+	doubts       []map[string]any
+	groupStatus  string
+	groupCount   int32
+	groupID      int64
+	onlyPending  bool
+	doubtCount   int32
+	calls        []doubtCall
+	err          error
 }
 
 type doubtCall struct {
@@ -29,9 +31,11 @@ type doubtCall struct {
 	remark  string
 }
 
-func (f *requestQueueFake) GroupSystemMsg(_ context.Context, status string, count int32) ([]map[string]any, error) {
+func (f *requestQueueFake) GroupSystemMsg(_ context.Context, status string, count int32, groupID int64, onlyPending bool) (map[string]any, error) {
 	f.groupStatus = status
 	f.groupCount = count
+	f.groupID = groupID
+	f.onlyPending = onlyPending
 	return f.groupMsgs, f.err
 }
 
@@ -117,8 +121,11 @@ func TestRequestQueueWithoutCapability(t *testing.T) {
 
 func TestRequestQueueGetGroupSystemMsg(t *testing.T) {
 	f := &requestQueueFake{
-		groupMsgs: []map[string]any{
-			{"request_id": "1", "type": float64(7), "checked": false},
+		groupMsgs: map[string]any{
+			"invited_requests": []map[string]any{},
+			"join_requests": []map[string]any{
+				{"request_id": 1, "requester_uin": 10002},
+			},
 		},
 	}
 	r := actions.Build(f)
@@ -130,8 +137,8 @@ func TestRequestQueueGetGroupSystemMsg(t *testing.T) {
 	if f.groupStatus != "pending" || f.groupCount != 50 {
 		t.Fatalf("group args: status=%q count=%d", f.groupStatus, f.groupCount)
 	}
-	out, ok := res.Data.([]map[string]any)
-	if !ok || len(out) != 1 || out[0]["request_id"] != "1" {
+	out, ok := res.Data.(map[string]any)
+	if !ok || len(out["join_requests"].([]map[string]any)) != 1 {
 		t.Fatalf("group payload shape: %+v", res.Data)
 	}
 }

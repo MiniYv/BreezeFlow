@@ -93,6 +93,11 @@ func (l *qqLink) LeaveGroup(ctx context.Context, groupID int64, dismiss bool) er
 
 // HandleGroupRequest approves or rejects a pending group join request.
 func (l *qqLink) HandleGroupRequest(ctx context.Context, flag string, approve bool, reason string) error {
+	return l.HandleGroupRequestTyped(ctx, flag, "", "", approve, reason)
+}
+
+// HandleGroupRequestTyped forwards the OneBot request type/sub_type for validation.
+func (l *qqLink) HandleGroupRequestTyped(ctx context.Context, flag, reqType, subType string, approve bool, reason string) error {
 	if gid, _, _, ok := model.DecodeGroupFlag(flag); ok {
 		l.watchGroup(gid)
 	}
@@ -100,7 +105,7 @@ func (l *qqLink) HandleGroupRequest(ctx context.Context, flag string, approve bo
 	if err != nil {
 		return err
 	}
-	return svc.HandleGroupRequest(ctx, flag, approve, reason)
+	return svc.HandleGroupRequestTyped(ctx, flag, reqType, subType, approve, reason)
 }
 
 // UserNick answers get_stranger_info; a failure yields an empty nick rather

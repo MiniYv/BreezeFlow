@@ -81,20 +81,22 @@ type gfCall struct {
 	folder         string
 	folderID       string
 	parentID       string
+	parentDir      string
 	targetFolderID string
 	fileID         string
+	uploadFile     bool
 }
 
-func (f *gfFile) UploadGroupFile(_ context.Context, groupID int64, file, name, folder string) (string, error) {
-	f.calls = append(f.calls, gfCall{op: "upload_group", groupID: groupID, file: file, name: name, folder: folder})
+func (f *gfFile) UploadGroupFile(_ context.Context, groupID int64, file, name, folder string, uploadFile bool) (string, error) {
+	f.calls = append(f.calls, gfCall{op: "upload_group", groupID: groupID, file: file, name: name, folder: folder, uploadFile: uploadFile})
 	if f.err != nil {
 		return "", f.err
 	}
 	return f.fileID, nil
 }
 
-func (f *gfFile) UploadPrivateFile(_ context.Context, userID int64, file, name string) (string, error) {
-	f.calls = append(f.calls, gfCall{op: "upload_private", userID: userID, file: file, name: name})
+func (f *gfFile) UploadPrivateFile(_ context.Context, userID int64, file, name string, uploadFile bool) (string, error) {
+	f.calls = append(f.calls, gfCall{op: "upload_private", userID: userID, file: file, name: name, uploadFile: uploadFile})
 	if f.err != nil {
 		return "", f.err
 	}
@@ -125,8 +127,8 @@ func (f *gfFile) CreateGroupFolder(_ context.Context, groupID int64, name, paren
 	return f.folder, nil
 }
 
-func (f *gfFile) MoveGroupFile(_ context.Context, groupID int64, fileID, targetFolderID string) error {
-	f.calls = append(f.calls, gfCall{op: "move", groupID: groupID, fileID: fileID, targetFolderID: targetFolderID})
+func (f *gfFile) MoveGroupFile(_ context.Context, groupID int64, fileID, parentDirectory, targetDirectory string) error {
+	f.calls = append(f.calls, gfCall{op: "move", groupID: groupID, fileID: fileID, parentDir: parentDirectory, targetFolderID: targetDirectory})
 	return f.err
 }
 
@@ -151,7 +153,11 @@ func gfExec(t *testing.T, deps actions.Deps, action string, params map[string]an
 }
 
 func newGfCapable() (*gfCapable, *gfFile) {
-	f := &gfFile{fileID: "f-1", folder: model.GroupFolderInfo{FolderID: "dir-1", FolderName: "docs"}}
+	f := &gfFile{fileID: "f-1", folder: model.GroupFolderInfo{
+		FolderID: "dir-1", FolderName: "docs", FolderPath: "/docs",
+		CreateTime: 100, ModifyTime: 200, CreateUin: 10001, ModifyUin: 10002,
+		RetCode: 0, RetMsg: "success",
+	}}
 	return &gfCapable{gfFile: f}, f
 }
 
@@ -277,7 +283,9 @@ func TestCreateFolderParams(t *testing.T) {
 
 	res := gfExec(t, deps, "create_group_file_folder", map[string]any{"group_id": 30001, "name": "docs"})
 	require.Equal(t, "ok", res.Status)
-	require.Equal(t, "dir-1", res.Data.(model.GroupFolderInfo).FolderID)
+	data := res.Data.(map[string]any)
+	require.Equal(t, "dir-1", data["folder_id"])
+	require.Equal(t, "dir-1", data["groupItem"].(map[string]any)["folderInfo"].(map[string]any)["folderId"])
 	require.Equal(t, "create_folder", f.calls[0].op)
 	require.Equal(t, "/", f.calls[0].parentID)
 
@@ -291,19 +299,21 @@ func TestMoveGroupFileParams(t *testing.T) {
 	deps, f := newGfCapable()
 
 	res := gfExec(t, deps, "move_group_file", map[string]any{
-		"group_id": 30001, "file_id": "f-1", "target_folder_id": "dir-1",
+		"group_id": 30001, "file_id": "f-1", "parent_directory": "/", "target_directory": "dir-1",
 	})
 	require.Equal(t, "ok", res.Status)
 	require.Len(t, f.calls, 1)
 	c := f.calls[0]
 	require.Equal(t, "move", c.op)
 	require.Equal(t, "f-1", c.fileID)
+	require.Equal(t, "/", c.parentDir)
 	require.Equal(t, "dir-1", c.targetFolderID)
 
-	// target defaults to root.
+	// The old target_folder_id alone is no longer accepted.
 	f.calls = nil
-	gfExec(t, deps, "move_group_file", map[string]any{"group_id": 30001, "file_id": "f-1"})
-	require.Equal(t, "/", f.calls[0].targetFolderID)
+	res = gfExec(t, deps, "move_group_file", map[string]any{"group_id": 30001, "file_id": "f-1", "target_folder_id": "dir-1"})
+	require.Equal(t, model.RetBadRequest, res.Retcode)
+	require.Empty(t, f.calls)
 }
 
 func TestGroupFileHostErrorMapping(t *testing.T) {

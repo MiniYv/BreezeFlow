@@ -156,7 +156,9 @@ func audioToSilk(ctx context.Context, src string) (string, int64, error) {
 	if perr != nil {
 		return "", 0, perr
 	}
-	encoded, encErr := silklib.EncodePCM(pcmBytes, silklib.EncodeOptions{SampleRateHz: silkRate, TargetBitrateBps: silkBitrate})
+	// ComplexityLow: measured 13.3s -> 4.8s for 224s of audio; rate and bitrate unchanged.
+	opts := silklib.EncodeOptions{SampleRateHz: silkRate, TargetBitrateBps: silkBitrate, Complexity: silklib.ComplexityLow}
+	encoded, encErr := silklib.EncodePCM(pcmBytes, opts)
 	if encErr != nil {
 		return "", 0, fmt.Errorf("silk encode: %w", encErr)
 	}

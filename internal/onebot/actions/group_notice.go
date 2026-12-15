@@ -19,8 +19,8 @@ import (
 // it, mirroring how History returns projected objects.
 type groupNoticeDeps interface {
 	GroupShutList(ctx context.Context, groupID int64) ([]map[string]any, error)
-	GroupNotice(ctx context.Context, groupID int64) ([]map[string]any, error)
-	SendGroupNotice(ctx context.Context, groupID int64, content, image string) error
+	GroupNotice(ctx context.Context, groupID int64, count int32) ([]map[string]any, error)
+	SendGroupNotice(ctx context.Context, groupID int64, opt model.GroupNoticeOptions) (string, error)
 }
 
 func groupNoticeActions(deps Deps) []def {
@@ -55,6 +55,7 @@ func groupNoticeActions(deps Deps) []def {
 	getNotice := func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 		b := actionkit.New(p)
 		groupID, _ := b.Int("group_id", actionkit.Positive())
+		count := b.IntDefault("count", 20, actionkit.Positive(), actionkit.Max(100))
 		if !b.Has("group_id") {
 			b.Required("group_id")
 		}
@@ -65,7 +66,7 @@ func groupNoticeActions(deps Deps) []def {
 		if !ok {
 			return model.Fail(model.RetFailed, "当前消息源不支持获取群公告")
 		}
-		list, err := gn.GroupNotice(ctx, groupID)
+		list, err := gn.GroupNotice(ctx, groupID, int32(count))
 		if err != nil {
 			return hostFailure(err)
 		}
@@ -83,20 +84,61 @@ func groupNoticeActions(deps Deps) []def {
 		if !b.Has("content") {
 			b.Required("content")
 		}
+		var opt model.GroupNoticeOptions
+		opt.Content = content
+		opt.Image = strings.TrimSpace(image)
+		if v, ok := b.Int("pinned", actionkit.Min(0), actionkit.Max(1)); ok {
+			n := int(v)
+			opt.Pinned = &n
+		}
+		typeV, typeSet := b.Int("type")
+		if typeSet {
+			n := int(typeV)
+			opt.Type = &n
+		}
+		if b.Has("send_to_new_members") {
+			v := b.BoolDefault("send_to_new_members", false)
+			opt.SendToNewMembers = &v
+		}
+		if v, ok := b.Int("is_show_edit_card", actionkit.Min(0), actionkit.Max(1)); ok {
+			n := int(v)
+			opt.IsShowEditCard = &n
+		}
+		if v, ok := b.Int("tip_window_type", actionkit.Min(0), actionkit.Max(1)); ok {
+			n := int(v)
+			opt.TipWindowType = &n
+		}
+		if v, ok := b.Int("confirm_required", actionkit.Min(0), actionkit.Max(1)); ok {
+			n := int(v)
+			opt.ConfirmRequired = &n
+		}
 		if b.Failed() {
 			return model.Fail(model.RetBadRequest, "%s", b.Error())
 		}
 		if strings.TrimSpace(content) == "" {
 			return model.Fail(model.RetBadRequest, "content is required")
 		}
+		if typeSet && typeV != 1 && typeV != 20 {
+			return model.Fail(model.RetBadRequest, "type must be 1 or 20")
+		}
+		if opt.SendToNewMembers != nil && typeSet {
+			want := int64(1)
+			if *opt.SendToNewMembers {
+				want = 20
+			}
+			if typeV != want {
+				return model.Fail(model.RetBadRequest, "send_to_new_members conflicts with type")
+			}
+		}
 		gn, ok := deps.(groupNoticeDeps)
 		if !ok {
 			return model.Fail(model.RetFailed, "当前消息源不支持发送群公告")
 		}
-		if err := gn.SendGroupNotice(ctx, groupID, content, strings.TrimSpace(image)); err != nil {
+		noticeID, err := gn.SendGroupNotice(ctx, groupID, opt)
+		if err != nil {
 			return hostFailure(err)
 		}
-		return model.OK(nil)
+		return model.OK(map[string]any{"notice_id": noticeID})
 	}
 
 	return []def{
@@ -115,8 +157,9 @@ func groupNoticeActions(deps Deps) []def {
 				Name: "_get_group_notice", Category: "群公告", Summary: "获取群公告",
 				Params: []ParamDoc{
 					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
+					{Name: "count", Type: "integer", Desc: "条数，默认 20，上限 100"},
 				},
-				Returns: "array of { sender_id, publish_time, message }",
+				Returns: "array of { notice_id, sender_id, publish_time, message{text,image,images[{id,url,width,height}]}, settings, read_num, type, pinned, send_to_new_members }",
 			},
 			run: getNotice,
 		},
@@ -127,8 +170,14 @@ func groupNoticeActions(deps Deps) []def {
 					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
 					{Name: "content", Type: "string", Required: true, Desc: "公告内容"},
 					{Name: "image", Type: "string", Desc: "公告图片（本地路径或 URL），可选"},
+					{Name: "pinned", Type: "integer", Desc: "是否置顶：1=置顶，0=不置顶"},
+					{Name: "type", Type: "integer", Desc: "发布类型：1=普通公告，20=新成员公告"},
+					{Name: "send_to_new_members", Type: "boolean", Desc: "是否发送给新成员（等价 type=20）"},
+					{Name: "is_show_edit_card", Type: "integer", Desc: "是否引导修改群名片：1=是，0=否"},
+					{Name: "tip_window_type", Type: "integer", Desc: "弹窗展示：0=开启弹窗，1=关闭弹窗"},
+					{Name: "confirm_required", Type: "integer", Desc: "是否需要成员确认：1=是，0=否"},
 				},
-				Returns: "null",
+				Returns: "{ notice_id }",
 			},
 			run: sendNotice,
 		},

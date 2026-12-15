@@ -30,6 +30,8 @@ var (
 // fastActions are lock-free: each touches only its own refs and sync.Maps.
 var fastActions = map[string]bool{
 	"recentMsgs":       true,
+	"msgsBySeq":        true,
+	"privateFileUrl":   true,
 	"mediaPath":        true,
 	"fetchMultiMsgRaw": true,
 	"messageById":      true,
@@ -41,6 +43,11 @@ var fastActions = map[string]bool{
 	"uidFromGroups":    true,
 	"uidFromDetail":    true,
 	"uinFromUid":       true,
+	// groupMemberFast touches only gcache (sync.Map) and stateless napi
+	// primitives (getMemberInfoCache + __goqPickMember). It must bypass groupMu
+	// so AstrBot's per-@ get_group_member_info never waits behind the slow
+	// groupMembers full-list lane.
+	"groupMemberFast": true,
 }
 
 // mutationActions change QQ state and must not overlap.
@@ -80,6 +87,8 @@ var mutationActions = map[string]bool{
 	"groupFileCreateFolder":      true,
 	"groupFileMove":              true,
 	"groupFileInvalidate":        true,
+	"groupFileUploadInit":        true,
+	"privateFileUploadInit":      true,
 	"avsdkListen":                true,
 	"avsdkUnlisten":              true,
 	"bfAvCallStart":              true,
@@ -116,6 +125,8 @@ var groupActions = map[string]bool{
 	"groupFileMove":         true,
 	"groupFileUrl":          true,
 	"groupFileInvalidate":   true,
+	"groupFileUploadInit":   true,
+	"privateFileUploadInit": true,
 }
 
 var friendActions = map[string]bool{

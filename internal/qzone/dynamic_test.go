@@ -2,6 +2,7 @@ package qzone
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -51,6 +52,48 @@ func TestDynamicClientRefreshesAndCachesCredentials(t *testing.T) {
 	}
 	if cred.calls != 0 {
 		t.Fatalf("credential fetches=%d", cred.calls)
+	}
+}
+
+func TestFetchJumpSKeyReadsSKeyWithoutFollowingRedirect(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.URL.Path != "/jump" {
+			http.NotFound(w, r)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "skey", Value: "testskey", Path: "/"})
+		w.Header().Set("Location", "/after")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+	old := ptloginBase
+	ptloginBase = server.URL
+	defer func() { ptloginBase = old }()
+	skey, err := fetchJumpSKey(context.Background(), server.Client(), "42", "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skey != "testskey" {
+		t.Fatalf("skey=%q", skey)
+	}
+	if hits != 1 {
+		t.Fatalf("jump followed redirect, hits=%d", hits)
+	}
+}
+
+func TestFetchJumpSKeyNotFoundMarksExpired(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte("not found"))
+	}))
+	defer server.Close()
+	old := ptloginBase
+	ptloginBase = server.URL
+	defer func() { ptloginBase = old }()
+	if _, err := fetchJumpSKey(context.Background(), server.Client(), "42", "oldkey"); !errors.Is(err, errJumpKeyExpired) {
+		t.Fatalf("err=%v", err)
 	}
 }
 
