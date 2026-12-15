@@ -26,6 +26,7 @@ export default {
     kinds: {
       http: "HTTP 服务端",
       "ws-server": "WebSocket 服务端",
+      milky: "Milky 1.0 服务端 (HTTP / WS / SSE)",
       "ws-client": "WebSocket 客户端",
       "http-client": "HTTP 上报客户端",
     },
