@@ -441,7 +441,7 @@ func (s *Service) ResolveUID(uin string) (string, error) {
 		if err != nil {
 			continue // this route cannot answer; the next one may
 		}
-		if uid == "" || strings.HasPrefix(uid, "*") || !strings.HasPrefix(uid, "u_") {
+		if uid == "" || strings.Contains(uid, "*") || !strings.HasPrefix(uid, "u_") {
 			continue
 		}
 		s.storeUID(uin, uid)

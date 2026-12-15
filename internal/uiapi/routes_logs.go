@@ -25,12 +25,13 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	level := r.URL.Query().Get("level")
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported", "")
 		return
 	}
-	ch, cancel, err := s.host.SubscribeLogs(id)
+	ch, cancel, err := s.host.SubscribeLogs(id, level)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error(), id)
 		return
@@ -43,7 +44,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	enc := json.NewEncoder(w)
-	history, _ := s.host.Logs(id, "", 0, 50)
+	history, _ := s.host.Logs(id, level, 0, 50)
 	for _, e := range history {
 		writeSSE(w, enc, e)
 	}

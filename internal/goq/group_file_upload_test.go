@@ -28,11 +28,13 @@ func TestGroupFileUploadInitRequestShape(t *testing.T) {
 		t.Fatalf("fileMd5 = %x, want %x", got, md5Raw)
 	}
 	env := pbDecode(buildOidbRequestEnvelope(0x6d6, 0, body, true))
-	if env[1] != uint64(0x6d6) || env[2] != uint64(0) || env[12] != uint64(1) {
-		t.Fatalf("group upload envelope = %#v", env)
+	if env[1] != uint64(0x6d6) || env[12] != uint64(1) {
+		t.Fatalf("group upload envelope header = %#v", env)
 	}
-	b, _ := env[4].([]byte)
-	if string(b) != string(body) {
+	if _, hasSub := env[2]; hasSub {
+		t.Fatalf("zero subCommand must be omitted from the envelope")
+	}
+	if b, _ := env[4].([]byte); string(b) != string(body) {
 		t.Fatalf("envelope body mismatch")
 	}
 }
@@ -75,6 +77,54 @@ func TestOidbCmdNameUppercase(t *testing.T) {
 	}
 	if got := oidbCmdName(0xe37, 1700); got != "OidbSvcTrpcTcp.0xE37_1700" {
 		t.Fatalf("private cmd = %q", got)
+	}
+	if got := oidbCmdNameLower(0x6d6, 0); got != "OidbSvcTrpcTcp.0x6d6_0" {
+		t.Fatalf("lower group cmd = %q", got)
+	}
+	if got := oidbCmdNameLower(0xe37, 1700); got != "OidbSvcTrpcTcp.0xe37_1700" {
+		t.Fatalf("lower private cmd = %q", got)
+	}
+	if got := oidbWebCmdName(0x6d6, 0); got != "MQUpdateSvc_com_qq_ti.web.OidbSvc.0x6d6_0" {
+		t.Fatalf("web group cmd = %q", got)
+	}
+	if got := oidbWebCmdName(0xdef, 1); got != "MQUpdateSvc_com_qq_ti.web.OidbSvc.0xdef_1" {
+		t.Fatalf("web login-days cmd = %q", got)
+	}
+}
+
+func TestOidbPackagingErrorDetection(t *testing.T) {
+	for _, s := range []string{
+		"sso OidbSvcTrpcTcp.0x6D6_0 result=145 [oidb] invalid pkg and decode req failed",
+		"sso OidbSvcTrpcTcp.0x6d6_2 result=236 [oidb] cmd not found",
+	} {
+		if !isOidbPackagingError(s) {
+			t.Fatalf("must be treated as packaging error: %s", s)
+		}
+	}
+	if isOidbPackagingError("sso OidbSvcTrpcTcp.0x6D6_0 result=0 ok") {
+		t.Fatalf("business success must not be retried")
+	}
+}
+
+func TestOidbResultKind(t *testing.T) {
+	if got := oidbResultKind(145); got != "decode-reject" {
+		t.Fatalf("result 145 kind = %q, want decode-reject", got)
+	}
+	if got := oidbResultKind(0); got != "handler-reject" {
+		t.Fatalf("result 0 kind = %q, want handler-reject", got)
+	}
+	if got := oidbResultKind(236); got != "handler-reject" {
+		t.Fatalf("result 236 kind = %q, want handler-reject", got)
+	}
+}
+
+func TestResolveOidbCmdNameNilNapiFallsBack(t *testing.T) {
+	a := &groupAtom{}
+	if got := a.resolveOidbCmdName(0x6d6, 0); got != "OidbSvcTrpcTcp.0x6d6_0" {
+		t.Fatalf("nil-napi resolve = %q, want lowercase fallback", got)
+	}
+	if got := a.resolveOidbCmdName(0xe37, 1700); got != "OidbSvcTrpcTcp.0xe37_1700" {
+		t.Fatalf("nil-napi resolve = %q, want lowercase fallback", got)
 	}
 }
 

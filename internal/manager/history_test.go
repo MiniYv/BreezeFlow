@@ -24,8 +24,8 @@ func rawRows(t *testing.T, rows ...string) []json.RawMessage {
 func TestHistoryEventsKeepsOnlyRealMessages(t *testing.T) {
 	now := time.Now().Unix()
 	rows := rawRows(t,
-		fmt.Sprintf(`{"msgId":"m1","msgSeq":"10","msgTime":"%d","chatType":2,"peerUid":"304563880","peerName":"G","senderUid":"u_a","senderUin":"1000000003","sendNickName":"A","elements":[{"elementType":1,"textElement":{"content":"hello"}}]}`, now),
-		fmt.Sprintf(`{"msgId":"m2","msgSeq":"11","msgTime":"%d","chatType":2,"peerUid":"304563880","elements":[{"elementType":8,"grayTipElement":{"groupElement":{"type":5,"groupName":"Renamed","memberUid":"u_a"}}}]}`, now),
+		fmt.Sprintf(`{"msgId":"m1","msgSeq":"10","msgTime":"%d","chatType":2,"peerUid":"30001","peerName":"G","senderUid":"u_a","senderUin":"10002","sendNickName":"A","elements":[{"elementType":1,"textElement":{"content":"hello"}}]}`, now),
+		fmt.Sprintf(`{"msgId":"m2","msgSeq":"11","msgTime":"%d","chatType":2,"peerUid":"30001","elements":[{"elementType":8,"grayTipElement":{"groupElement":{"type":5,"groupName":"Renamed","memberUid":"u_a"}}}]}`, now),
 	)
 	l := &qqLink{}
 	events := l.historyEvents(rows, 2, nil, 0)
@@ -51,7 +51,7 @@ func TestHistoryDedupesSameSeqDifferentServerID(t *testing.T) {
 
 func TestHistoryEventsMarkdownReplacesEllipsisPlaceholder(t *testing.T) {
 	now := time.Now().Unix()
-	rows := rawRows(t, fmt.Sprintf(`{"msgId":"m3","msgSeq":"12","msgTime":"%d","chatType":1,"peerUid":"u_peer","peerUin":"1000000003","senderUid":"u_peer","senderUin":"1000000003","sendNickName":"Cimiro","elements":[{"elementType":1,"textElement":{"content":"…"}},{"elementType":14,"markdownElement":{"content":"**full** reply","mdSummary":"full reply"}}]}`, now))
+	rows := rawRows(t, fmt.Sprintf(`{"msgId":"m3","msgSeq":"12","msgTime":"%d","chatType":1,"peerUid":"u_peer","peerUin":"10002","senderUid":"u_peer","senderUin":"10002","sendNickName":"Cimiro","elements":[{"elementType":1,"textElement":{"content":"…"}},{"elementType":14,"markdownElement":{"content":"**full** reply","mdSummary":"full reply"}}]}`, now))
 	l := &qqLink{}
 	events := l.historyEvents(rows, 1, nil, 0)
 	if len(events) != 1 {

@@ -151,7 +151,7 @@ type Host interface {
 	DeleteServer(instanceID, serverID string) error
 
 	Logs(instanceID, level string, after int64, limit int) ([]LogEntry, error)
-	SubscribeLogs(instanceID string) (<-chan LogEntry, func(), error)
+	SubscribeLogs(instanceID, level string) (<-chan LogEntry, func(), error)
 
 	Action(instanceID string, raw []byte) (map[string]any, error)
 	ActionNames(instanceID string) ([]string, error)

@@ -44,7 +44,7 @@ func TestAllKindsProjected(t *testing.T) {
 		model.KindMeta: "meta_event needs a lifecycle phase",
 	}
 
-	p := convert.New(100000009, "array", true)
+	p := convert.New(10001, "array", true)
 	for _, k := range allKinds {
 		out, err := p.Event(model.Event{Kind: k})
 		if err != nil {
@@ -221,7 +221,7 @@ var projectedKinds = []model.Kind{
 func TestAVSDKCallEventsProjected(t *testing.T) {
 	// The outbound call plane (CallManager fire -> EmitCallState) emits
 	// KindBFCallState, and the projector turns it into a notice.
-	p := convert.New(100000009, "array", true)
+	p := convert.New(10001, "array", true)
 	out, err := p.Event(model.Event{
 		Kind:      model.KindBFCallState,
 		CallID:    "c1",

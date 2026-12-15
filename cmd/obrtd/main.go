@@ -12,7 +12,7 @@ import (
 	"obrt/internal/boot"
 )
 
-var version = "0.3.25"
+var version = "0.4.0"
 
 func main() {
 	opts, err := parseFlags(os.Args[1:])

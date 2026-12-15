@@ -18,6 +18,14 @@ func afBridge(t *testing.T, routes map[string]any) (*Service, *[]afCall, *sync.M
 		hostProfileCache.Delete(k)
 		return true
 	})
+	loginDaysCache.Range(func(k, _ any) bool {
+		loginDaysCache.Delete(k)
+		return true
+	})
+	groupDetailCache.Range(func(k, _ any) bool {
+		groupDetailCache.Delete(k)
+		return true
+	})
 	var mu sync.Mutex
 	var calls []afCall
 	svc := startFakeBridge(t, func(action string, params []json.RawMessage) any {
@@ -44,6 +52,28 @@ func afCallParams(calls *[]afCall, mu *sync.Mutex, action string) [][]json.RawMe
 	return out
 }
 
+func afProfileValue(uid, uin string) map[string]any {
+	return map[string]any{
+		"uid": uid, "uin": uin,
+		"coreInfo": map[string]any{"uid": uid, "uin": uin, "nick": "bob", "remark": "rm"},
+		"baseInfo": map[string]any{
+			"qid": "q1", "longNick": "ln",
+			"birthday_year": 2001, "birthday_month": 2, "birthday_day": 3,
+			"age": 24, "sex": 1, "eMail": "a@b", "phoneNum": "1", "categoryId": 0,
+		},
+		"vasInfo": map[string]any{
+			"vipFlag": true, "yearVipFlag": true, "svipFlag": true, "vipLevel": 5,
+			"privilegeIcon": map[string]any{"jump_url": "j", "open": []any{}, "closed": []any{}},
+		},
+		"commonExt": map[string]any{
+			"country": "CN", "province": "ZJ", "city": "HZ", "regTime": 123,
+			"qqLevel": map[string]any{"crownNum": 1},
+		},
+		"qqLevel":   map[string]any{"crownNum": 2},
+		"loginDays": 12,
+	}
+}
+
 func TestFriendOptionsDecodesNativeProfile(t *testing.T) {
 	svc, calls, mu := afBridge(t, map[string]any{
 		"buddyList": map[string]any{
@@ -53,28 +83,10 @@ func TestFriendOptionsDecodesNativeProfile(t *testing.T) {
 				{"id": 1, "name": "grp", "uids": []string{"u_b"}},
 			},
 		},
-		"coreInfo": []map[string]any{{
-			"key": "u_b",
-			"value": map[string]any{
-				"uid": "u_b", "uin": "10002",
-				"coreInfo": map[string]any{"nick": "bob", "remark": "rm"},
-				"baseInfo": map[string]any{
-					"qid": "q1", "longNick": "ln",
-					"birthday_year": 2001, "birthday_month": 2, "birthday_day": 3,
-					"age": 24, "sex": 1, "eMail": "a@b", "phoneNum": "1", "categoryId": 1,
-				},
-				"vasInfo": map[string]any{
-					"vipFlag": true, "yearVipFlag": true, "svipFlag": true, "vipLevel": 5,
-					"privilegeIcon": map[string]any{"jump_url": "j", "open": []any{}, "closed": []any{}},
-				},
-				"commonExt": map[string]any{
-					"country": "CN", "province": "ZJ", "city": "HZ", "regTime": 123,
-					"qqLevel": map[string]any{"crownNum": 1},
-				},
-				"qqLevel":   map[string]any{"crownNum": 2},
-				"loginDays": 12,
-			},
-		}},
+		"profileDetails": []map[string]any{
+			{"key": "u_b", "value": afProfileValue("u_b", "10002")},
+		},
+		"loginDays": map[string]any{"10002": 77},
 	})
 
 	list, err := svc.FriendsOptions(context.Background(), false, true)
@@ -109,12 +121,20 @@ func TestFriendOptionsDecodesNativeProfile(t *testing.T) {
 	if f.PrivilegeIcons["jump_url"] != "j" {
 		t.Fatalf("privilege icons: %+v", f.PrivilegeIcons)
 	}
-	if f.LoginDays != 12 {
-		t.Fatalf("login days=%d", f.LoginDays)
+	if f.LoginDays != 77 {
+		t.Fatalf("login days=%d want 77", f.LoginDays)
 	}
 	args := afCallParams(calls, mu, "buddyList")
 	if len(args) != 1 || !boolArg(t, args[0][0]) {
 		t.Fatalf("buddyList no_cache arg: %s", rawJSON(args[0]))
+	}
+	pd := afCallParams(calls, mu, "profileDetails")
+	if len(pd) != 1 {
+		t.Fatalf("profileDetails calls=%d", len(pd))
+	}
+	var src int
+	if err := json.Unmarshal(pd[0][1], &src); err != nil || src != 1 {
+		t.Fatalf("profileDetails source=%s err=%v", pd[0][1], err)
 	}
 }
 
@@ -126,14 +146,10 @@ func TestFriendsWithCategoryAddsCamelFields(t *testing.T) {
 				{"id": 1, "name": "默认分组", "count": 2, "uids": []string{"u_b"}},
 			},
 		},
-		"coreInfo": []map[string]any{{
-			"key": "u_b",
-			"value": map[string]any{
-				"uid": "u_b", "uin": "10002",
-				"coreInfo": map[string]any{"nick": "bob", "remark": "friend"},
-				"baseInfo": map[string]any{"qid": "q1", "sex": 2, "age": 20},
-			},
-		}},
+		"profileDetails": []map[string]any{
+			{"key": "u_b", "value": afProfileValue("u_b", "10002")},
+		},
+		"loginDays": map[string]any{"10002": 55},
 	})
 
 	got, err := svc.FriendsWithCategory(context.Background())
@@ -151,8 +167,10 @@ func TestFriendsWithCategoryAddsCamelFields(t *testing.T) {
 	if !ok || len(buddies) != 1 {
 		t.Fatalf("buddyList: %#v", cat["buddyList"])
 	}
-	if buddies[0]["user_id"] != int64(10002) || buddies[0]["qid"] != "q1" || buddies[0]["sex"] != "female" {
-		t.Fatalf("buddy profile: %#v", buddies[0])
+	b := buddies[0]
+	if b["user_id"] != int64(10002) || b["qid"] != "q1" || b["sex"] != "male" ||
+		b["level"] != int32(64) || b["country"] != "CN" || b["login_days"] != int32(55) {
+		t.Fatalf("buddy profile: %#v", b)
 	}
 }
 
@@ -167,6 +185,15 @@ func TestGroupMemberDecodesNativeExtras(t *testing.T) {
 				"specialTitle": "t", "country": "CN", "province": "P", "city": "C",
 			}},
 		},
+		"profileDetails": []map[string]any{
+			{"key": "u_b", "value": map[string]any{
+				"uid": "u_b", "uin": "10002",
+				"commonExt": map[string]any{
+					"country": "CN", "province": "P", "city": "C", "regTime": 1500000000,
+					"qqLevel": map[string]any{"crownNum": 1, "sunNum": 2},
+				},
+			}},
+		},
 	})
 	list, err := svc.GroupMembers(context.Background(), 30001, false)
 	if err != nil {
@@ -176,19 +203,24 @@ func TestGroupMemberDecodesNativeExtras(t *testing.T) {
 		t.Fatalf("members=%d", len(list))
 	}
 	m := list[0]
-	if !m.IsRobot || m.ShutUp != 99 || m.QQLevel != 42 || m.Qage != 7 {
+	if !m.IsRobot || m.ShutUp != 99 || m.QQLevel != 96 || m.Qage == 0 {
 		t.Fatalf("member extras: %+v", m)
 	}
 }
 
 func TestGroupListDecodesNativeExtras(t *testing.T) {
-	svc, _, _ := afBridge(t, map[string]any{
+	svc, calls, mu := afBridge(t, map[string]any{
 		"groupList": map[string]any{
 			"groups": []map[string]any{{
 				"groupCode": "30001", "groupName": "g", "memberCount": 5, "maxMember": 200,
-				"remarkName": "r", "createTime": "1700000000", "groupShutupExpireTime": "123",
-				"groupMemo": "memo", "richFingerMemo": "desc", "groupGrade": 4,
+				"remarkName": "r",
 			}},
+		},
+		"groupDetails": map[string]any{
+			"30001": map[string]any{
+				"groupCreateTime": 1700000000, "groupGrade": 4,
+				"groupMemo": "memo", "richFingerMemo": "desc", "shutUpAllTimestamp": 123,
+			},
 		},
 	})
 	list, err := svc.Groups(context.Background(), false)
@@ -203,23 +235,41 @@ func TestGroupListDecodesNativeExtras(t *testing.T) {
 		g.GroupDescription != "desc" || g.GroupAllShut != -1 {
 		t.Fatalf("group extras: %+v", g)
 	}
+	if got := afCallParams(calls, mu, "groupDetails"); len(got) != 1 {
+		t.Fatalf("groupDetails calls=%d", len(got))
+	}
 }
 
 func TestStrangerProfileDecodesNativeExtras(t *testing.T) {
 	svc, _, _ := afBridge(t, map[string]any{
 		"strangerProfile": map[string]any{
-			"uid": "u_x", "uin": "10003", "nick": "alice", "sex": 2, "age": 23,
-			"qid": "q", "remark": "r", "long_nick": "ln", "qq_level": 42,
+			"uid": "u_***********_1000000003", "uin": "10003", "nick": "alice", "sex": 2, "age": 23,
+			"qid": "q", "remark": "r", "long_nick": "ln", "qq_level": 0,
 			"reg_time": 1500000000, "birthday_year": 2000, "birthday_month": 2,
-			"birthday_day": 3, "is_qq_vip": true, "is_vip": true, "is_years_vip": true,
-			"vip_level": 6, "country": "CN", "province": "P", "city": "C",
+			"birthday_day": 3, "is_qq_vip": false, "is_vip": false, "is_years_vip": false,
+			"vip_level": 0, "country": "CN", "province": "P", "city": "C",
+		},
+		"uidFromConverter": "u_real",
+		"profileDetails": []map[string]any{
+			{"key": "u_real", "value": map[string]any{
+				"uid": "u_real", "uin": "10003",
+				"coreInfo": map[string]any{"nick": "alice", "remark": "r"},
+				"baseInfo": map[string]any{"qid": "q", "longNick": "ln"},
+				"vasInfo": map[string]any{
+					"vipFlag": true, "svipFlag": true, "yearVipFlag": true, "vipLevel": 6,
+				},
+				"commonExt": map[string]any{
+					"country": "CN", "province": "P", "city": "C", "regTime": 1500000000,
+					"qqLevel": map[string]any{"crownNum": 1, "sunNum": 2},
+				},
+			}},
 		},
 	})
 	p, err := svc.StrangerProfile(context.Background(), 10003)
 	if err != nil {
 		t.Fatalf("StrangerProfile: %v", err)
 	}
-	if p.UID != "u_x" || p.Qid != "q" || p.LongNick != "ln" || p.QQLevel != 42 || p.RegTime != 1500000000 {
+	if p.UID != "u_real" || p.Qid != "q" || p.LongNick != "ln" || p.QQLevel != 96 || p.RegTime != 1500000000 {
 		t.Fatalf("stranger extras: %+v", p)
 	}
 	if p.BirthdayYear != 2000 || p.BirthdayMonth != 2 || p.BirthdayDay != 3 ||

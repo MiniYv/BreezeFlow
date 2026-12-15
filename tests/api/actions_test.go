@@ -18,8 +18,8 @@ func TestBfApiTypeKnown(t *testing.T) {
 	}{
 		{"standard", "send_group_msg", "onebot"},
 		{"extension", "inject_message", "bf"},
-		{"ecosystem", "get_group_msg_history", "onebot"},
-		{"ecosystem-file", "get_group_file_url", "onebot"},
+		{"ecosystem", "get_group_msg_history", "bf"},
+		{"ecosystem-file", "get_group_file_url", "bf"},
 		{"another-standard", "get_login_info", "onebot"},
 	}
 	for _, tc := range cases {

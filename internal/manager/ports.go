@@ -756,7 +756,7 @@ func (l *qqLink) SendForward(ctx context.Context, req model.ForwardRequest) (mod
 		if svc == nil {
 			return model.SendResult{}, fmt.Errorf("qq link: pipe not attached")
 		}
-		card, err := svc.SendCustomForward(ctx, qq.Peer{ChatType: chat, PeerUID: peer}, stagedNodes, selfUIN)
+		card, err := svc.SendCustomForwardPreview(ctx, qq.Peer{ChatType: chat, PeerUID: peer}, stagedNodes, selfUIN, forwardPreviewOf(req.Preview))
 		if err != nil {
 			return model.SendResult{}, err
 		}
@@ -808,11 +808,16 @@ func (l *qqLink) SendForward(ctx context.Context, req model.ForwardRequest) (mod
 		names = append(names, name)
 		metas = append(metas, node.SourceMeta)
 	}
-	card, err := svc.ForwardExisting(ctx, qq.Peer{ChatType: chat, PeerUID: peer}, qq.Peer{ChatType: sourceChat, PeerUID: sourcePeer}, ids, names, metas, selfUIN)
+	card, err := svc.ForwardExistingPreview(ctx, qq.Peer{ChatType: chat, PeerUID: peer}, qq.Peer{ChatType: sourceChat, PeerUID: sourcePeer}, ids, names, metas, selfUIN, forwardPreviewOf(req.Preview))
 	if err != nil {
 		return model.SendResult{}, err
 	}
 	return forwardSendResult(card, req.GroupID, req.PeerID), nil
+}
+
+// forwardPreviewOf carries the action-layer preview override into the qq host.
+func forwardPreviewOf(p model.ForwardPreview) qq.ForwardPreview {
+	return qq.ForwardPreview{Source: p.Source, Summary: p.Summary, Prompt: p.Prompt, News: p.News}
 }
 
 func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {

@@ -208,7 +208,10 @@ func TestGroupFileUnsupportedWithoutCapability(t *testing.T) {
 	for _, name := range []string{
 		"upload_group_file", "get_group_root_files", "move_group_file",
 	} {
-		res := gfExec(t, gfDeps{}, name, map[string]any{"group_id": 30001, "file": "a.bin", "file_id": "f", "folder_id": "/", "name": "x"})
+		res := gfExec(t, gfDeps{}, name, map[string]any{
+			"group_id": 30001, "file": "a.bin", "file_id": "f", "folder_id": "/",
+			"name": "x", "parent_directory": "/", "target_directory": "/",
+		})
 		require.Equal(t, model.RetFailed, res.Retcode, "%s must answer unsupported: %+v", name, res)
 	}
 }
@@ -228,6 +231,7 @@ func TestUploadGroupFileParams(t *testing.T) {
 	require.Equal(t, "/tmp/a.bin", c.file)
 	require.Equal(t, "a.bin", c.name)
 	require.Equal(t, "dir-1", c.folder)
+	require.True(t, c.uploadFile, "upload_file defaults to true")
 
 	// folder defaults to root; folder_id is accepted as an alias.
 	f.calls = nil
@@ -238,6 +242,13 @@ func TestUploadGroupFileParams(t *testing.T) {
 	f.calls = nil
 	gfExec(t, deps, "upload_group_file", map[string]any{"group_id": 30001, "file": "a.bin", "folder_id": "dir-2"})
 	require.Equal(t, "dir-2", f.calls[0].folder)
+
+	// upload_file=false is forwarded to the host for register-only upload.
+	f.calls = nil
+	res = gfExec(t, deps, "upload_group_file", map[string]any{"group_id": 30001, "file": "a.bin", "upload_file": false})
+	require.Equal(t, "ok", res.Status, "wording=%s", res.Wording)
+	require.Len(t, f.calls, 1)
+	require.False(t, f.calls[0].uploadFile)
 }
 
 func TestUploadPrivateFileParams(t *testing.T) {
@@ -254,6 +265,15 @@ func TestUploadPrivateFileParams(t *testing.T) {
 	require.Equal(t, int64(10002), c.userID)
 	require.Equal(t, "/tmp/a.bin", c.file)
 	require.Equal(t, "a.bin", c.name)
+	require.True(t, c.uploadFile, "upload_file defaults to true")
+
+	f.calls = nil
+	res = gfExec(t, deps, "upload_private_file", map[string]any{
+		"user_id": 10002, "file": "/tmp/a.bin", "name": "a.bin", "upload_file": false,
+	})
+	require.Equal(t, "ok", res.Status, "wording=%s", res.Wording)
+	require.Len(t, f.calls, 1)
+	require.False(t, f.calls[0].uploadFile)
 }
 
 func TestGroupFileListingShape(t *testing.T) {

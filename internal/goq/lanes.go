@@ -48,6 +48,10 @@ var fastActions = map[string]bool{
 	// so AstrBot's per-@ get_group_member_info never waits behind the slow
 	// groupMembers full-list lane.
 	"groupMemberFast": true,
+	// profileDetails and loginDays only read native services and keep no shared
+	// state, so concurrent batches can overlap instead of serializing.
+	"profileDetails": true,
+	"loginDays":      true,
 }
 
 // mutationActions change QQ state and must not overlap.
@@ -56,6 +60,8 @@ var mutationActions = map[string]bool{
 	"recallMsg":                  true,
 	"multiForwardMsgWithComment": true,
 	"multiForwardMsg":            true,
+	"buildMultiForwardMsg":       true,
+	"uploadLongMsg":              true,
 	"sendPoke":                   true,
 	"pttText":                    true,
 	"sendNudge":                  true,
@@ -108,6 +114,7 @@ var groupActions = map[string]bool{
 	"groupMembers":         true,
 	"groupMemberInfo":      true,
 	"groupDetailInfo":      true,
+	"groupDetails":         true,
 	"groupRemainAtTimes":   true,
 	"groupBulletinList":    true,
 	"publishGroupBulletin": true,

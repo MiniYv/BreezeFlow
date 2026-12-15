@@ -175,13 +175,20 @@ func fillForwardMediaURLs(value any, deps Deps, depth int) {
 }
 
 func forwardAction(name string, group bool, deps Deps) def {
-	params := []ParamDoc{{Name: "messages", Type: "array", Required: true, Desc: "OneBot forward node array"}}
+	params := []ParamDoc{
+		{Name: "messages", Type: "array", Required: true, Desc: "OneBot forward node array"},
+		{Name: "message_type", Type: "string", Desc: "target type; must match this action"},
+		{Name: "source", Type: "string", Desc: "forward card source label"},
+		{Name: "summary", Type: "string", Desc: "forward card summary line"},
+		{Name: "prompt", Type: "string", Desc: "forward card prompt text"},
+		{Name: "news", Type: "array", Desc: "forward card news lines (string or {text})"},
+	}
 	if group {
 		params = append([]ParamDoc{{Name: "group_id", Type: "integer", Required: true, Desc: "群号"}}, params...)
 	} else {
 		params = append([]ParamDoc{{Name: "user_id", Type: "integer", Required: true, Desc: "目标 QQ 号"}}, params...)
 	}
-	return def{doc: Doc{Name: name, Category: "消息", Summary: "发送合并转发消息", Params: params, Returns: "{ message_id }"}, run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
+	return def{doc: Doc{Name: name, Category: "消息", Summary: "发送合并转发消息", Params: params, Returns: "{ message_id, res_id, forward_id }"}, run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 		b := actionkit.New(p)
 		var req model.ForwardRequest
 		if group {
@@ -189,20 +196,75 @@ func forwardAction(name string, group bool, deps Deps) def {
 		} else {
 			req.PeerID, _ = b.Int("user_id", actionkit.Positive())
 		}
-		nodes, err := parseForwardNodes(p["messages"])
+		messageType, _ := b.Str("message_type")
+		req.Preview.Source, _ = b.Str("source")
+		req.Preview.Summary, _ = b.Str("summary")
+		req.Preview.Prompt, _ = b.Str("prompt")
+		if b.Failed() {
+			return model.Fail(model.RetBadRequest, "%s", b.Error())
+		}
+		if messageType != "" {
+			want := "private"
+			if group {
+				want = "group"
+			}
+			if strings.TrimSpace(messageType) != want {
+				return model.Fail(model.RetBadRequest, "message_type: must be %q for %s", want, name)
+			}
+		}
+		news, err := forwardNews(p["news"])
+		if err != nil {
+			return model.Fail(model.RetBadRequest, "news: %v", err)
+		}
+		req.Preview.News = news
+		rawMessages, ok := p["messages"]
+		if !ok || len(rawMessages) == 0 || strings.TrimSpace(string(rawMessages)) == "null" {
+			if alias, ok := p["message"]; ok {
+				rawMessages = alias
+			}
+		}
+		nodes, err := parseForwardNodes(rawMessages)
 		if err != nil {
 			return model.Fail(model.RetBadRequest, "messages: %v", err)
 		}
 		req.Nodes = nodes
-		if b.Failed() {
-			return model.Fail(model.RetBadRequest, "%s", b.Error())
-		}
 		res, err := deps.SendForward(ctx, req)
 		if err != nil {
 			return hostFailure(err)
 		}
-		return model.OK(map[string]any{"message_id": res.MessageID})
+		return model.OK(map[string]any{
+			"message_id": res.MessageID,
+			"res_id":     res.ForwardResid,
+			"forward_id": res.ForwardResid,
+		})
 	}}
+}
+
+// forwardNews accepts plain strings or {text} objects, keeping only the text.
+func forwardNews(raw json.RawMessage) ([]string, error) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("must be an array")
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		var text string
+		if err := json.Unmarshal(item, &text); err == nil {
+			out = append(out, text)
+			continue
+		}
+		var obj struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(item, &obj); err != nil {
+			return nil, fmt.Errorf("entries must be strings or {text}")
+		}
+		out = append(out, obj.Text)
+	}
+	return out, nil
 }
 
 type forwardNodeRaw struct {

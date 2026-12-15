@@ -3,15 +3,10 @@ package qq
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
+	"fmt"
 	"strings"
 	"testing"
 )
-
-type recentTestTransport func(*http.Request) (*http.Response, error)
-
-func (f recentTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestRecentRawChecksNativeResult(t *testing.T) {
 	for _, tc := range []struct {
@@ -27,26 +22,16 @@ func TestRecentRawChecksNativeResult(t *testing.T) {
 		{"failure-with-stale-rows", `{"result":3,"errMsg":"history unavailable","msgList":[{"msgId":"stale"}]}`, "", "result=3 history unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			svc := &Service{http: &http.Client{Transport: recentTestTransport(func(r *http.Request) (*http.Response, error) {
-				calls++
-				var req struct {
-					Name string            `json:"name"`
-					Args []json.RawMessage `json:"args"`
+			var reply any
+			if err := json.Unmarshal([]byte(tc.reply), &reply); err != nil {
+				t.Fatalf("reply decode: %v", err)
+			}
+			svc, h := startPipeService(t, func(action string, _ []json.RawMessage) (any, error) {
+				if action != "recentMsgs" {
+					return nil, fmt.Errorf("unexpected action %s", action)
 				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					return nil, err
-				}
-				if req.Name != "recentMsgs" || len(req.Args) != 3 || string(req.Args[1]) != `"u_peer"` || string(req.Args[2]) != "20" {
-					t.Fatalf("unexpected history call: %+v", req)
-				}
-				body, err := json.Marshal(map[string]any{"ok": true, "json": tc.reply})
-				if err != nil {
-					return nil, err
-				}
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
-					Body: io.NopCloser(strings.NewReader(string(body)))}, nil
-			})}}
+				return reply, nil
+			})
 			got, err := svc.RecentRaw(context.Background(), ChatPrivate, "u_peer", 0)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || got != nil {
@@ -55,8 +40,12 @@ func TestRecentRawChecksNativeResult(t *testing.T) {
 			} else if err != nil || string(got) != tc.want {
 				t.Fatalf("raw=%s err=%v want=%s", got, err, tc.want)
 			}
-			if calls != 1 {
-				t.Fatalf("unexpected retries: %d", calls)
+			calls := h.paramsFor("recentMsgs")
+			if len(calls) != 1 {
+				t.Fatalf("unexpected retries: %d", len(calls))
+			}
+			if len(calls[0]) != 3 || string(calls[0][1]) != `"u_peer"` || string(calls[0][2]) != "20" {
+				t.Fatalf("unexpected history call: %s", rawJSON(calls[0]))
 			}
 		})
 	}

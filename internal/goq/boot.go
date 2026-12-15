@@ -147,8 +147,8 @@ func diagLog(s string) {
 	p := os.Getenv("BF_GOQ_DIAG")
 	if p == "" {
 		// TEMP: env may not propagate into QQ's spawned child; fall back to the
-		// per-OS temp dir. The old hard-coded Windows path became a literal
-		// relative filename on Linux (CWD/E:\ai-agent\...), hiding the trace.
+		// per-OS temp dir. The old hard-coded Windows path became a relative
+		// filename on Linux, hiding the trace.
 		p = filepath.Join(os.TempDir(), "goq-diag.log")
 	}
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)

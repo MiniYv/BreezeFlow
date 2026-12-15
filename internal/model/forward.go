@@ -1,5 +1,18 @@
 package model
 
+// ForwardPreview holds optional text that overrides the forward card header.
+type ForwardPreview struct {
+	Source  string
+	Summary string
+	Prompt  string
+	News    []string
+}
+
+// Empty reports whether no preview override was requested.
+func (p ForwardPreview) Empty() bool {
+	return p.Source == "" && p.Summary == "" && p.Prompt == "" && len(p.News) == 0
+}
+
 // ForwardRequest is a standalone merged-forward payload. It is deliberately
 // separate from SendRequest because QQ uploads forward nodes as one element.
 type ForwardRequest struct {
@@ -8,6 +21,7 @@ type ForwardRequest struct {
 	SourceGroupID int64
 	SourcePeerID  int64
 	Nodes         []ForwardNode
+	Preview       ForwardPreview
 }
 
 type ForwardNode struct {

@@ -25,6 +25,7 @@ const (
 	defaultBaseURL   = "https://h5.qzone.qq.com"
 	defaultUploadURL = "https://up.qzone.qq.com"
 	defaultUserURL   = "https://user.qzone.qq.com"
+	defaultTaotaoURL = "https://taotao.qzone.qq.com"
 )
 
 const (
@@ -38,8 +39,11 @@ const (
 	pathReply   = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_addreply_ugc"
 	pathDelete  = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_delete_v6"
 	pathRights  = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_update"
-	// Timed feeds use the user.qzone.qq.com gateway path rather than the h5 proxy.
-	pathScheduledPublish = "/q/taotao/cgi-bin/emotion_cgi_publish_timershuoshuo_v6"
+	// Current Qzone web posts timer CGIs directly to taotao.qzone.qq.com.
+	pathScheduledPublish = "/cgi-bin/emotion_cgi_publish_timershuoshuo_v6"
+	pathScheduledDelete  = "/cgi-bin/emotion_cgi_del_timershuoshuo_v6"
+	// The schedule tab reads the timer list through the user.qzone proxy.
+	pathScheduledList = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_timershuoshuolist_v6"
 )
 
 // Credential is the short-lived Qzone login state. UIN is the decimal QQ ID.
@@ -78,12 +82,13 @@ type Client struct {
 	BaseURL       string
 	UploadBaseURL string
 	UserBaseURL   string
+	TaotaoBaseURL string
 	Credential    Credential
 }
 
 // New creates a client with the default Qzone host and http.DefaultClient.
 func New(credential Credential) *Client {
-	return &Client{HTTPClient: http.DefaultClient, BaseURL: defaultBaseURL, UploadBaseURL: defaultUploadURL, UserBaseURL: defaultUserURL, Credential: credential}
+	return &Client{HTTPClient: http.DefaultClient, BaseURL: defaultBaseURL, UploadBaseURL: defaultUploadURL, UserBaseURL: defaultUserURL, TaotaoBaseURL: defaultTaotaoURL, Credential: credential}
 }
 
 // NewClient creates a client with injectable transport and base URL.
@@ -95,7 +100,7 @@ func NewClient(credential Credential, httpClient *http.Client, baseURL string) *
 		baseURL = defaultBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	return &Client{HTTPClient: httpClient, BaseURL: baseURL, UploadBaseURL: baseURL, UserBaseURL: baseURL, Credential: credential}
+	return &Client{HTTPClient: httpClient, BaseURL: baseURL, UploadBaseURL: baseURL, UserBaseURL: baseURL, TaotaoBaseURL: baseURL, Credential: credential}
 }
 
 func (c *Client) endpoint(path string) string { return strings.TrimRight(c.BaseURL, "/") + path }
@@ -386,49 +391,229 @@ func (c *Client) PublishFull(content string, ugcRight int, targetUins, richvals 
 	return c.do(http.MethodPost, pathPublish, f, q)
 }
 
+func (c *Client) taotaoBase() string {
+	if c.TaotaoBaseURL != "" {
+		return c.TaotaoBaseURL
+	}
+	return defaultTaotaoURL
+}
+
+func rawKeyList(raw map[string]any) string {
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
+}
+
+func scheduledItems(raw map[string]any) []any {
+	if raw == nil {
+		return nil
+	}
+	if items := rawSlice(raw["msglist"]); len(items) > 0 {
+		return items
+	}
+	if items := rawSlice(raw["posts"]); len(items) > 0 {
+		return items
+	}
+	if data := rawMap(raw["data"]); data != nil {
+		if items := rawSlice(data["msglist"]); len(items) > 0 {
+			return items
+		}
+		if items := rawSlice(data["posts"]); len(items) > 0 {
+			return items
+		}
+	}
+	return nil
+}
+
+func timerTIDBase(tid string) string {
+	return strings.TrimPrefix(strings.TrimSpace(tid), "timerid_")
+}
+
+func withTimerTIDPrefix(tid string) string {
+	if tid == "" || strings.HasPrefix(tid, "timerid_") {
+		return tid
+	}
+	return "timerid_" + tid
+}
+
+func scheduledItemTime(m map[string]any) (int64, bool) {
+	for _, key := range []string{"created_time", "time", "timer_time"} {
+		if t, ok := rawTime(m[key]); ok {
+			return t, true
+		}
+	}
+	return 0, false
+}
+
 func scheduledPublishForm(credential Credential, content string, right int, targetUins, richvals []string, publishAt int64) (url.Values, error) {
-	if credential.UIN == "" {
-		return nil, errors.New("qzone: publishing requires the account uin")
-	}
-	if content == "" {
-		return nil, errors.New("qzone: content is required")
-	}
 	if publishAt <= 0 {
 		return nil, errors.New("qzone: scheduled publish time is required")
 	}
-	right, targetUins = safeQzoneRight(right, targetUins)
-	richType, richval := "", ""
-	if len(richvals) > 0 {
-		richType = "1"
-		richval = strings.Join(richvals, "\t")
+	f, err := publishForm(credential, content, right, targetUins, richvals)
+	if err != nil {
+		return nil, err
 	}
-	f := url.Values{
-		"syn_tweet_verson": {"1"}, "paramstr": {"1"}, "pic_template": {""},
-		"richtype": {richType}, "richval": {richval}, "special_url": {""},
-		"subrichtype": {"1"}, "con": {content}, "feedversion": {"1"}, "ver": {"1"},
-		"ugc_right": {strconv.Itoa(right)}, "to_tweet": {"0"}, "to_sign": {"0"},
-		"time":    {strconv.FormatInt(publishAt, 10)},
-		"hostuin": {credential.UIN}, "code_version": {"1"}, "format": {"json"},
-		"qzreferrer": {"https://user.qzone.qq.com/" + credential.UIN},
-	}
-	if right == 16 || right == 128 {
-		f.Set("allow_uins", strings.Join(targetUins, "|"))
-	}
+	// Qzone's timer CGI takes the same feed fields as publish_v6 plus time.
+	f.Set("time", strconv.FormatInt(publishAt, 10))
+	f.Set("to_tweet", "0")
+	f.Set("to_sign", "0")
+	f.Set("format", "fs")
 	return f, nil
 }
 
-// PublishScheduled creates a timed feed through Qzone's own timer endpoint.
+func (c *Client) scheduledListRaw(pos, num int) (map[string]any, error) {
+	base := c.UserBaseURL
+	if base == "" {
+		base = defaultUserURL
+	}
+	q := url.Values{
+		"uin": {c.Credential.UIN}, "hostUin": {c.Credential.UIN}, "hostuin": {c.Credential.UIN},
+		"inCharset": {"utf-8"}, "outCharset": {"utf-8"},
+		"notice": {"0"}, "sort": {"0"},
+		"pos": {strconv.Itoa(pos)}, "num": {strconv.Itoa(num)},
+		"code_version": {"1"}, "format": {"jsonp"},
+		"need_private_comment": {"1"}, "callback": {"_Callback"},
+	}
+	r, err := c.doAt(base, http.MethodGet, pathScheduledList, nil, q)
+	items := 0
+	if r.Raw != nil {
+		items = len(scheduledItems(r.Raw))
+	}
+	timerDiag("list pos=%d num=%d err=%v code=%d msg=%q keys=%s items=%d msglist=%d posts=%d",
+		pos, num, err, r.Code, r.Message, rawKeyList(r.Raw), items,
+		len(rawSlice(r.Raw["msglist"])), len(rawSlice(r.Raw["posts"])))
+	if r.Raw != nil {
+		if list := scheduledItems(r.Raw); len(list) > 0 {
+			if first := rawMap(list[0]); first != nil {
+				// The list tid has no timerid_ prefix; log keys only for shape drift.
+				timerDiag("list first keys=%s tid=%q created_time=%v haspublish=%v",
+					rawKeyList(first), valueString(first["tid"]), first["created_time"], first["haspublish"])
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if r.Raw == nil {
+		return map[string]any{}, nil
+	}
+	return r.Raw, nil
+}
+
+// scheduledTIDFallback recovers the timer feed id from the scheduled list.
+func (c *Client) scheduledTIDFallback(content string, publishAt int64) string {
+	raw, err := c.scheduledListRaw(0, 20)
+	if err != nil {
+		return ""
+	}
+	bestID := ""
+	var bestDelta int64 = -1
+	for _, item := range scheduledItems(raw) {
+		m := rawMap(item)
+		if m == nil || valueString(m["content"]) != content {
+			continue
+		}
+		t, ok := scheduledItemTime(m)
+		if !ok {
+			continue
+		}
+		delta := t - publishAt
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta > 300 {
+			continue
+		}
+		if bestDelta < 0 || delta < bestDelta {
+			bestDelta = delta
+			bestID = valueString(m["tid"])
+		}
+	}
+	return bestID
+}
+
+// scheduledDeleteTime finds the scheduled time the timer delete CGI requires.
+func (c *Client) scheduledDeleteTime(tid string) (int64, bool) {
+	want := timerTIDBase(tid)
+	pos := 0
+	for page := 0; page < 10; page++ {
+		raw, err := c.scheduledListRaw(pos, 20)
+		if err != nil {
+			return 0, false
+		}
+		items := scheduledItems(raw)
+		for _, item := range items {
+			m := rawMap(item)
+			if m == nil || timerTIDBase(valueString(m["tid"])) != want {
+				continue
+			}
+			return scheduledItemTime(m)
+		}
+		if len(items) < 20 {
+			break
+		}
+		pos += len(items)
+	}
+	return 0, false
+}
+
+func (c *Client) deleteScheduled(tid string) (Response, error) {
+	publishAt, ok := c.scheduledDeleteTime(tid)
+	if !ok {
+		timerDiag("delete tid=%s not found in timer list", tid)
+		return Response{}, fmt.Errorf("qzone: scheduled post %s not found in timer list", tid)
+	}
+	// The timer list and delete CGI use the bare tid without the timerid_ prefix.
+	bare := timerTIDBase(tid)
+	f := url.Values{
+		"hostuin": {c.Credential.UIN}, "tid": {bare},
+		"time":         {strconv.FormatInt(publishAt, 10)},
+		"code_version": {"1"}, "format": {"fs"},
+	}
+	res, err := c.doAt(c.taotaoBase(), http.MethodPost, pathScheduledDelete, f, nil)
+	timerDiag("delete tid=%s bare=%s time=%d err=%v code=%d msg=%q keys=%s",
+		tid, bare, publishAt, err, res.Code, res.Message, rawKeyList(res.Raw))
+	return res, err
+}
+
+// PublishScheduled creates a timed feed through Qzone's own timer CGI.
 func (c *Client) PublishScheduled(content string, ugcRight int, targetUins, richvals []string, publishAt int64) (Response, error) {
 	f, err := scheduledPublishForm(c.Credential, content, ugcRight, targetUins, richvals, publishAt)
 	if err != nil {
 		return Response{}, err
 	}
 	q := url.Values{"uin": {c.Credential.UIN}}
-	base := c.UserBaseURL
-	if base == "" {
-		base = defaultUserURL
+	res, err := c.doAt(c.taotaoBase(), http.MethodPost, pathScheduledPublish, f, q)
+	if err != nil {
+		timerDiag("publish time=%d err=%v code=%d msg=%q keys=%s", publishAt, err, res.Code, res.Message, rawKeyList(res.Raw))
+		return res, err
 	}
-	return c.doAt(base, http.MethodPost, pathScheduledPublish, f, q)
+	if res.Raw == nil {
+		res.Raw = map[string]any{}
+	}
+	tid := publishTID(res.Raw)
+	timerDiag("publish time=%d code=%d msg=%q keys=%s tid=%q serverTime=%v t1_time=%v",
+		publishAt, res.Code, res.Message, rawKeyList(res.Raw), tid, res.Raw["time"], res.Raw["t1_time"])
+	if tid == "" {
+		// Some timer replies carry no id; read the scheduled list for the real one.
+		if id := c.scheduledTIDFallback(content, publishAt); id != "" {
+			res.Raw["tid"] = withTimerTIDPrefix(id)
+			tid = withTimerTIDPrefix(id)
+		}
+	}
+	if tid != "" {
+		// Prefer the schedule time stored by QQ when the list already reports it.
+		if listed, ok := c.scheduledDeleteTime(tid); ok {
+			res.Raw["time"] = listed
+			timerDiag("publish verified tid=%s listedTime=%d", tid, listed)
+		} else {
+			timerDiag("publish tid=%s not present in timer list yet", tid)
+		}
+	}
+	return res, err
 }
 
 // UploadImageBytes uploads an image as base64.
@@ -497,6 +682,9 @@ func (c *Client) Reply(hostUin, tid, content, commentID, commentUin, replyUin, r
 
 // Delete deletes a feed. CGI parameter names are based on the current web client.
 func (c *Client) Delete(tid string) (Response, error) {
+	if strings.HasPrefix(tid, "timerid_") {
+		return c.deleteScheduled(tid)
+	}
 	f := url.Values{"hostuin": {c.Credential.UIN}, "tid": {tid}, "format": {"json"}}
 	return c.do(http.MethodPost, pathDelete, f, nil)
 }

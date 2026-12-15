@@ -59,6 +59,13 @@ export default function Logs() {
     }
   }, [level, addRows]);
 
+  // A level change invalidates every row already on screen: drop them and reset
+  // dedupe so the re-filtered history and stream repopulate cleanly.
+  useEffect(() => {
+    setRows([]);
+    seenIds.current = new Set();
+  }, [level]);
+
   useEffect(() => {
     void load();
   }, [load]);

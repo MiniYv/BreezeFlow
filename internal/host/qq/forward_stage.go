@@ -39,6 +39,11 @@ func (s *Service) SendCustomForward(ctx context.Context, peer Peer, nodes []Cust
 	return s.StageCustomForward(ctx, peer, nodes, selfUIN)
 }
 
+// SendCustomForwardPreview is SendCustomForward with optional card preview text.
+func (s *Service) SendCustomForwardPreview(ctx context.Context, peer Peer, nodes []CustomForwardNode, selfUIN int64, preview ForwardPreview) (ForwardCard, error) {
+	return s.StageCustomForwardPreview(ctx, peer, nodes, selfUIN, preview)
+}
+
 type stagedText struct {
 	Content string `json:"content"`
 	AtType  int    `json:"atType"`
@@ -290,6 +295,12 @@ func nativeForwardCard(row stagedMessage) (ForwardCard, bool) {
 
 // ForwardExisting sends existing server messages and waits for the real card.
 func (s *Service) ForwardExisting(ctx context.Context, dst Peer, src Peer, msgIDs []string, names []string, metas []map[string]any, selfUIN int64) (ForwardCard, error) {
+	return s.ForwardExistingPreview(ctx, dst, src, msgIDs, names, metas, selfUIN, ForwardPreview{})
+}
+
+// ForwardExistingPreview forwards existing messages and honors preview overrides
+// by uploading the nodes itself and sending a custom ARK card.
+func (s *Service) ForwardExistingPreview(ctx context.Context, dst Peer, src Peer, msgIDs []string, names []string, metas []map[string]any, selfUIN int64, preview ForwardPreview) (ForwardCard, error) {
 	s.forwardMu.Lock()
 	defer s.forwardMu.Unlock()
 	selfUID, err := s.ResolveUID(strconv.FormatInt(selfUIN, 10))
@@ -312,11 +323,12 @@ func (s *Service) ForwardExisting(ctx context.Context, dst Peer, src Peer, msgID
 		}
 	}
 	expected := make([]string, len(msgIDs))
+	rawRows := make([]map[string]any, len(msgIDs))
 	for i, id := range msgIDs {
 		var reply struct {
-			Result  *int            `json:"result"`
-			ErrMsg  string          `json:"errMsg"`
-			MsgList []stagedMessage `json:"msgList"`
+			Result  *int              `json:"result"`
+			ErrMsg  string            `json:"errMsg"`
+			MsgList []json.RawMessage `json:"msgList"`
 		}
 		if err := s.Call("messageById", src.ChatType, src.PeerUID, id).Do(ctx, &reply); err != nil {
 			return ForwardCard{}, fmt.Errorf("read source message %s: %w", id, err)
@@ -324,11 +336,17 @@ func (s *Service) ForwardExisting(ctx context.Context, dst Peer, src Peer, msgID
 		if reply.Result == nil || *reply.Result != 0 {
 			return ForwardCard{}, fmt.Errorf("read source message %s failed: %s", id, reply.ErrMsg)
 		}
-		for _, row := range reply.MsgList {
-			if row.MsgID == id {
-				expected[i] = stagedMessageKey(row)
-				break
+		for _, rawRow := range reply.MsgList {
+			var row stagedMessage
+			if json.Unmarshal(rawRow, &row) != nil || row.MsgID != id {
+				continue
 			}
+			expected[i] = stagedMessageKey(row)
+			var generic map[string]any
+			if json.Unmarshal(rawRow, &generic) == nil {
+				rawRows[i] = generic
+			}
+			break
 		}
 		if expected[i] == "" {
 			return ForwardCard{}, fmt.Errorf("cannot verify source message %s before forward: missing or unsupported content", id)
@@ -342,7 +360,59 @@ func (s *Service) ForwardExisting(ctx context.Context, dst Peer, src Peer, msgID
 	for _, row := range baselineRows {
 		baseline[row.MsgID] = struct{}{}
 	}
+	if !preview.Empty() {
+		nodes := make([]longMsgNode, len(msgIDs))
+		for i, id := range msgIDs {
+			uid := int64(0)
+			name := names[i]
+			if rawRows[i] != nil {
+				uid = rawInt(rawRows[i], "senderUin")
+				if name == "" {
+					name = rawStr(rawRows[i], "sendMemberName")
+				}
+				if name == "" {
+					name = rawStr(rawRows[i], "sendNickName")
+				}
+			}
+			if name == "" {
+				name = id
+			}
+			if rawRows[i] == nil {
+				return ForwardCard{}, fmt.Errorf("source message %s content is unavailable for preview", id)
+			}
+			nodes[i] = previewNode(uid, name, rawRows[i])
+		}
+		return s.sendPreviewOverride(ctx, dst, src, msgIDs, names, metas, baseline, selfUID, selfUIN, expected, nodes, preview)
+	}
 	return s.sendForwardConfirmed(ctx, dst, src, msgIDs, names, metas, baseline, selfUID, expected)
+}
+
+// sendPreviewOverride mints a destination-namespace resid and sends the custom
+// ARK. Native forward is the only reliable resid source: the manual long-msg
+// upload returns an empty body through the JS bridge. A private target stages
+// invisibly into the self chat; a group target stages into the group itself.
+func (s *Service) sendPreviewOverride(ctx context.Context, dst Peer, src Peer, ids []string, names []string, metas []map[string]any, baseline map[string]struct{}, selfUID string, selfUIN int64, expected []string, nodes []longMsgNode, preview ForwardPreview) (ForwardCard, error) {
+	staging := dst
+	if dst.ChatType == ChatPrivate {
+		staging = Peer{ChatType: ChatPrivate, PeerUID: selfUID}
+	}
+	if resid, err := s.stageForwardResid(ctx, staging, src, ids, names, metas, selfUID, expected); err == nil {
+		if s.log != nil {
+			s.log.Infof("forward preview resid from native forward %q (staging=%d/%s)", resid, staging.ChatType, staging.PeerUID)
+		}
+		return s.sendPreviewCardWithResid(ctx, dst, baseline, selfUID, expected, resid, nodes, preview)
+	} else if s.log != nil {
+		s.log.Warnf("native forward resid unavailable: %v", err)
+	}
+	if resid, err := s.uploadLongMsg(ctx, dst, selfUID, selfUIN, nodes); err == nil {
+		if s.log != nil {
+			s.log.Infof("forward preview resid from direct upload %q", resid)
+		}
+		return s.sendPreviewCardWithResid(ctx, dst, baseline, selfUID, expected, resid, nodes, preview)
+	} else if s.log != nil {
+		s.log.Warnf("direct long-msg upload unavailable: %v", err)
+	}
+	return ForwardCard{}, fmt.Errorf("forward preview override unavailable")
 }
 
 func (s *Service) sendForwardConfirmed(ctx context.Context, dst, src Peer, ids, names []string, metas []map[string]any, baseline map[string]struct{}, selfUID string, expected []string) (ForwardCard, error) {
@@ -478,6 +548,11 @@ func validateCustomForwardNodes(nodes []CustomForwardNode, selfUIN int64) error 
 
 // StageCustomForward uploads nodes privately and accepts only a fully expanded card.
 func (s *Service) StageCustomForward(ctx context.Context, dst Peer, nodes []CustomForwardNode, selfUIN int64) (ForwardCard, error) {
+	return s.StageCustomForwardPreview(ctx, dst, nodes, selfUIN, ForwardPreview{})
+}
+
+// StageCustomForwardPreview is StageCustomForward with optional preview text.
+func (s *Service) StageCustomForwardPreview(ctx context.Context, dst Peer, nodes []CustomForwardNode, selfUIN int64, preview ForwardPreview) (ForwardCard, error) {
 	s.forwardMu.Lock()
 	defer s.forwardMu.Unlock()
 	if err := validateCustomForwardNodes(nodes, selfUIN); err != nil {
@@ -537,6 +612,18 @@ func (s *Service) StageCustomForward(ctx context.Context, dst Peer, nodes []Cust
 	expected := make([]string, len(builtNodes))
 	for i := range builtNodes {
 		expected[i] = nativeElementKey(builtNodes[i])
+	}
+	if !preview.Empty() {
+		uploadNodes := make([]longMsgNode, len(ids))
+		for i, id := range ids {
+			raw, err := s.rawMessageByID(ctx, Peer{ChatType: ChatPrivate, PeerUID: selfUID}, id)
+			if err != nil {
+				return ForwardCard{}, fmt.Errorf("read staged node %d: %w", i, err)
+			}
+			uploadNodes[i] = previewNode(nodes[i].UserID, nodes[i].Nickname, raw)
+		}
+		src := Peer{ChatType: ChatPrivate, PeerUID: selfUID}
+		return s.sendPreviewOverride(ctx, dst, src, ids, names, make([]map[string]any, len(ids)), baseline, selfUID, selfUIN, expected, uploadNodes, preview)
 	}
 	return s.sendForwardConfirmed(ctx, dst, Peer{ChatType: ChatPrivate, PeerUID: selfUID}, ids, names, make([]map[string]any, len(ids)), baseline, selfUID, expected)
 }

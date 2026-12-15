@@ -60,8 +60,8 @@ func (s *Service) notifyUin(uid string) int64 {
 	return n
 }
 
-// GroupSystemMsg returns the LLOneBot-shaped invited/join request lists with
-// optional status, group and pending filters.
+// GroupSystemMsg returns the invited/join request lists with optional status,
+// group and pending filters.
 func (s *Service) GroupSystemMsg(ctx context.Context, status string, count int32, groupID int64, onlyPending bool) (map[string]any, error) {
 	if ctx == nil {
 		ctx = context.Background()

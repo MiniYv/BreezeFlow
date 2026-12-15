@@ -67,6 +67,14 @@ var errJumpKeyExpired = errors.New("qzone: jump auth client key expired")
 // ptloginBase is a variable so tests can point the jump at a local server.
 var ptloginBase = "https://ssl.ptlogin2.qq.com"
 
+// timerDiag logs timer flow evidence only when a diagnostic env var is set.
+func timerDiag(format string, args ...any) {
+	if os.Getenv("BF_QZONE_DIAG") == "" && os.Getenv("BF_QZONE_TIMER_DIAG") == "" && os.Getenv("BF_GOQ_DIAG") == "" {
+		return
+	}
+	diagLog("timer " + fmt.Sprintf(format, args...))
+}
+
 // diagLog appends jump diagnostics when BF_QZONE_DIAG/BF_GOQ_DIAG names a file.
 func diagLog(s string) {
 	p := os.Getenv("BF_QZONE_DIAG")
@@ -156,6 +164,7 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 		c := NewClient(d.cred, d.httpClient, d.baseURL)
 		c.UploadBaseURL = defaultUploadURL
 		c.UserBaseURL = defaultUserURL
+		c.TaotaoBaseURL = defaultTaotaoURL
 		d.mu.Unlock()
 		return c, nil
 	}
@@ -184,6 +193,7 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 			c := NewClient(cred, d.httpClient, d.baseURL)
 			c.UploadBaseURL = defaultUploadURL
 			c.UserBaseURL = defaultUserURL
+			c.TaotaoBaseURL = defaultTaotaoURL
 			return c, nil
 		}
 	}
@@ -220,6 +230,7 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 	c := NewClient(cred, d.httpClient, d.baseURL)
 	c.UploadBaseURL = defaultUploadURL
 	c.UserBaseURL = defaultUserURL
+	c.TaotaoBaseURL = defaultTaotaoURL
 	return c, nil
 }
 

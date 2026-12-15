@@ -113,22 +113,68 @@ func (s *Service) FriendsWithCategoryProfile(ctx context.Context, withProfile bo
 	for _, c := range reply.Categories {
 		all = append(all, c.Uids...)
 	}
+	source := 0
 	if withProfile {
-		for _, uid := range all {
-			hostProfileCache.Delete(uid)
+		source = 1
+	}
+	details := s.profileDetailsMap(ctx, all, source, withProfile)
+	var needNames []string
+	for _, uid := range all {
+		if p, ok := details[uid]; !ok || p.Nick == "" {
+			needNames = append(needNames, uid)
 		}
 	}
-	names := s.profileNames(ctx, all)
+	names := s.profileNames(ctx, needNames)
+	uinOf := make(map[string]int64, len(all))
+	uins := make([]string, 0, len(all))
+	for _, uid := range all {
+		if v, err := s.ResolveUin(uid); err == nil {
+			if uin := parseNumericID(v); uin > 0 {
+				uinOf[uid] = uin
+				uins = append(uins, strconv.FormatInt(uin, 10))
+			}
+		}
+	}
+	loginDays := s.loginDaysMap(ctx, uins)
 	out := make([]map[string]any, 0, len(reply.Categories))
 	for _, c := range reply.Categories {
 		id := categoryID(c.ID)
 		friends := make([]map[string]any, 0, len(c.Uids))
 		for _, uid := range c.Uids {
-			var uin int64
-			if v, err := s.ResolveUin(uid); err == nil {
-				uin = parseNumericID(v)
+			p := details[uid]
+			if n, ok := names[uid]; ok {
+				if p.Nick == "" {
+					p.Nick = n.Nick
+				}
+				if p.Remark == "" {
+					p.Remark = n.Remark
+				}
+				if p.LongNick == "" {
+					p.LongNick = n.LongNick
+				}
+				if p.Sex == 0 {
+					p.Sex = n.Sex
+				}
+				if p.Age == 0 {
+					p.Age = n.Age
+				}
+				if p.BirthdayYear == 0 && p.BirthdayMonth == 0 && p.BirthdayDay == 0 {
+					p.BirthdayYear, p.BirthdayMonth, p.BirthdayDay = n.BirthdayYear, n.BirthdayMonth, n.BirthdayDay
+				}
+				if p.Qid == "" {
+					p.Qid = n.Qid
+				}
+				if p.CategoryID == 0 {
+					p.CategoryID = n.CategoryID
+				}
 			}
-			friends = append(friends, friendCategoryMap(uin, names[uid], id, c.Name))
+			uin := uinOf[uid]
+			if uin > 0 {
+				if days, ok := loginDays[strconv.FormatInt(uin, 10)]; ok {
+					p.LoginDays = days
+				}
+			}
+			friends = append(friends, friendCategoryMap(uin, p, id, c.Name))
 		}
 		count := c.Count
 		if count == 0 {

@@ -365,13 +365,25 @@ func NormalizePublish(res Response, fallbackTime int64) map[string]any {
 	return map[string]any{"tid": tid, "time": published}
 }
 
-// NormalizeScheduledPublish reports the timer feed id and its scheduled time.
+// NormalizeScheduledPublish reports the timer feed id and the QQ schedule time.
 func NormalizeScheduledPublish(res Response, publishAt int64) map[string]any {
 	raw := res.Raw
 	if raw == nil {
 		raw = map[string]any{}
 	}
-	return map[string]any{"tid": publishTID(raw), "time": publishAt}
+	when := publishAt
+	if t, ok := rawTime(raw["time"]); ok {
+		when = t
+	} else if t, ok := rawTime(raw["t1_time"]); ok {
+		when = t
+	} else if data := rawMap(raw["data"]); data != nil {
+		if t, ok := rawTime(data["time"]); ok {
+			when = t
+		} else if t, ok := rawTime(data["t1_time"]); ok {
+			when = t
+		}
+	}
+	return map[string]any{"tid": publishTID(raw), "time": when}
 }
 
 // NormalizeRights echoes the requested right and whether the CGI confirmed it.

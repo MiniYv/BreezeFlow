@@ -17,7 +17,7 @@ func TestMemberOfFastPathUsesSingleMemberAction(t *testing.T) {
 		t.Fatalf("hello: %v", err)
 	}
 	waitReady(t, g)
-	svc := &Service{goq: g, uidCache: map[string]string{"1000000003": "u_test"}}
+	svc := &Service{goq: g, uidCache: map[string]string{"10002": "u_test"}}
 
 	actions := make(chan string, 4)
 	go func() {
@@ -41,7 +41,7 @@ func TestMemberOfFastPathUsesSingleMemberAction(t *testing.T) {
 			switch cmd.Action {
 			case "groupMemberFast":
 				data = map[string]any{"errCode": 0, "errMsg": "", "members": []any{map[string]any{
-					"uid": "u_test", "uin": "1000000003", "nick": "miniyv",
+					"uid": "u_test", "uin": "10002", "nick": "miniyv",
 					"cardName": "card", "sex": "female", "age": 20, "memberLevel": 5,
 					"joinTime": 100, "lastSpeakTime": 200, "role": 3,
 					"specialTitle": "boss", "specialTitleExpireTime": 300,
@@ -62,11 +62,11 @@ func TestMemberOfFastPathUsesSingleMemberAction(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	m, err := svc.MemberOf(ctx, 304563880, 1000000003, false)
+	m, err := svc.MemberOf(ctx, 30001, 10002, false)
 	if err != nil {
 		t.Fatalf("MemberOf: %v", err)
 	}
-	if m.UID != "u_test" || m.Uin != "1000000003" || m.Nick != "miniyv" ||
+	if m.UID != "u_test" || m.Uin != "10002" || m.Nick != "miniyv" ||
 		m.CardName != "card" || m.Role != 3 || m.Title != "boss" || m.Level != 5 {
 		t.Fatalf("unexpected member: %+v", m)
 	}

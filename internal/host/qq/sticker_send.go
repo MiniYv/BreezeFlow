@@ -9,26 +9,36 @@ import (
 	"time"
 )
 
-// isStickerElems reports whether the built message is a favorite sticker
-// (picElement with picSubType=1). Such sends need a tolerant confirmation:
-// QQ's local echo may omit md5HexStr or keep sendStatus != 2.
+// isStickerElems reports whether the built message carries a favorite sticker
+// (picElement with picSubType=1). QQ's echo may omit md5HexStr or keep
+// sendStatus != 2, and a reply element also changes the echo element set.
 func isStickerElems(elems []map[string]any) bool {
-	if len(elems) != 1 {
-		return false
+	return stickerPic(elems) != nil
+}
+
+// stickerPic finds the favorite-sticker picElement even when a reply leads.
+func stickerPic(elems []map[string]any) map[string]any {
+	for _, el := range elems {
+		pic, ok := el["picElement"].(map[string]any)
+		if !ok {
+			continue
+		}
+		switch v := pic["picSubType"].(type) {
+		case int:
+			if v == 1 {
+				return pic
+			}
+		case int64:
+			if v == 1 {
+				return pic
+			}
+		case float64:
+			if v == 1 {
+				return pic
+			}
+		}
 	}
-	pic, ok := elems[0]["picElement"].(map[string]any)
-	if !ok {
-		return false
-	}
-	switch v := pic["picSubType"].(type) {
-	case int:
-		return v == 1
-	case int64:
-		return v == 1
-	case float64:
-		return v == 1
-	}
-	return false
+	return nil
 }
 
 type stickerRow struct {
@@ -150,7 +160,7 @@ func (s *Service) sendStickerConfirmed(ctx context.Context, chat int, peer strin
 	wantMD5 := ""
 	wantFile := ""
 	wantDetail := ""
-	if pic, ok := elems[0]["picElement"].(map[string]any); ok {
+	if pic := stickerPic(elems); pic != nil {
 		if v, ok := pic["md5HexStr"].(string); ok {
 			wantMD5 = strings.ToLower(strings.TrimSpace(v))
 		}

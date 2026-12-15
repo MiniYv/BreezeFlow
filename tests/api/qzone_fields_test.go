@@ -212,7 +212,7 @@ func TestDQzoneProfileFieldsAndAliases(t *testing.T) {
 		"data": map[string]any{
 			"spacename": "My Space",
 			"desc":      "About me",
-			"uin":       float64(100000009),
+			"uin":       float64(20001),
 		},
 		"avatar":    "https://q.qlogo.cn/avatar",
 		"signature": "hello",
@@ -221,18 +221,18 @@ func TestDQzoneProfileFieldsAndAliases(t *testing.T) {
 		name   string
 		params map[string]any
 	}{
-		{"target_uin_numeric", map[string]any{"target_uin": 100000009}},
-		{"target_uin_string", map[string]any{"target_uin": "100000009"}},
-		{"legacy_uin", map[string]any{"uin": "100000009"}},
+		{"target_uin_numeric", map[string]any{"target_uin": 20001}},
+		{"target_uin_string", map[string]any{"target_uin": "20001"}},
+		{"legacy_uin", map[string]any{"uin": "20001"}},
 	} {
 		p := &dQzoneProvider{profileRes: qzone.Response{Raw: raw}}
 		data := dQzoneOK(t, dQzoneExec(t, p, "get_qzone_profile", tc.params))
-		assert.Equal(t, "100000009", p.profileUin, tc.name)
+		assert.Equal(t, "20001", p.profileUin, tc.name)
 		assert.Equal(t, "My Space", data["name"], tc.name)
 		assert.Equal(t, "About me", data["description"], tc.name)
 		assert.Equal(t, "https://q.qlogo.cn/avatar", data["avatar"], tc.name)
 		assert.Equal(t, "hello", data["signature"], tc.name)
-		assert.EqualValues(t, 100000009, data["uin"], tc.name)
+		assert.EqualValues(t, 20001, data["uin"], tc.name)
 	}
 }
 
@@ -257,12 +257,12 @@ func TestDQzoneMsgListFieldsAndAliases(t *testing.T) {
 		name   string
 		params map[string]any
 	}{
-		{"target_uin", map[string]any{"target_uin": "100000009", "pos": 1, "num": 2}},
-		{"legacy_uin", map[string]any{"uin": "100000009", "pos": 1, "num": 2}},
+		{"target_uin", map[string]any{"target_uin": "20001", "pos": 1, "num": 2}},
+		{"legacy_uin", map[string]any{"uin": "20001", "pos": 1, "num": 2}},
 	} {
 		p := &dQzoneProvider{listRes: qzone.Response{Raw: raw}}
 		data := dQzoneOK(t, dQzoneExec(t, p, "get_qzone_msg_list", tc.params))
-		assert.Equal(t, "100000009", p.listUin, tc.name)
+		assert.Equal(t, "20001", p.listUin, tc.name)
 		assert.Equal(t, 1, p.listPos, tc.name)
 		assert.Equal(t, 2, p.listNum, tc.name)
 		assert.EqualValues(t, 7, data["total"], tc.name)
@@ -284,7 +284,7 @@ func TestDQzoneMsgDetailFields(t *testing.T) {
 	t.Parallel()
 	raw := map[string]any{
 		"tid":          "t1",
-		"uin":          float64(100000009),
+		"uin":          float64(20001),
 		"content":      "post body",
 		"created_time": float64(1700000000),
 		"cmtnum":       float64(5),
@@ -315,8 +315,8 @@ func TestDQzoneMsgDetailFields(t *testing.T) {
 		uinParam map[string]any
 		uin      string
 	}{
-		{"target_uin", map[string]any{"target_uin": "100000009"}, "100000009"},
-		{"legacy_uin", map[string]any{"uin": "100000009"}, "100000009"},
+		{"target_uin", map[string]any{"target_uin": "20001"}, "20001"},
+		{"legacy_uin", map[string]any{"uin": "20001"}, "20001"},
 	} {
 		p := &dQzoneProvider{detailRes: qzone.Response{Raw: raw}}
 		params := map[string]any{"tid": "t1", "pos": 5, "num": 10}
@@ -329,7 +329,7 @@ func TestDQzoneMsgDetailFields(t *testing.T) {
 		assert.Equal(t, 5, p.detailPos, tc.name)
 		assert.Equal(t, 10, p.detailNum, tc.name)
 		assert.Equal(t, "t1", data["tid"], tc.name)
-		assert.EqualValues(t, 100000009, data["uin"], tc.name)
+		assert.EqualValues(t, 20001, data["uin"], tc.name)
 		assert.Equal(t, "post body", data["content"], tc.name)
 		assert.EqualValues(t, 1700000000, data["time"], tc.name)
 		assert.Equal(t, []string{"u3"}, data["images"], tc.name)
@@ -356,10 +356,10 @@ func TestDQzoneCommentFieldsAndCompat(t *testing.T) {
 	// Direct comment id from CGI.
 	p := &dQzoneProvider{commentRes: qzone.Response{Raw: map[string]any{"code": float64(0), "commentid": "42"}}}
 	data := dQzoneOK(t, dQzoneExec(t, p, "comment_qzone", map[string]any{
-		"target_uin": "100000009", "tid": "t1", "content": "hello",
+		"target_uin": "20001", "tid": "t1", "content": "hello",
 	}))
 	require.Len(t, p.commentCalls, 1)
-	assert.Equal(t, "100000009", p.commentCalls[0].host)
+	assert.Equal(t, "20001", p.commentCalls[0].host)
 	assert.Equal(t, "hello", p.commentCalls[0].content)
 	assert.Equal(t, "42", data["comment_id"])
 	assert.Equal(t, "", data["parent_comment_id"])
@@ -378,10 +378,10 @@ func TestDQzoneCommentFieldsAndCompat(t *testing.T) {
 		}},
 	}
 	data = dQzoneOK(t, dQzoneExec(t, p, "comment_qzone", map[string]any{
-		"host_uin": "100000009", "tid": "t1", "content": "lookup",
+		"host_uin": "20001", "tid": "t1", "content": "lookup",
 	}))
 	require.Len(t, p.commentCalls, 1)
-	assert.Equal(t, "100000009", p.commentCalls[0].host)
+	assert.Equal(t, "20001", p.commentCalls[0].host)
 	assert.Equal(t, "9", data["comment_id"])
 	require.GreaterOrEqual(t, p.detailCalls, 1)
 
@@ -391,7 +391,7 @@ func TestDQzoneCommentFieldsAndCompat(t *testing.T) {
 		uploadURLs: map[string]string{"src1": "https://img/1", "src2": "https://img/2"},
 	}
 	data = dQzoneOK(t, dQzoneExec(t, p, "comment_qzone", map[string]any{
-		"target_uin": "100000009", "tid": "t1", "content": "pics", "images": []string{"src1", "src2"},
+		"target_uin": "20001", "tid": "t1", "content": "pics", "images": []string{"src1", "src2"},
 	}))
 	require.Len(t, p.commentCalls, 1)
 	assert.Equal(t, "https://img/1\thttps://img/2", p.commentCalls[0].richval)
@@ -400,25 +400,25 @@ func TestDQzoneCommentFieldsAndCompat(t *testing.T) {
 	// Reply path carries parent + addressed author and reports both ids.
 	p = &dQzoneProvider{replyRes: qzone.Response{Raw: map[string]any{"code": float64(0), "data": map[string]any{"id": float64(5)}}}}
 	data = dQzoneOK(t, dQzoneExec(t, p, "comment_qzone", map[string]any{
-		"target_uin": "100000009", "tid": "t1", "content": "reply body",
-		"comment_id": "0", "comment_uin": "1000000003", "reply_uin": "123456", "reply_name": "Someone",
+		"target_uin": "20001", "tid": "t1", "content": "reply body",
+		"comment_id": "0", "comment_uin": "20002", "reply_uin": "123456", "reply_name": "Someone",
 	}))
 	require.Len(t, p.replyCalls, 1)
 	call := p.replyCalls[0]
-	assert.Equal(t, "100000009", call.host)
+	assert.Equal(t, "20001", call.host)
 	assert.Equal(t, "0", call.commentID)
-	assert.Equal(t, "1000000003", call.commentUin)
+	assert.Equal(t, "20002", call.commentUin)
 	assert.Equal(t, "123456", call.replyUin)
 	assert.Equal(t, "Someone", call.replyName)
 	assert.Equal(t, "5", data["comment_id"])
 	assert.Equal(t, "0", data["parent_comment_id"])
-	assert.EqualValues(t, 1000000003, data["parent_comment_uin"])
+	assert.EqualValues(t, 20002, data["parent_comment_uin"])
 
 	// Reply with images must be rejected before touching QQ.
 	p = &dQzoneProvider{}
 	res := dQzoneExec(t, p, "comment_qzone", map[string]any{
-		"target_uin": "100000009", "tid": "t1", "content": "reply body",
-		"comment_id": "0", "comment_uin": "1000000003", "images": []string{"src1"},
+		"target_uin": "20001", "tid": "t1", "content": "reply body",
+		"comment_id": "0", "comment_uin": "20002", "images": []string{"src1"},
 	})
 	assert.Equal(t, int(model.RetBadRequest), res.Retcode)
 	assert.Empty(t, p.replyCalls)

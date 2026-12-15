@@ -263,14 +263,54 @@ func (s *Service) FriendsOptions(ctx context.Context, withProfile, noCache bool)
 			cats[uid] = info
 		}
 	}
-	names := s.profileNames(ctx, uids)
+	source := 0
+	if withProfile || noCache {
+		source = 1
+	}
+	details := s.profileDetailsMap(ctx, uids, source, withProfile || noCache)
+	var needNames []string
+	for _, uid := range uids {
+		if p, ok := details[uid]; !ok || p.Nick == "" {
+			needNames = append(needNames, uid)
+		}
+	}
+	names := s.profileNames(ctx, needNames)
 	out := make([]Friend, 0, len(uids))
+	uinStrings := make([]string, 0, len(uids))
 	for _, uid := range uids {
 		f := Friend{UID: uid}
+		uinStr := ""
 		if uin, err := s.ResolveUin(uid); err == nil {
+			uinStr = uin
 			f.UIN = parseNumericID(uin)
 		}
-		p := names[uid]
+		p := details[uid]
+		if n, ok := names[uid]; ok {
+			if p.Nick == "" {
+				p.Nick = n.Nick
+			}
+			if p.Remark == "" {
+				p.Remark = n.Remark
+			}
+			if p.LongNick == "" {
+				p.LongNick = n.LongNick
+			}
+			if p.Sex == 0 {
+				p.Sex = n.Sex
+			}
+			if p.Age == 0 {
+				p.Age = n.Age
+			}
+			if p.BirthdayYear == 0 && p.BirthdayMonth == 0 && p.BirthdayDay == 0 {
+				p.BirthdayYear, p.BirthdayMonth, p.BirthdayDay = n.BirthdayYear, n.BirthdayMonth, n.BirthdayDay
+			}
+			if p.Qid == "" {
+				p.Qid = n.Qid
+			}
+			if p.CategoryID == 0 {
+				p.CategoryID = n.CategoryID
+			}
+		}
 		f.Nickname = p.Nick
 		f.Remark = p.Remark
 		f.LongNick = p.LongNick
@@ -297,7 +337,19 @@ func (s *Service) FriendsOptions(ctx context.Context, withProfile, noCache bool)
 			}
 			f.CategoryName = c.name
 		}
+		if uinStr != "" && uinStr != "0" {
+			uinStrings = append(uinStrings, uinStr)
+		}
 		out = append(out, f)
+	}
+	loginDays := s.loginDaysMap(ctx, uinStrings)
+	for i := range out {
+		if out[i].UIN <= 0 {
+			continue
+		}
+		if days, ok := loginDays[strconv.FormatInt(out[i].UIN, 10)]; ok {
+			out[i].LoginDays = days
+		}
 	}
 	return out, nil
 }
@@ -327,6 +379,13 @@ type profileEntry struct {
 	CategoryID     int64
 	RegTime        int64
 	LoginDays      int32
+	Full           bool
+}
+
+// profileEntryRow is one {key, value} pair from the profile atoms.
+type profileEntryRow struct {
+	Key   string       `json:"key"`
+	Value profileValue `json:"value"`
 }
 
 // SelfNick reads this account's own nickname through the same profile store
@@ -365,7 +424,7 @@ func hostProfileGet(uid string) (profileEntry, bool) {
 		return profileEntry{}, false
 	}
 	cp, ok := v.(hostProfileCacheEntry)
-	if !ok || cp.entry.Nick == "" || time.Now().Unix() > cp.exp {
+	if !ok || (cp.entry.Nick == "" && !cp.entry.Full) || time.Now().Unix() > cp.exp {
 		hostProfileCache.Delete(uid)
 		return profileEntry{}, false
 	}
@@ -373,7 +432,7 @@ func hostProfileGet(uid string) (profileEntry, bool) {
 }
 
 func hostProfileSet(uid string, e profileEntry) {
-	if uid == "" || e.Nick == "" {
+	if uid == "" || (e.Nick == "" && !e.Full) {
 		return
 	}
 	hostProfileCache.Store(uid, hostProfileCacheEntry{entry: e, exp: time.Now().Add(5 * time.Minute).Unix()})
@@ -406,10 +465,6 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 	// bridge serializes each uid through individual napi calls, so keep the
 	// batch small enough that one coreInfo call stays well under the ack timeout.
 	const batch = 20
-	type entryRow struct {
-		Key   string       `json:"key"`
-		Value profileValue `json:"value"`
-	}
 	nBatches := (len(uids) + batch - 1) / batch
 	results := make([]map[string]profileEntry, nBatches)
 	if nBatches > 0 {
@@ -426,7 +481,7 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				var entries []entryRow
+				var entries []profileEntryRow
 				if err := s.Call("coreInfo", uids[start:end]).Do(ctx, &entries); err != nil {
 					return
 				}
@@ -447,6 +502,136 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 		}
 	}
 	return out
+}
+
+// profileDetailsMap fills full native detail records for uids, using the host
+// cache unless force asks for fresh data. source 0 is the local store, 1 is the
+// server source.
+func (s *Service) profileDetailsMap(ctx context.Context, uids []string, source int, force bool) map[string]profileEntry {
+	out := make(map[string]profileEntry, len(uids))
+	if len(uids) == 0 {
+		return out
+	}
+	missing := make([]string, 0, len(uids))
+	seen := make(map[string]bool, len(uids))
+	for _, uid := range uids {
+		if uid == "" || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		if !force {
+			if e, ok := hostProfileGet(uid); ok && e.Full {
+				out[uid] = e
+				continue
+			}
+		}
+		missing = append(missing, uid)
+	}
+	const batch = 20
+	nBatches := (len(missing) + batch - 1) / batch
+	results := make([]map[string]profileEntry, nBatches)
+	if nBatches > 0 {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 4)
+		for bi := 0; bi < nBatches; bi++ {
+			start := bi * batch
+			end := start + batch
+			if end > len(missing) {
+				end = len(missing)
+			}
+			wg.Add(1)
+			go func(bi, start, end int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				var entries []profileEntryRow
+				if err := s.Call("profileDetails", missing[start:end], source).Do(ctx, &entries); err != nil {
+					return
+				}
+				local := make(map[string]profileEntry, len(entries))
+				for _, e := range entries {
+					pe := profileEntryFromValue(e.Value)
+					pe.Full = true
+					local[e.Key] = pe
+					hostProfileSet(e.Key, pe)
+				}
+				results[bi] = local
+			}(bi, start, end)
+		}
+		wg.Wait()
+	}
+	for _, local := range results {
+		for k, v := range local {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// loginDaysMap returns login-day counts for uins, caching each for 30 minutes.
+func (s *Service) loginDaysMap(ctx context.Context, uins []string) map[string]int32 {
+	out := make(map[string]int32, len(uins))
+	missing := make([]string, 0, len(uins))
+	seen := make(map[string]bool, len(uins))
+	for _, u := range uins {
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		if v, ok := loginDaysCache.Load(u); ok {
+			if ent, ok := v.(loginDaysEntry); ok && time.Now().Unix() < ent.exp {
+				out[u] = ent.days
+				continue
+			}
+		}
+		missing = append(missing, u)
+	}
+	if len(missing) == 0 {
+		return out
+	}
+	for start := 0; start < len(missing); start += 50 {
+		end := start + 50
+		if end > len(missing) {
+			end = len(missing)
+		}
+		var got map[string]int32
+		if err := s.Call("loginDays", missing[start:end]).Do(ctx, &got); err != nil {
+			continue
+		}
+		for u, days := range got {
+			out[u] = days
+			loginDaysCache.Store(u, loginDaysEntry{days: days, exp: time.Now().Add(30 * time.Minute).Unix()})
+		}
+	}
+	return out
+}
+
+type loginDaysEntry struct {
+	days int32
+	exp  int64
+}
+
+var loginDaysCache sync.Map
+
+// accountAge returns completed UTC calendar years since registration.
+func accountAge(regTime int64) int32 {
+	if regTime <= 0 {
+		return 0
+	}
+	now := time.Now().UTC()
+	registered := time.Unix(regTime, 0).UTC()
+	if registered.After(now) {
+		return 0
+	}
+	years := now.Year() - registered.Year()
+	anniv := time.Date(now.Year(), registered.Month(), registered.Day(), registered.Hour(), registered.Minute(), registered.Second(), 0, time.UTC)
+	if anniv.After(now) {
+		years--
+	}
+	if years < 0 {
+		return 0
+	}
+	return int32(years)
 }
 
 // sexName maps QQ's numeric sex code onto OneBot's words.
@@ -495,6 +680,19 @@ func detailValueStr(m map[string]any, key string) string {
 	return anyStr(m[key])
 }
 
+// groupDetailUsable reports whether a cached record carries every detail field.
+func groupDetailUsable(d map[string]any) bool {
+	if d == nil {
+		return false
+	}
+	for _, k := range []string{"groupCreateTime", "groupGrade", "groupMemo", "richFingerMemo", "shutUpAllTimestamp"} {
+		if _, ok := d[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // Groups returns the group list.
 func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 	var reply struct {
@@ -521,6 +719,7 @@ func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 		return nil, fmt.Errorf("group list: %s", reply.Err)
 	}
 	out := make([]Group, 0, len(reply.Groups))
+	var needCodes []string
 	for _, g := range reply.Groups {
 		code := parseNumericID(anyStr(g.GroupCode))
 		if code == 0 {
@@ -545,8 +744,36 @@ func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 		} else if v := anyInt64(g.ShutUpAllTimestamp); v > 0 && v != 0xFFFFFFFF {
 			row.GroupAllShut = -1
 		}
-		if v, ok := groupDetailCache.Load(code); ok {
+		if code > 0 {
+			skip := false
+			if v, ok := groupDetailCache.Load(code); ok {
+				if d, ok := v.(map[string]any); ok && groupDetailUsable(d) {
+					skip = true
+				}
+			}
+			if !skip {
+				needCodes = append(needCodes, strconv.FormatInt(code, 10))
+			}
+		}
+		out = append(out, row)
+	}
+	if len(needCodes) > 0 {
+		var details map[string]map[string]any
+		if err := s.Call("groupDetails", needCodes).Do(ctx, &details); err == nil {
+			for codeStr, d := range details {
+				if code := parseNumericID(codeStr); code > 0 && groupDetailUsable(d) {
+					groupDetailCache.Store(code, map[string]any(d))
+				}
+			}
+		}
+	}
+	for i := range out {
+		row := &out[i]
+		if v, ok := groupDetailCache.Load(row.Code); ok {
 			if d, ok := v.(map[string]any); ok {
+				if row.CreateTime == 0 {
+					row.CreateTime = detailValueInt64(d, "groupCreateTime")
+				}
 				if row.GroupLevel == 0 {
 					row.GroupLevel = detailValueInt64(d, "groupGrade")
 				}
@@ -563,7 +790,6 @@ func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 				}
 			}
 		}
-		out = append(out, row)
 	}
 	return out, nil
 }
@@ -581,7 +807,84 @@ func (s *Service) GroupMembers(ctx context.Context, groupCode int64, force bool)
 	if reply.ErrCode != 0 {
 		return nil, fmt.Errorf("QQ rejected the member list: code=%d %s", reply.ErrCode, reply.ErrMsg)
 	}
+	s.enrichMembers(ctx, reply.Members, force)
 	return reply.Members, nil
+}
+
+// enrichMembers fills QQ-level and account-age fields from native profiles.
+func (s *Service) enrichMembers(ctx context.Context, members []GroupMember, force bool) {
+	if len(members) == 0 {
+		return
+	}
+	uids := make([]string, 0, len(members))
+	for i := range members {
+		if members[i].UID == "" && members[i].Uin != "" {
+			if uid, err := s.ResolveUID(members[i].Uin); err == nil {
+				members[i].UID = uid
+			}
+		}
+		if members[i].UID != "" {
+			uids = append(uids, members[i].UID)
+		}
+	}
+	source := 0
+	if force {
+		source = 1
+	}
+	details := s.profileDetailsMap(ctx, uids, source, force)
+	if source == 0 {
+		var fallback []string
+		for i := range members {
+			p, ok := details[members[i].UID]
+			if !ok || (p.Level == 0 && p.RegTime == 0) {
+				if members[i].UID != "" {
+					fallback = append(fallback, members[i].UID)
+				}
+			}
+		}
+		if len(fallback) > 0 {
+			for uid, p := range s.profileDetailsMap(ctx, fallback, 1, true) {
+				details[uid] = p
+			}
+		}
+	}
+	// Wait briefly for the background profile fill so a one-shot member list
+	// request sees complete fields without blocking the napi executor.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for {
+		pending := make([]string, 0)
+		for i := range members {
+			uid := members[i].UID
+			if uid == "" {
+				continue
+			}
+			p, ok := details[uid]
+			if !ok || (p.Level == 0 && p.RegTime == 0) {
+				pending = append(pending, uid)
+			}
+		}
+		if len(pending) == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(120 * time.Millisecond)
+		if more := s.profileDetailsMap(ctx, pending, source, false); len(more) > 0 {
+			for uid, p := range more {
+				details[uid] = p
+			}
+		}
+	}
+	for i := range members {
+		p, ok := details[members[i].UID]
+		if !ok {
+			continue
+		}
+		if p.Level > 0 {
+			members[i].QQLevel = p.Level
+		}
+		if p.RegTime > 0 {
+			members[i].Qage = accountAge(p.RegTime)
+		}
+	}
 }
 
 // MemberOf returns one member, or an error when the group has no such member.
@@ -597,19 +900,26 @@ func (s *Service) MemberOf(ctx context.Context, groupCode, uin int64, force bool
 	}
 	if !force {
 		if m, ok := s.memberFast(ctx, groupCode, uid); ok {
-			return m, nil
+			return s.memberWithProfile(ctx, m, force), nil
 		}
 	}
 	if m, ok := s.memberFromList(ctx, groupCode, uid, uin); ok && !force {
-		return m, nil
+		return s.memberWithProfile(ctx, m, force), nil
 	}
 	// A miss is usually a stale cache, not a real absence: refresh once before
 	// declaring the member missing.
 	_, _ = s.GroupMembers(ctx, groupCode, true)
 	if m, ok := s.memberFromList(ctx, groupCode, uid, uin); ok {
-		return m, nil
+		return s.memberWithProfile(ctx, m, force), nil
 	}
 	return GroupMember{}, fmt.Errorf("member %d not found in group %d", uin, groupCode)
+}
+
+// memberWithProfile enriches one member with profile-derived fields.
+func (s *Service) memberWithProfile(ctx context.Context, m GroupMember, force bool) GroupMember {
+	list := []GroupMember{m}
+	s.enrichMembers(ctx, list, force)
+	return list[0]
 }
 
 // memberFastTimeout bounds the single-member lookup so a slow QQ call cannot
@@ -733,12 +1043,79 @@ func (s *Service) StrangerProfile(ctx context.Context, uin int64) (StrangerProfi
 	if err := s.Call("strangerProfile", strconv.FormatInt(uin, 10)).Do(ctx, &reply); err != nil {
 		return StrangerProfile{}, err
 	}
-	return StrangerProfile{
+	p := StrangerProfile{
 		Nick: reply.Nick, Uin: reply.Uin, UID: reply.UID, Qid: reply.Qid,
 		Remark: reply.Remark, LongNick: reply.LongNick, Sex: reply.Sex, Age: reply.Age,
 		QQLevel: reply.Level, RegTime: reply.RegTime,
 		BirthdayYear: reply.BirthdayYear, BirthdayMonth: reply.BirthdayMonth, BirthdayDay: reply.BirthdayDay,
 		IsQQVip: reply.IsQQVip, IsVip: reply.IsVip, IsYearsVip: reply.IsYearsVip, VipLevel: reply.VipLevel,
 		Country: reply.Country, Province: reply.Province, City: reply.City,
-	}, nil
+	}
+	uid := reply.UID
+	if resolved, err := s.ResolveUID(strconv.FormatInt(uin, 10)); err == nil && resolved != "" && !strings.Contains(resolved, "*") {
+		uid = resolved
+	}
+	if uid != "" && !strings.Contains(uid, "*") {
+		merge := func(d profileEntry) {
+			if d.Nick != "" {
+				p.Nick = d.Nick
+			}
+			if d.Qid != "" {
+				p.Qid = d.Qid
+			}
+			if d.Remark != "" {
+				p.Remark = d.Remark
+			}
+			if d.LongNick != "" {
+				p.LongNick = d.LongNick
+			}
+			if d.Sex != 0 {
+				p.Sex = d.Sex
+			}
+			if d.Age != 0 {
+				p.Age = d.Age
+			}
+			if d.Level != 0 {
+				p.QQLevel = d.Level
+			}
+			if d.RegTime != 0 {
+				p.RegTime = d.RegTime
+			}
+			if d.BirthdayYear != 0 || d.BirthdayMonth != 0 || d.BirthdayDay != 0 {
+				p.BirthdayYear, p.BirthdayMonth, p.BirthdayDay = d.BirthdayYear, d.BirthdayMonth, d.BirthdayDay
+			}
+			if d.IsQQVip {
+				p.IsQQVip = true
+			}
+			if d.IsVip {
+				p.IsVip = true
+			}
+			if d.IsYearsVip {
+				p.IsYearsVip = true
+			}
+			if d.VipLevel != 0 {
+				p.VipLevel = d.VipLevel
+			}
+			if d.Country != "" {
+				p.Country = d.Country
+			}
+			if d.Province != "" {
+				p.Province = d.Province
+			}
+			if d.City != "" {
+				p.City = d.City
+			}
+		}
+		details := s.profileDetailsMap(ctx, []string{uid}, 0, false)
+		if d, ok := details[uid]; ok {
+			merge(d)
+		}
+		if p.QQLevel == 0 || p.RegTime == 0 {
+			if d, ok := s.profileDetailsMap(ctx, []string{uid}, 1, true)[uid]; ok {
+				merge(d)
+			}
+		}
+		p.UID = uid
+	}
+	return p, nil
 }

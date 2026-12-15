@@ -305,9 +305,14 @@ func (m *Manager) Logs(instanceID, level string, after int64, limit int) ([]ui.L
 	return out, nil
 }
 
-func (m *Manager) SubscribeLogs(instanceID string) (<-chan ui.LogEntry, func(), error) {
+func (m *Manager) SubscribeLogs(instanceID, level string) (<-chan ui.LogEntry, func(), error) {
 	if _, err := m.lookup(instanceID); err != nil {
 		return nil, nil, err
+	}
+	// A minimum level keeps the stream aligned with the history seed below.
+	min, ok := obs.ParseLevel(level)
+	if !ok {
+		min = obs.Debug
 	}
 	src, cancel := m.log.Subscribe(128)
 	dst := make(chan ui.LogEntry, 128)
@@ -323,6 +328,9 @@ func (m *Manager) SubscribeLogs(instanceID string) (<-chan ui.LogEntry, func(), 
 					return
 				}
 				if e.Fields["instance"] != instanceID {
+					continue
+				}
+				if e.Level < min {
 					continue
 				}
 				select {

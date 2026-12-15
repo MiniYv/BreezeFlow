@@ -92,7 +92,7 @@ func TestForwardMentionIdentityPreservesTargetAndType(t *testing.T) {
 
 func TestAtEchoKeyIgnoresRewrittenContent(t *testing.T) {
 	sent := nativeElementKey([]map[string]any{
-		{"textElement": map[string]any{"content": "@1000000003", "atType": 2, "atUid": "1000000003", "atNtUid": "u_11111111111111111111111"}},
+		{"textElement": map[string]any{"content": "@10002", "atType": 2, "atUid": "10002", "atNtUid": "u_test"}},
 		{"textElement": map[string]any{"content": " echo-at-test 154554"}},
 	})
 	if sent == "" {
@@ -100,7 +100,7 @@ func TestAtEchoKeyIgnoresRewrittenContent(t *testing.T) {
 	}
 	echo := stagedMessage{}
 	echo.Elements = []stagedElement{
-		{Text: &stagedText{Content: "@Cimiro", AtType: 2, AtUID: "1000000003", AtNTUID: "u_11111111111111111111111"}},
+		{Text: &stagedText{Content: "@Cimiro", AtType: 2, AtUID: "10002", AtNTUID: "u_test"}},
 		{Text: &stagedText{Content: " echo-at-test 154554"}},
 	}
 	if got := stagedMessageKey(echo); got != sent {

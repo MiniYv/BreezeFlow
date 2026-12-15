@@ -2,7 +2,7 @@
 <img src="assets/duo_cut.png" alt="BreezeFlow character artwork" width="360" />
 <h1>BreezeFlow</h1>
 
-[![版本](https://img.shields.io/badge/版本-0.3.25-2563eb.svg)](VERSION) [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/) [![平台](https://img.shields.io/badge/平台-Windows%20x64%20%7C%20Linux%20amd64%20%7C%20Linux%20arm64-16a34a.svg)](#平台状态) [![OneBot](https://img.shields.io/badge/OneBot-v11-0ea5e9.svg)](docs/contract/onebot-api.md) [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial%201.0.0-f59e0b.svg)](LICENSE)
+[![版本](https://img.shields.io/badge/版本-0.4.0-2563eb.svg)](VERSION) [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/) [![平台](https://img.shields.io/badge/平台-Windows%20x64%20%7C%20Linux%20amd64%20%7C%20Linux%20arm64-16a34a.svg)](#平台状态) [![OneBot](https://img.shields.io/badge/OneBot-v11-0ea5e9.svg)](docs/contract/onebot-api.md) [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial%201.0.0-f59e0b.svg)](LICENSE)
 
 QQ NT 协议端运行时
 
@@ -37,7 +37,7 @@ obrtd（Go）→ 事件归一化、动作、OneBot v11、HTTP、WebSocket、WebU
 | Linux amd64 | 支持 | 随 Linux amd64 Release 提供预编译组件 | 受 QQ 版本和运行环境影响，部分版本/环境已验证 |
 | Linux arm64 | daemon/WebUI 可运行 | 随 Linux arm64 Release 提供预编译组件 | Android PRoot 下 QQ 注入和二维码登录暂不支持 |
 
-daemon 源码版本为 0.3.25。各平台 Release 包包含对应的预编译运行组件；组件存在只表示对应架构产物存在，不表示所有 QQ 客户端版本和系统环境都能注入。ARM64 PRoot 当前已知 QQ Chromium 地址空间初始化失败，因此不提供 QQ 注入和扫码登录能力。
+daemon 源码版本为 0.4.0。各平台 Release 包包含对应的预编译运行组件；组件存在只表示对应架构产物存在，不表示所有 QQ 客户端版本和系统环境都能注入。ARM64 PRoot 当前已知 QQ Chromium 地址空间初始化失败，因此不提供 QQ 注入和扫码登录能力。
 
 ## Linux 一键部署
 

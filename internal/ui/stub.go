@@ -6,6 +6,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"obrt/internal/obs"
 )
 
 type Stub struct {
@@ -13,11 +15,16 @@ type Stub struct {
 	order     []string
 	instances map[string]*stubInstance
 	logs      map[string][]LogEntry
-	subs      map[string]map[int64]chan LogEntry
+	subs      map[string]map[int64]stubSub
 	nextSub   int64
 	version   string
 	started   time.Time
 	level     string
+}
+
+type stubSub struct {
+	ch  chan LogEntry
+	min obs.Level
 }
 
 type stubInstance struct {
@@ -28,7 +35,7 @@ func NewStub(version string) *Stub {
 	return &Stub{
 		instances: map[string]*stubInstance{},
 		logs:      map[string][]LogEntry{},
-		subs:      map[string]map[int64]chan LogEntry{},
+		subs:      map[string]map[int64]stubSub{},
 		version:   version,
 		started:   time.Now(),
 		level:     "info",
@@ -57,9 +64,13 @@ func (s *Stub) AppendLog(instanceID, level, msg string) {
 	e := LogEntry{ID: int64(len(s.logs[instanceID]) + 1), Time: time.Now().UnixMilli(),
 		Level: level, Scope: "stub", Msg: msg}
 	s.logs[instanceID] = append(s.logs[instanceID], e)
-	for _, ch := range s.subs[instanceID] {
+	el, _ := obs.ParseLevel(e.Level)
+	for _, sub := range s.subs[instanceID] {
+		if el < sub.min {
+			continue
+		}
 		select {
-		case ch <- e:
+		case sub.ch <- e:
 		default:
 		}
 	}
@@ -173,25 +184,29 @@ func (s *Stub) Logs(instanceID, level string, after int64, limit int) ([]LogEntr
 	return out, nil
 }
 
-func (s *Stub) SubscribeLogs(instanceID string) (<-chan LogEntry, func(), error) {
+func (s *Stub) SubscribeLogs(instanceID, level string) (<-chan LogEntry, func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.instances[instanceID]; !ok {
 		return nil, nil, fmt.Errorf("instance %q not found", instanceID)
 	}
+	min, ok := obs.ParseLevel(level)
+	if !ok {
+		min = obs.Debug
+	}
 	ch := make(chan LogEntry, 64)
 	id := s.nextSub
 	s.nextSub++
 	if s.subs[instanceID] == nil {
-		s.subs[instanceID] = map[int64]chan LogEntry{}
+		s.subs[instanceID] = map[int64]stubSub{}
 	}
-	s.subs[instanceID][id] = ch
+	s.subs[instanceID][id] = stubSub{ch: ch, min: min}
 	return ch, func() {
 		s.mu.Lock()
 		if subs, ok := s.subs[instanceID]; ok {
 			if cur, ok2 := subs[id]; ok2 {
 				delete(subs, id)
-				close(cur)
+				close(cur.ch)
 			}
 		}
 		s.mu.Unlock()

@@ -188,6 +188,17 @@ func (g *goqClient) infof(format string, args ...any) {
 	}
 }
 
+// debugf logs at Debug; high-frequency per-event lines use this so Info stays
+// readable instead of flooding with every recv/unread push.
+func (g *goqClient) debugf(format string, args ...any) {
+	g.logMu.Lock()
+	l := g.log
+	g.logMu.Unlock()
+	if l != nil {
+		l.Debugf(format, args...)
+	}
+}
+
 // hasLogger reports whether a logger is attached, which distinguishes the
 // production path (Service.SetLogger) from bare framing unit tests.
 func (g *goqClient) hasLogger() bool {
@@ -330,7 +341,7 @@ func (g *goqClient) serve(conn session.Conn) {
 				Payload json.RawMessage `json:"payload"`
 			}
 			if json.Unmarshal(f.Body, &body) == nil {
-				g.infof("goq ipc: event %s", body.Name)
+				g.debugf("goq ipc: event %s", body.Name)
 				g.eventMu.Lock()
 				fn := g.onEvent
 				g.eventMu.Unlock()

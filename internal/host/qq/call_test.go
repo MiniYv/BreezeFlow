@@ -18,6 +18,7 @@ type fakeBridge struct {
 	calls          []string
 	args           []map[string]any
 	dispatch       bool
+	pending        bool
 	avWindow       bool
 	hangupDispatch bool
 	err            error
@@ -39,6 +40,9 @@ func (f *fakeBridge) invoke(_ context.Context, name string, args ...any) (map[st
 	case "avsdkListen":
 		return map[string]any{"addRet": "0", "registered": float64(22)}, nil
 	case "bfAvCallStart":
+		if f.pending {
+			return map[string]any{"dispatched": false, "pending": true, "call_id": "x"}, nil
+		}
 		return map[string]any{"dispatched": f.dispatch, "call_id": "x", "errs": ""}, nil
 	case "bfAvCallState":
 		return map[string]any{"av_window": f.avWindow, "visible": f.avWindow, "windows": float64(4), "id": float64(8)}, nil
@@ -78,11 +82,11 @@ func TestCallStartConfirmed(t *testing.T) {
 	m, br, events := newTestManager(t)
 	br.avWindow = true
 
-	state, err := m.Start(context.Background(), 0, model.CallOptions{UID: "u_test_self_uid"})
+	state, err := m.Start(context.Background(), 10001, model.CallOptions{UID: "u_test_self_uid"})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if state.CallID != "bf-0-1" {
+	if state.CallID != "bf-10001-1" {
 		t.Fatalf("call id = %q", state.CallID)
 	}
 	if state.State != model.CallStateCalling || !state.Verified || state.RawCode != 0 {
@@ -92,7 +96,7 @@ func TestCallStartConfirmed(t *testing.T) {
 		t.Fatalf("bridge calls = %v", br.calls)
 	}
 	payload := br.args[1] // args[0] is the avsdkListen nil payload
-	if payload["user_id"].(int64) != 0 || payload["media"] != "audio" ||
+	if payload["user_id"].(int64) != 10001 || payload["media"] != "audio" ||
 		payload["uid"] != "u_test_self_uid" || payload["call_id"] != state.CallID {
 		t.Fatalf("payload = %+v", payload)
 	}
@@ -101,7 +105,7 @@ func TestCallStartConfirmed(t *testing.T) {
 	}
 }
 
-func TestCallStartUnconfirmed(t *testing.T) {
+func TestCallStartDispatchedWithoutWindow(t *testing.T) {
 	m, br, events := newTestManager(t)
 	br.avWindow = false
 
@@ -109,8 +113,26 @@ func TestCallStartUnconfirmed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	// A dispatched invite is verified "calling" even when the AV window never
+	// opens: the invite genuinely left this client and the peer is ringing.
+	if state.State != model.CallStateCalling || !state.Verified || state.RawCode != 0 {
+		t.Fatalf("dispatched call must report calling: %+v", state)
+	}
+	if last := (*events)[len(*events)-1]; last.State != model.CallStateCalling || !last.Verified {
+		t.Fatalf("last event = %+v", last)
+	}
+}
+
+func TestCallStartPendingUnverified(t *testing.T) {
+	m, br, events := newTestManager(t)
+	br.pending = true
+
+	state, err := m.Start(context.Background(), 10001, model.CallOptions{})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
 	if state.State != model.CallStateUnverified || state.Verified || state.RawCode != model.RetCallUnverified {
-		t.Fatalf("unconfirmed call must not claim calling: %+v", state)
+		t.Fatalf("pending dispatch must report unverified: %+v", state)
 	}
 	if last := (*events)[len(*events)-1]; last.State != model.CallStateUnverified || last.Verified {
 		t.Fatalf("last event = %+v", last)
@@ -146,29 +168,31 @@ func TestCallValidation(t *testing.T) {
 	if _, err := m.Start(context.Background(), 0, model.CallOptions{}); err == nil {
 		t.Fatal("zero user id must fail")
 	}
-	if _, err := m.Start(context.Background(), 0, model.CallOptions{Media: "video"}); err == nil {
+	if _, err := m.Start(context.Background(), 10001, model.CallOptions{Media: "video"}); err == nil {
 		t.Fatal("video must be rejected in phase 1")
 	}
-	if _, err := m.Start(context.Background(), 0, model.CallOptions{UID: "not-a-uid"}); err == nil {
+	if _, err := m.Start(context.Background(), 10001, model.CallOptions{UID: "not-a-uid"}); err == nil {
 		t.Fatal("malformed uid must be rejected")
 	}
 	if br.count("bfAvCallStart") != 0 {
 		t.Fatalf("validation reached the bridge: %v", br.calls)
 	}
-	if _, err := m.Start(context.Background(), 0, model.CallOptions{UID: "u_nkXDmp6WYzE7FJP5u1YfXg"}); err != nil {
+	br.avWindow = true
+	if _, err := m.Start(context.Background(), 10001, model.CallOptions{UID: "u_test_uid"}); err != nil {
 		t.Fatalf("valid uid rejected: %v", err)
 	}
 }
 
 func TestCallDuplicatePeerRejected(t *testing.T) {
-	m, _, _ := newTestManager(t)
-	if _, err := m.Start(context.Background(), 0, model.CallOptions{Timeout: time.Minute}); err != nil {
+	m, br, _ := newTestManager(t)
+	br.avWindow = true
+	if _, err := m.Start(context.Background(), 10001, model.CallOptions{Timeout: time.Minute}); err != nil {
 		t.Fatalf("first: %v", err)
 	}
-	if _, err := m.Start(context.Background(), 0, model.CallOptions{}); err == nil {
+	if _, err := m.Start(context.Background(), 10001, model.CallOptions{}); err == nil {
 		t.Fatal("second concurrent call to the same peer must fail")
 	}
-	if _, err := m.Start(context.Background(), 10001, model.CallOptions{}); err != nil {
+	if _, err := m.Start(context.Background(), 10002, model.CallOptions{}); err != nil {
 		t.Fatalf("other peer: %v", err)
 	}
 }
@@ -234,10 +258,13 @@ func TestCallUnknownID(t *testing.T) {
 
 func TestCallDeadlineUnverified(t *testing.T) {
 	m, br, _ := newTestManager(t)
-	br.avWindow = false
+	br.pending = true // ambiguous dispatch: invite never confirmed
 	state, err := m.Start(context.Background(), 10006, model.CallOptions{Timeout: time.Hour})
 	if err != nil {
 		t.Fatalf("start: %v", err)
+	}
+	if state.State != model.CallStateUnverified {
+		t.Fatalf("pending start = %+v", state)
 	}
 	m.expire(state.CallID)
 	got, err := m.State(context.Background(), state.CallID)
@@ -253,18 +280,18 @@ func TestCallDeadlineUnverified(t *testing.T) {
 	}
 }
 
-func TestCallStartUnverifiedOnContextDeadline(t *testing.T) {
+func TestCallStartContextDeadlineStillCalling(t *testing.T) {
 	m, br, _ := newTestManager(t)
 	br.avWindow = false
-	// A caller timeout must surface as an honest unverified state, not a raw
-	// "context canceled" error: the AVApi dispatch already left the host.
+	// A caller timeout must not flip a dispatched invite to unverified: the
+	// AVApi dispatch already left the host, so the call stays "calling".
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	state, err := m.Start(ctx, 10008, model.CallOptions{Timeout: 30 * time.Second})
 	if err != nil {
-		t.Fatalf("start must report unverified, not the context error: %v", err)
+		t.Fatalf("start must report calling, not the context error: %v", err)
 	}
-	if state.State != model.CallStateUnverified || state.RawCode != model.RetCallUnverified || state.Verified {
+	if state.State != model.CallStateCalling || state.RawCode != 0 || !state.Verified {
 		t.Fatalf("state = %+v", state)
 	}
 }

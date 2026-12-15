@@ -10,6 +10,7 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -38,6 +39,8 @@ func registerMsg(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["fetchMultiMsgRaw"] = a.fetchMultiMsgRaw
 	actions["multiForwardMsgWithComment"] = a.multiForwardMsgWithComment
 	actions["multiForwardMsg"] = a.multiForwardMsg
+	actions["buildMultiForwardMsg"] = a.buildMultiForwardMsg
+	actions["uploadLongMsg"] = a.uploadLongMsg
 	actions["sendPoke"] = a.sendPoke
 	actions["pttText"] = a.pttText
 	actions["sendNudge"] = a.sendNudge
@@ -1024,6 +1027,32 @@ func (a *msgAtom) respBytes(v NapiValue) ([]byte, bool) {
 	return nil, false
 }
 
+// ssoRespBytes reads the SSO reply buffer, covering the contend path's
+// rspbuffer field plus the older resp/data names.
+func (a *msgAtom) ssoRespBytes(v NapiValue) ([]byte, bool) {
+	if raw, ok := a.respBytes(v); ok && len(raw) > 0 {
+		return raw, true
+	}
+	for _, name := range []string{"rspbuffer", "rspBuf", "rsp_buffer", "respBuffer", "resp_buffer", "respBuf", "responseBuf", "pb", "payload", "body"} {
+		pv, err := a.napi.GetNamedProperty(v, name)
+		if err != nil || pv == 0 {
+			release(pv)
+			continue
+		}
+		tag := a.jsTag(pv)
+		if tag == "[object Null]" || tag == "[object Undefined]" {
+			release(pv)
+			continue
+		}
+		raw, ok := a.bufferBytes(pv)
+		release(pv)
+		if ok && len(raw) > 0 {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
 func pbDecode(buf []byte) map[uint64]any {
 	out := map[uint64]any{}
 	p := 0
@@ -1505,6 +1534,406 @@ func (a *msgAtom) multiForwardMsgWithComment(params json.RawMessage) (any, error
 		return nil, err
 	}
 	return a.callAndSer(m, "multiForwardMsgWithComment", argv...)
+}
+
+// uploadLongMsgContend sends the prebuilt SendLongMsgReq through the kernel's
+// contend SSO sender and returns the raw SendLongMsgResp buffer as rsp.
+func (a *msgAtom) uploadLongMsgContend(raw []byte) (map[string]any, error) {
+	m, err := a.msgs()
+	if err != nil {
+		return nil, err
+	}
+	defer release(m)
+	if err := a.hasMethod(m, "sendSsoCmdReqByContend"); err != nil {
+		return nil, err
+	}
+	buf, err := a.bufferFrom(raw)
+	if err != nil {
+		return nil, err
+	}
+	defer release(buf)
+	cmd, err := a.napi.String("trpc.group.long_msg_interface.MsgService.SsoSendLongMsg")
+	if err != nil {
+		return nil, err
+	}
+	defer release(cmd)
+	r, err := a.napi.CallMethod(m, "sendSsoCmdReqByContend", cmd, buf)
+	if err != nil {
+		release(r)
+		return nil, err
+	}
+	v, err := awaitIfNeeded(a.napi, a, r)
+	if err != nil {
+		release(v)
+		return nil, err
+	}
+	defer release(v)
+	result := -1
+	if n, ok := a.readIntField(v, "result"); ok {
+		result = n
+	}
+	out := map[string]any{"result": result, "errMsg": a.readStringField(v, "errMsg")}
+	if rsp, ok := a.ssoRespBytes(v); ok && len(rsp) > 0 {
+		out["rsp"] = base64.StdEncoding.EncodeToString(rsp)
+	}
+	return out, nil
+}
+
+// uploadLongMsg sends a prebuilt SsoSendLongMsg request over raw MSF and
+// returns the response bytes, bypassing the kernel's contend command filter.
+func (a *msgAtom) uploadLongMsg(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := base64.StdEncoding.DecodeString(argString(args, 0))
+	if err != nil || len(raw) == 0 {
+		return nil, fmt.Errorf("uploadLongMsg requires a base64 request")
+	}
+	account := strings.TrimSpace(argString(args, 1))
+	for _, r := range account {
+		if r < '0' || r > '9' {
+			return nil, fmt.Errorf("uploadLongMsg account must be numeric")
+		}
+	}
+	// Prefer the contend SSO sender: it carries a real reply where raw MSF was
+	// send-only and ECDH returned a task error.
+	hexData := hex.EncodeToString(raw)
+	if out, cerr := a.uploadLongMsgContend(raw); cerr == nil {
+		if rsp, _ := out["rsp"].(string); rsp != "" {
+			diagLog(fmt.Sprintf("uploadLongMsg contend ok rspLen=%d", len(rsp)))
+			return out, nil
+		}
+		diagLog(fmt.Sprintf("uploadLongMsg contend empty rsp result=%v errMsg=%q reqHex=%s", out["result"], out["errMsg"], hexData))
+	} else {
+		diagLog(fmt.Sprintf("uploadLongMsg contend failed: %v reqHex=%s", cerr, hexData))
+	}
+	setup := `return (function(){try{
+		var w=globalThis.__goqWrapperFound;
+		var s=globalThis.__goqLiveSess||globalThis.__bf_sess;
+		if(!s&&w&&w.NodeIQQNTWrapperSession){
+			var C=w.NodeIQQNTWrapperSession;
+			var g=C.getNTWrapperSession||C.get||C.getSession;
+			if(g){ var ids=['nt_1','nt_2','nt_3','nt_4','nt_5']; for(var i=0;i<ids.length;i++){try{var t=g(ids[i]); if(t){s=t;break;}}catch(e){}} }
+		}
+		if(!s) return 'ERR no-session';
+		var m=null; try{ if(typeof s.getMSFService==='function') m=s.getMSFService(); }catch(ex){}
+		if(!m||typeof m.sendMsfRequest!=='function') return 'ERR no-msf';
+		var requestId='goqfwd_'+Math.random().toString(36).slice(2)+'_'+Date.now();
+		var diag={paths:[],fails:[],hooked:0,scanned:0};
+		try{ var pk=[];var cur=m;for(var d=0;cur&&d<3;d++,cur=Object.getPrototypeOf(cur)){Object.getOwnPropertyNames(cur).forEach(function(n){pk.push(n);});} diag.msfKeys=pk.slice(0,100); }catch(e){}
+		try{ var sk=[];Object.getOwnPropertyNames(s).forEach(function(n){sk.push(n);}); diag.sessKeys=sk.slice(0,80); }catch(e){}
+		var replies=[]; globalThis.__goqUploadReplies=replies;
+		globalThis.__goqUploadRes={done:false,requestId:requestId};
+		function extract(args){
+			var out={strings:[]};
+			function addStr(v){ if(out.strings.length<10) out.strings.push(String(v).slice(0,400)); }
+			function scan(o,depth,path){
+				if(o===null||o===undefined||depth>4) return;
+				if(typeof o==='string'){ addStr(o); return; }
+				if(typeof o==='number'||typeof o==='boolean'){ if(out[path]===undefined&&depth<=1) out[path]=o; return; }
+				if(Buffer.isBuffer(o)||o instanceof Uint8Array){ if(!out.b64){out.b64=Buffer.from(o).toString('base64');out.binPath=path;} return; }
+				if(typeof o!=='object') return;
+				try{
+					['ssoRetCode','trpcRetCode','trpcFuncCode','errorMsg'].forEach(function(k){ if(o[k]!==undefined&&o[k]!==null&&out[k]===undefined) out[k]=String(o[k]).slice(0,300); });
+					var ks=Object.keys(o);
+					for(var i=0;i<ks.length&&i<60;i++){
+						var k=ks[i]; if(k==='transInfoMap') continue;
+						var v=null; try{ v=o[k]; }catch(e){ continue; }
+						if(v===null||v===undefined) continue;
+						if(Buffer.isBuffer(v)||v instanceof Uint8Array){
+							if(k==='pbBuffer'||k==='rsp'||k==='rspbuffer'||k==='responseData'){ out.b64=Buffer.from(v).toString('base64'); out.binPath=path+'.'+k; }
+							else if(!out.b64){ out.b64=Buffer.from(v).toString('base64'); out.binPath=path+'.'+k; }
+						} else if(typeof v==='string'){
+							if(k==='ssoCmd'||k==='cmd'||k==='requestId'||k==='callbackRequestId'||k==='errorMsg'){ if(out[k]===undefined) out[k]=v.slice(0,400); }
+							addStr(v);
+						} else if(typeof v==='number'||typeof v==='boolean'){ if(out[k]===undefined) out[k]=String(v).slice(0,100); }
+						else if(typeof v==='object'){ scan(v,depth+1,path+'.'+k); }
+					}
+				}catch(e){}
+			}
+			for(var i=0;i<args.length;i++) scan(args[i],0,'a'+i);
+			return out;
+		}
+		function onReply(args){
+			var rep=extract(args);
+			replies.push(rep);
+			try{
+				var joined=JSON.stringify(rep.strings||[])+' '+(rep.requestId||'')+' '+(rep.callbackRequestId||'');
+				if(joined.indexOf(requestId)>=0){
+					globalThis.__goqUploadRes={done:true,requestId:requestId,b64:rep.b64||'',matched:true,result:(rep.trpcRetCode||rep.ssoRetCode||''),errMsg:rep.errorMsg||'',codes:rep};
+				}
+			}catch(e){}
+		}
+		var hookedSet=new WeakSet();
+		function hook(o,path){
+			if(!o||(typeof o!=='object'&&typeof o!=='function')||hookedSet.has(o)) return false;
+			var orig=null; try{ orig=o.onSendMsfReply; }catch(e){ return false; }
+			if(typeof orig!=='function') return false;
+			if(orig.__goqUploadWrapped){ hookedSet.add(o); return false; }
+			var wrapper=function(){ var args=Array.prototype.slice.call(arguments); try{ onReply(args); }catch(e){} return orig.apply(this,arguments); };
+			wrapper.__goqUploadWrapped=true;
+			try{ Object.defineProperty(o,'onSendMsfReply',{value:wrapper,writable:true,configurable:true,enumerable:false}); hookedSet.add(o); diag.hooked++; diag.paths.push(path); return true; }
+			catch(e){
+				try{ o.onSendMsfReply=wrapper; hookedSet.add(o); diag.hooked++; diag.paths.push(path); return true; }
+				catch(e2){ if(diag.fails.length<10) diag.fails.push(path+':'+String(e2).slice(0,80)); }
+			}
+			return false;
+		}
+		var budget=25000;
+		function walk(o,path,depth){
+			if(budget<=0||depth>5||!o||(typeof o!=='object'&&typeof o!=='function')) return;
+			if(hookedSet.has(o)) return;
+			try{ if(walk.seen.has(o)) return; walk.seen.add(o); }catch(e){ return; }
+			budget--; diag.scanned++;
+			try{ if(!globalThis.__goqFoundEcdh&&typeof o.getECDHService==='function'){ var ev=o.getECDHService(); if(ev){ globalThis.__goqFoundEcdh=ev; diag.ecdhPath=path+'.getECDHService'; } } }catch(e){}
+			try{ if(typeof o.onSendMsfReply==='function'){ if(hook(o,path)) return; } }catch(e){}
+			if(depth>=5) return;
+			var names=[]; try{ names=Object.getOwnPropertyNames(o).slice(0,120); }catch(e){ return; }
+			for(var i=0;i<names.length&&budget>0;i++){
+				var n=names[i]; if(n==='prototype'||n==='constructor'||n==='caller'||n==='callee'||n==='arguments') continue;
+				var v=null; try{ v=o[n]; }catch(e){ continue; }
+				if(v&&(typeof v==='object'||typeof v==='function')) walk(v,path+'.'+n,depth+1);
+			}
+		}
+		walk.seen=new WeakSet();
+		globalThis.__goqFoundEcdh=null;
+		walk(m,'msf',0);
+		walk(s,'sess',0);
+		if(w) walk(w,'wrapper',0);
+		try{ var gk=Object.getOwnPropertyNames(globalThis); for(var i=0;i<gk.length&&i<1500;i++){ var k=gk[i]; if(k==='globalThis'||k==='process'||k==='console'||k==='Buffer'||k==='require'||k==='module'||k==='exports'||k==='__goqUploadRes'||k==='__goqUploadReplies') continue; var gv=null; try{ gv=globalThis[k]; }catch(e){ continue; } if(gv&&(typeof gv==='object'||typeof gv==='function')) walk(gv,'g.'+k,0); } }catch(e){ diag.globalErr=String(e).slice(0,120); }
+		try{
+			var req=(process.mainModule&&process.mainModule.require)?process.mainModule.require:(typeof require==='function'?require:null);
+			var cache=req&&req.cache;
+			if(cache){ var ck=Object.keys(cache); for(var ci=0;ci<ck.length&&ci<1200&&budget>0;ci++){ var p=ck[ci]; if(!/major\.node|wrapper\.node|app\.asar|background|main|qq/i.test(p)) continue; var mod=null; try{ mod=cache[p]; }catch(e){ continue; } if(!mod) continue; var ex=null; try{ ex=mod.exports; }catch(e){} if(ex) walk(ex,'cache:'+p.slice(-70),0); } }
+		}catch(e){ diag.cacheErr=String(e).slice(0,120); }
+		diag.budget=budget;
+		globalThis.__goqUploadDiag=diag;
+		var ecdh=null;
+		try{ if(typeof s.getECDHService==='function'){ ecdh=s.getECDHService(); diag.ecdhSource='session'; } }catch(ex){}
+		if(!ecdh&&globalThis.__goqFoundEcdh){ ecdh=globalThis.__goqFoundEcdh; diag.ecdhSource='scan'; }
+		diag.engineKeys=[];
+		if(!ecdh&&w){
+			var E=null; try{ E=w.NodeIQQNTWrapperEngine; }catch(e){}
+			if(E){
+				try{ var ek0=[]; var curE=E; for(var d=0;curE&&d<3;d++,curE=Object.getPrototypeOf(curE)){Object.getOwnPropertyNames(curE).forEach(function(n){ek0.push(n);});} diag.engineKeys=ek0.slice(0,80); }catch(e){}
+				try{ if(typeof E.getECDHService==='function'){ ecdh=E.getECDHService(); diag.ecdhSource='engine-static'; } }catch(e){}
+				try{ if(!ecdh&&typeof E.get==='function'){ var eng=E.get(); if(eng&&typeof eng.getECDHService==='function'){ ecdh=eng.getECDHService(); diag.ecdhSource='engine-get'; } } }catch(e){}
+				try{ if(!ecdh&&typeof E==='function'){ var eng2=new E(); if(eng2&&typeof eng2.getECDHService==='function'){ ecdh=eng2.getECDHService(); diag.ecdhSource='engine-new'; } } }catch(e){}
+			}
+		}
+		try{ if(!ecdh&&w&&typeof w.getECDHService==='function'){ ecdh=w.getECDHService(); diag.ecdhSource='wrapper'; } }catch(e){}
+		diag.ecdhKeys=[];
+		if(ecdh){ try{ var ek=[]; var cur=ecdh; for(var d=0;cur&&d<3;d++,cur=Object.getPrototypeOf(cur)){Object.getOwnPropertyNames(cur).forEach(function(n){ek.push(n);});} diag.ecdhKeys=ek.slice(0,80); }catch(e){} }
+		globalThis.__goqEcdhResult={done:false,candidates:[],trials:[]};
+		var ecdhCalls=[];
+		function collectCandidates(v,out,depth){
+			if(v===null||v===undefined||depth>4) return;
+			if(Buffer.isBuffer(v)||v instanceof Uint8Array){ var b=Buffer.from(v).toString('base64'); if(b) out.b64.push(b); return; }
+			if(typeof v==='string'){
+				if(out.strs.length<12) out.strs.push(v.slice(0,400));
+				if(v.length>=4&&v.length%4===0&&/^[A-Za-z0-9+/]+={0,2}$/.test(v)) out.b64.push(v);
+				return;
+			}
+			if(typeof v==='number'||typeof v==='boolean'){ if(out.vals.length<12) out.vals.push(String(v)); return; }
+			if(typeof v!=='object') return;
+			try{
+				['result','errMsg','retCode','code','error','message','resId','requestId','seq','cmd'].forEach(function(k){ if(v[k]!==undefined&&v[k]!==null&&out.fields[k]===undefined) out.fields[k]=String(v[k]).slice(0,300); });
+				var ks=Object.keys(v).slice(0,50);
+				for(var i=0;i<ks.length;i++){
+					var k=ks[i]; if(k==='transInfoMap') continue;
+					var val=null; try{ val=v[k]; }catch(e){ continue; }
+					collectCandidates(val,out,depth+1);
+					if(typeof val==='string'&&out.strs.length<12) out.strs.push(k+'='+val.slice(0,250));
+				}
+			}catch(e){}
+		}
+		diag.ecdhInit='';
+		try{ if(ecdh&&typeof ecdh.init==='function'){ var ir=ecdh.init(); diag.ecdhInit=String(ir); if(ir&&typeof ir.then==='function'){ ir.then(function(v){diag.ecdhInitResolved=String(v);},function(e){diag.ecdhInitRejected=String(e).slice(0,200);}); } } }catch(e){ diag.ecdhInitErr=String(e).slice(0,250); }
+		diag.deviceInfo='';
+		try{
+			var eng=null; if(w&&w.NodeIQQNTWrapperEngine&&typeof w.NodeIQQNTWrapperEngine.get==='function'){ eng=w.NodeIQQNTWrapperEngine.get(); }
+			if(eng&&typeof eng.getDeviceInfo==='function'){
+				var dev=eng.getDeviceInfo(); diag.deviceInfo=String(JSON.stringify(dev)).slice(0,400);
+				var guid=dev&&(dev.guid||dev.deviceGuid||dev.machineId);
+				if(guid&&ecdh&&typeof ecdh.setGuid==='function'){ try{ ecdh.setGuid(String(guid)); diag.setGuid='ok'; }catch(e){ diag.setGuid='err:'+String(e).slice(0,120); } }
+			}
+		}catch(e){ diag.deviceInfo='err:'+String(e).slice(0,160); }
+		if(ecdh&&typeof ecdh.sendSSORequest==='function'){
+			var hexData='` + hexData + `';
+			var reqBytes=Buffer.from(hexData,'hex');
+			var b64Data=reqBytes.toString('base64');
+			var rawData=reqBytes.toString('latin1');
+			var dataVars=[{tag:'hex',v:hexData},{tag:'b64',v:b64Data},{tag:'raw',v:rawData},{tag:'empty',v:''}];
+			var vecVars=[{tag:'reqBuf',v:reqBytes},{tag:'reqU8',v:new Uint8Array(reqBytes)},{tag:'emptyU8',v:new Uint8Array(0)},{tag:'emptyStr',v:''}];
+			var svcVars=[0,1];
+			for(var si=0;si<svcVars.length;si++) for(var di=0;di<dataVars.length;di++) for(var vi=0;vi<vecVars.length;vi++){
+				(function(svc,dv,vv){
+					var tag='ecdh_s'+svc+'_'+dv.tag+'_'+vv.tag;
+					var rec={tag:tag,state:'pending'}; ecdhCalls.push(rec);
+					try{
+						var ret=ecdh.sendSSORequest('trpc.group.long_msg_interface.MsgService.SsoSendLongMsg',svc,dv.v,vv.v);
+						if(ret&&typeof ret.then==='function'){
+							ret.then(function(v){ try{ var out={b64:[],strs:[],vals:[],fields:{}}; collectCandidates(v,out,0); rec.state='resolved'; rec.out=out; }catch(e){ rec.state='resolved'; } }, function(er){ rec.state='rejected'; rec.err=String(er).slice(0,400); });
+						} else { rec.state='sync'; try{ var out2={b64:[],strs:[],vals:[],fields:{}}; collectCandidates(ret,out2,0); rec.out=out2; }catch(e){} }
+					}catch(ex){ rec.state='throw'; rec.err=String(ex).slice(0,400); }
+				})(svcVars[si],dataVars[di],vecVars[vi]);
+			}
+		} else if(ecdh) { diag.ecdhErr='no-sendSSORequest'; } else { diag.ecdhErr='no-ecdh-service'; }
+		try{
+			var ms=null; try{ if(typeof s.getMsgService==='function') ms=s.getMsgService(); }catch(e){}
+			if(ms&&typeof ms.sendSsoCmdReqByContend==='function'){
+				var recS={tag:'contend_exact',state:'pending'}; ecdhCalls.push(recS);
+				try{
+					var retS=ms.sendSsoCmdReqByContend('trpc.group.long_msg_interface.MsgService.SsoSendLongMsg', Buffer.from(hexData,'hex'));
+					if(retS&&typeof retS.then==='function'){
+						retS.then(function(v){ try{ var outS={b64:[],strs:[],vals:[],fields:{}}; collectCandidates(v,outS,0); recS.state='resolved'; recS.out=outS; }catch(e){ recS.state='resolved'; } }, function(er){ recS.state='rejected'; recS.err=String(er).slice(0,400); });
+					} else { recS.state='sync'; try{ var outS2={b64:[],strs:[],vals:[],fields:{}}; collectCandidates(retS,outS2,0); recS.out=outS2; }catch(e){} }
+				}catch(ex){ recS.state='throw'; recS.err=String(ex).slice(0,400); }
+			}
+		}catch(e){}
+		var started=Date.now();
+		var timer=setInterval(function(){
+			try{
+				if(globalThis.__goqUploadRes&&globalThis.__goqUploadRes.done){ clearInterval(timer); return; }
+				var pending=false; var cands=[];
+				for(var ei2=0;ei2<ecdhCalls.length;ei2++){ var ec=ecdhCalls[ei2]; if(ec.state==='pending'){ pending=true; } if(ec.out&&ec.out.b64&&ec.out.b64.length){ for(var bi=0;bi<ec.out.b64.length&&cands.length<60;bi++){ if(cands.indexOf(ec.out.b64[bi])<0) cands.push(ec.out.b64[bi]); } } }
+				if(cands.length>0){ globalThis.__goqEcdhResult={done:true,candidates:cands,trials:ecdhCalls}; globalThis.__goqUploadRes={done:true,requestId:requestId,candidates:cands,via:'ecdh',diag:diag,trials:ecdhCalls.map(function(x){return {tag:x.tag,state:x.state,err:x.err||'',fields:(x.out&&x.out.fields)||null};})}; clearInterval(timer); return; }
+				if(!pending&&ecdhCalls.length>0){ globalThis.__goqEcdhResult={done:true,candidates:cands,trials:ecdhCalls}; }
+				if(Date.now()-started>20000){ globalThis.__goqUploadRes={done:true,timeout:true,candidates:cands,diag:diag,replies:replies.slice(-4),trials:ecdhCalls.map(function(x){return {tag:x.tag,state:x.state,err:x.err||'',fields:(x.out&&x.out.fields)||null};})}; clearInterval(timer); return; }
+				if(Date.now()-started>8000&&replies.length>0){
+					for(var i=replies.length-1;i>=0;i--){ var r=replies[i]; if(r&&r.b64&&JSON.stringify(r.strings||[]).indexOf('long_msg_interface')>=0){ globalThis.__goqUploadRes={done:true,requestId:requestId,b64:r.b64,matched:false,result:(r.trpcRetCode||r.ssoRetCode||''),errMsg:r.errorMsg||'',codes:r,diag:diag}; clearInterval(timer); return; } }
+				}
+			}catch(e){}
+		},200);
+		try{
+			var opt={sendTimeout:15000,sendTimeoutOnSlowNet:15000,resendNum:1,sendOptions:1,reqTargetAccountType:1,account:'` + account + `',accountType:1,transInfoMap:new Map()};
+			var p=m.sendMsfRequest.call(m,requestId,'trpc.group.long_msg_interface.MsgService.SsoSendLongMsg',Buffer.from('` + hexData + `','hex'),opt);
+			if(p&&typeof p.then==='function'){ p.then(function(v){ try{ if(v!==undefined&&v!==null){ var rep=extract([v]); if(rep&&rep.b64&&!globalThis.__goqUploadRes.done){ globalThis.__goqUploadRes={done:true,requestId:requestId,b64:rep.b64,matched:true,result:(rep.trpcRetCode||rep.ssoRetCode||''),errMsg:rep.errorMsg||'',codes:rep}; } } }catch(e){} },function(er){ if(!globalThis.__goqUploadRes.done) globalThis.__goqUploadRes={done:true,err:String(er).slice(0,300),diag:diag}; }); }
+		}catch(ex){ globalThis.__goqUploadRes={done:true,err:String(ex).slice(0,300),diag:diag}; }
+		return 'fired';
+	}catch(ex){return 'EXC '+String(ex).slice(0,180);}})()`
+	out, err := evalJS(a.napi, setup)
+	if err != nil || out != "fired" {
+		return nil, fmt.Errorf("uploadLongMsg raw MSF setup failed: %s (%v)", out, err)
+	}
+	deadline := time.Now().Add(21 * time.Second)
+	for time.Now().Before(deadline) {
+		js, jerr := evalJS(a.napi, `return JSON.stringify(globalThis.__goqUploadRes||{});`)
+		if jerr == nil && js != "" {
+			var res map[string]any
+			if json.Unmarshal([]byte(js), &res) == nil {
+				if done, _ := res["done"].(bool); done {
+					if errMsg, _ := res["err"].(string); errMsg != "" {
+						return nil, fmt.Errorf("uploadLongMsg raw MSF failed: %s", errMsg)
+					}
+					if to, _ := res["timeout"].(bool); to {
+						diagLog(fmt.Sprintf("uploadLongMsg raw MSF timeout res=%s", truncateRunes(js, 2000)))
+						return nil, fmt.Errorf("uploadLongMsg raw MSF timed out: %s", truncateRunes(js, 2000))
+					}
+					b64, _ := res["b64"].(string)
+					result, _ := res["result"].(string)
+					errMsg, _ := res["errMsg"].(string)
+					cands := []string{}
+					if list, ok := res["candidates"].([]any); ok {
+						for _, item := range list {
+							if s, ok := item.(string); ok && s != "" {
+								cands = append(cands, s)
+							}
+						}
+					}
+					if b64 != "" {
+						cands = append([]string{b64}, cands...)
+					}
+					if len(cands) == 0 {
+						diagLog(fmt.Sprintf("uploadLongMsg raw MSF empty res=%s", truncateRunes(js, 2000)))
+						return nil, fmt.Errorf("uploadLongMsg raw MSF returned no payload: %s", truncateRunes(js, 2000))
+					}
+					if via, _ := res["via"].(string); via == "ecdh" {
+						diagJSON, _ := json.Marshal(res["trials"])
+						diagLog(fmt.Sprintf("uploadLongMsg via=ecdh candidates=%d trials=%s", len(cands), truncateRunes(string(diagJSON), 1800)))
+					}
+					return map[string]any{"rsp": cands[0], "candidates": cands, "result": result, "errMsg": errMsg}, nil
+				}
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("uploadLongMsg raw MSF timed out")
+}
+
+// buildMultiForwardMsg asks QQ to build/upload a forward card element from stored messages.
+func (a *msgAtom) buildMultiForwardMsg(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	ids := argStrings(args, 2)
+	if ids == nil {
+		ids = []string{}
+	}
+	idsJSON, _ := json.Marshal(ids)
+	peerJSON, _ := json.Marshal(map[string]any{
+		"chatType": argInt(args, 0),
+		"peerUid":  argString(args, 1),
+		"guildId":  "",
+	})
+	reqJSON, _ := json.Marshal(map[string]any{
+		"srcMsgIds":  json.RawMessage(idsJSON),
+		"srcContact": json.RawMessage(peerJSON),
+	})
+	setup := `return (function(){try{
+		var w=globalThis.__goqWrapperFound;
+		var s=globalThis.__goqLiveSess||globalThis.__bf_sess;
+		if(!s&&w&&w.NodeIQQNTWrapperSession){
+			var C=w.NodeIQQNTWrapperSession;
+			var g=C.getNTWrapperSession||C.get||C.getSession;
+			if(g){ var ids=['nt_1','nt_2','nt_3','nt_4','nt_5']; for(var i=0;i<ids.length;i++){try{var t=g(ids[i]); if(t){s=t;break;}}catch(e){}} }
+		}
+		if(!s) return 'ERR no-session';
+		var m=null; try{ if(typeof s.getMsgService==='function') m=s.getMsgService(); }catch(ex){}
+		if(!m||typeof m.buildMultiForwardMsg!=='function') return 'ERR no-build';
+		function pack(v){ try{ return JSON.stringify(v, function(k,x){ if(typeof x==='bigint') return String(x); if(x instanceof Uint8Array) return {__u8:Array.prototype.slice.call(x,0,64)}; return x; }); }catch(e){ return JSON.stringify({serErr:String(e).slice(0,200)}); } }
+		globalThis.__goqBuildRes={done:false};
+		var req=` + string(reqJSON) + `;
+		try{
+			var r=m.buildMultiForwardMsg(req);
+			if(r&&typeof r.then==='function'){
+				r.then(function(v){ globalThis.__goqBuildRes={done:true,txt:pack(v)}; },function(e){ globalThis.__goqBuildRes={done:true,err:String(e).slice(0,400)}; });
+				setTimeout(function(){ if(!globalThis.__goqBuildRes.done) globalThis.__goqBuildRes={done:true,timeout:true}; },8000);
+			} else { globalThis.__goqBuildRes={done:true,txt:pack(r)}; }
+		}catch(ex){ globalThis.__goqBuildRes={done:true,err:String(ex).slice(0,400)}; }
+		return 'fired';
+	}catch(ex){return 'EXC '+String(ex).slice(0,180);}})()`
+	out, err := evalJS(a.napi, setup)
+	if err != nil || out != "fired" {
+		return nil, fmt.Errorf("buildMultiForwardMsg setup failed: %s (%v)", out, err)
+	}
+	deadline := time.Now().Add(9 * time.Second)
+	for time.Now().Before(deadline) {
+		js, jerr := evalJS(a.napi, `return JSON.stringify(globalThis.__goqBuildRes||{});`)
+		if jerr == nil && js != "" {
+			var res map[string]any
+			if json.Unmarshal([]byte(js), &res) == nil {
+				if done, _ := res["done"].(bool); done {
+					if errMsg, _ := res["err"].(string); errMsg != "" {
+						return nil, fmt.Errorf("buildMultiForwardMsg failed: %s", errMsg)
+					}
+					if to, _ := res["timeout"].(bool); to {
+						return nil, fmt.Errorf("buildMultiForwardMsg timed out")
+					}
+					txt, _ := res["txt"].(string)
+					var value any
+					if json.Unmarshal([]byte(txt), &value) != nil {
+						return nil, fmt.Errorf("buildMultiForwardMsg result decode failed")
+					}
+					return value, nil
+				}
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("buildMultiForwardMsg timed out")
 }
 
 // multiForwardMsg forwards existing QQ server message ids into a destination.

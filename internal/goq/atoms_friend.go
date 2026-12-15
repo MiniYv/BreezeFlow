@@ -11,6 +11,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,40 @@ type friendAtom struct {
 	// that queue when QQ's JS thread is busy. The cached refs are never released
 	// (same as the C-held session/msgs refs).
 	services sync.Map
+	// detailCache holds full profiles filled in the background; detailQueue is
+	// a single sequential worker so native calls never pile up on the bridge.
+	detailCache    sync.Map
+	detailMiss     sync.Map
+	detailInFlight sync.Map
+	detailQueue    chan detailJob
+	detailOnce     sync.Once
+	// loginCache holds OIDB login-day counts filled in the background.
+	loginCache    sync.Map
+	loginMiss     sync.Map
+	loginInFlight sync.Map
+	loginQueue    chan loginJob
+	loginOnce     sync.Once
+}
+
+type detailJob struct {
+	key    string
+	uids   []string
+	source int
+}
+
+type loginJob struct {
+	key  string
+	uins []string
+}
+
+type detailCacheEntry struct {
+	value map[string]any
+	exp   int64
+}
+
+type loginCacheEntry struct {
+	days int32
+	exp  int64
 }
 
 // fillSem limits concurrent background fills. The bridge is single-slot, so
@@ -57,6 +92,14 @@ var fillSem = make(chan struct{}, 6)
 // batches stretch every napi primitive to ~1s and starve list atoms. One at a
 // time keeps the bridge responsive; fills start on demand from coreInfo only.
 var profileFillSem = make(chan struct{}, 1)
+
+// profileCollectFn caches the __goqCollectProfileEvents JS helper so KSERVER
+// profile fills poll it without re-running the Function constructor.
+var (
+	profileCollectOnce sync.Once
+	profileCollectFn   NapiValue
+	profileCollectErr  error
+)
 
 // friendCacheInvalidate drops the buddyList/coreInfo caches when QQ reports a
 // buddy-list change. registerFriend wires it to the friendAtom; the buddy
@@ -76,6 +119,8 @@ func registerFriend(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["uinFromUid"] = a.uinFromUid
 	actions["buddyList"] = a.buddyList
 	actions["coreInfo"] = a.coreInfo
+	actions["profileDetails"] = a.profileDetails
+	actions["loginDays"] = a.loginDays
 	actions["strangerProfile"] = a.strangerProfile
 	actions["buddyNick"] = a.buddyNick
 	actions["buddyRemark"] = a.buddyRemark
@@ -1068,6 +1113,608 @@ func (a *friendAtom) strangerProfile(params json.RawMessage) (any, error) {
 	return map[string]any{}, nil
 }
 
+// hashKey builds a short stable property key for pending native fills.
+func hashKey(prefix string, parts ...string) string {
+	h := fnv.New64a()
+	for _, p := range parts {
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{0})
+	}
+	return fmt.Sprintf("%s%x", prefix, h.Sum64())
+}
+
+// readGlobalMapString reads a string value from globalThis[mapName][key].
+func readGlobalMapString(eng *Engine, mapName, key string) string {
+	g, err := eng.GetGlobal()
+	if err != nil || g == 0 {
+		release(g)
+		return ""
+	}
+	defer release(g)
+	m, err := eng.GetNamedProperty(g, mapName)
+	if err != nil || m == 0 || isNullishValue(eng, m) {
+		release(m)
+		return ""
+	}
+	defer release(m)
+	v, err := eng.GetNamedProperty(m, key)
+	if err != nil || v == 0 {
+		release(v)
+		return ""
+	}
+	defer release(v)
+	if isNullishValue(eng, v) {
+		return ""
+	}
+	s, err := eng.ReadString(v)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+const (
+	detailFillBudget        = 3 * time.Second
+	kserverDetailFillBudget = 8 * time.Second
+	kserverDetailChunk      = 5
+	detailMissTTL           = 60 * time.Second
+	detailTTL               = 30 * time.Minute
+	loginFillBudget         = 3 * time.Second
+	loginMissTTL            = 60 * time.Second
+	loginTTL                = 30 * time.Minute
+)
+
+// profileDetails returns cached full profiles and schedules missing uids for a
+// single background worker; the hot path never waits on native promises.
+func (a *friendAtom) profileDetails(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	uids := argStrings(args, 0)
+	source := argInt(args, 1)
+	out := make([]any, 0, len(uids))
+	missing := make([]string, 0)
+	now := time.Now().Unix()
+	for _, uid := range uids {
+		if uid == "" {
+			continue
+		}
+		if v, ok := a.detailCache.Load(uid); ok {
+			if ent, ok := v.(detailCacheEntry); ok && now < ent.exp {
+				out = append(out, map[string]any{"key": uid, "value": ent.value})
+				continue
+			}
+			a.detailCache.Delete(uid)
+		}
+		missing = append(missing, uid)
+	}
+	if len(missing) > 0 && a.napi != nil {
+		a.enqueueDetail(missing, source)
+	}
+	return out, nil
+}
+
+func (a *friendAtom) enqueueDetail(uids []string, source int) {
+	parts := make([]string, 0, len(uids)+1)
+	parts = append(parts, strconv.Itoa(source))
+	parts = append(parts, uids...)
+	key := hashKey("d", parts...)
+	if exp, ok := a.detailMiss.Load(key); ok {
+		if t, ok := exp.(int64); ok && time.Now().Unix() < t {
+			return
+		}
+	}
+	if _, loaded := a.detailInFlight.LoadOrStore(key, true); loaded {
+		return
+	}
+	a.detailOnce.Do(func() {
+		a.detailQueue = make(chan detailJob, 256)
+		go a.detailLoop()
+		go a.detailLoop()
+	})
+	select {
+	case a.detailQueue <- detailJob{key: key, uids: uids, source: source}:
+	default:
+		a.detailInFlight.Delete(key)
+	}
+}
+
+func (a *friendAtom) detailLoop() {
+	for job := range a.detailQueue {
+		a.runDetailJob(job)
+	}
+}
+
+func (a *friendAtom) markDetailMiss(key string) {
+	a.detailMiss.Store(key, time.Now().Add(detailMissTTL).Unix())
+	diagLog(fmt.Sprintf("profileDetails miss key=%s", key))
+}
+
+func (a *friendAtom) runDetailJob(job detailJob) {
+	defer a.detailInFlight.Delete(job.key)
+	if a.napi == nil {
+		a.markDetailMiss(job.key)
+		return
+	}
+	p, err := a.profileService()
+	if err != nil {
+		a.markDetailMiss(job.key)
+		return
+	}
+	// profileService is a cached pinned ref; never release it.
+	if err := ensureJSQueue(a.napi); err != nil {
+		a.markDetailMiss(job.key)
+		return
+	}
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		a.markDetailMiss(job.key)
+		return
+	}
+	fn, err := a.napi.GetNamedProperty(g, "__goqRequestDetail")
+	if err != nil || fn == 0 || isNullishValue(a.napi, fn) {
+		release(fn)
+		release(g)
+		a.markDetailMiss(job.key)
+		return
+	}
+	uidsV, err := a.ser.goToJS(job.uids)
+	if err != nil {
+		release(fn)
+		release(g)
+		a.markDetailMiss(job.key)
+		return
+	}
+	srcV, err := a.napi.Int32(int32(job.source))
+	if err != nil {
+		release(uidsV)
+		release(fn)
+		release(g)
+		a.markDetailMiss(job.key)
+		return
+	}
+	keyV, err := a.napi.String(job.key)
+	if err != nil {
+		release(uidsV)
+		release(srcV)
+		release(fn)
+		release(g)
+		a.markDetailMiss(job.key)
+		return
+	}
+	res, cerr := a.napi.CallFunction(g, fn, []NapiValue{p, uidsV, srcV, keyV})
+	release(res)
+	release(uidsV)
+	release(srcV)
+	release(keyV)
+	release(fn)
+	release(g)
+	if cerr != nil {
+		diagLog(fmt.Sprintf("profileDetails request err=%v", cerr))
+		a.markDetailMiss(job.key)
+		return
+	}
+	if job.source == 1 {
+		a.runDetailServer(job)
+		return
+	}
+	deadline := time.Now().Add(detailFillBudget)
+	for time.Now().Before(deadline) {
+		if es := readGlobalMapString(a.napi, "__goqDetailErr", job.key); es != "" {
+			diagLog(fmt.Sprintf("profileDetails js err=%s", truncateRunes(es, 160)))
+			a.markDetailMiss(job.key)
+			return
+		}
+		if rs := readGlobalMapString(a.napi, "__goqDetailRes", job.key); rs != "" {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(rs), &parsed) == nil {
+				exp := time.Now().Add(detailTTL).Unix()
+				seen := make(map[string]bool, len(parsed))
+				stored := 0
+				for uid, v := range parsed {
+					if m, ok := v.(map[string]any); ok && len(m) > 0 {
+						a.detailCache.Store(uid, detailCacheEntry{value: m, exp: exp})
+						seen[uid] = true
+						stored++
+					}
+				}
+				if stored > 0 {
+					var missing []string
+					for _, uid := range job.uids {
+						if !seen[uid] {
+							missing = append(missing, uid)
+						}
+					}
+					if len(missing) > 0 {
+						if job.source == 0 {
+							// Local store answered only part of the batch; ask the
+							// server source for the rest in small chunks so each
+							// server fetch settles within one fill budget.
+							for start := 0; start < len(missing); start += kserverDetailChunk {
+								end := start + kserverDetailChunk
+								if end > len(missing) {
+									end = len(missing)
+								}
+								a.enqueueDetail(missing[start:end], 1)
+							}
+						} else {
+							mkeyParts := append([]string{"1"}, missing...)
+							a.detailMiss.Store(hashKey("d", mkeyParts...), time.Now().Add(detailMissTTL).Unix())
+						}
+					}
+					diagLog(fmt.Sprintf("profileDetails stored=%d missing=%d source=%d", stored, len(missing), job.source))
+					return
+				}
+			}
+			a.markDetailMiss(job.key)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	a.markDetailMiss(job.key)
+}
+
+// collectDetailEvents snapshots the KSERVER profile events the JS listener
+// queued for this job, returning matched {uid: profile} JSON or "" when none.
+func (a *friendAtom) collectDetailEvents(key string) (string, error) {
+	profileCollectOnce.Do(func() {
+		if err := ensureJSQueue(a.napi); err != nil {
+			profileCollectErr = err
+			return
+		}
+		g, err := a.napi.GetGlobal()
+		if err != nil {
+			profileCollectErr = err
+			return
+		}
+		defer release(g)
+		fn, err := a.napi.GetNamedProperty(g, "__goqCollectProfileEvents")
+		if err != nil || fn == 0 || isNullishValue(a.napi, fn) {
+			release(fn)
+			profileCollectErr = fmt.Errorf("__goqCollectProfileEvents missing")
+			return
+		}
+		protectRef(fn)
+		profileCollectFn = fn
+	})
+	if profileCollectErr != nil {
+		return "", profileCollectErr
+	}
+	keyV, err := a.napi.String(key)
+	if err != nil {
+		return "", err
+	}
+	defer release(keyV)
+	return callJSString(a.napi, profileCollectFn, keyV)
+}
+
+// runDetailServer collects KSERVER profiles from onUserDetailInfoChanged events;
+// the server source delivers data via the profile listener, not the promise.
+func (a *friendAtom) runDetailServer(job detailJob) {
+	exp := time.Now().Add(detailTTL).Unix()
+	seen := make(map[string]bool, len(job.uids))
+	deadline := time.Now().Add(kserverDetailFillBudget)
+	for time.Now().Before(deadline) {
+		s, err := a.collectDetailEvents(job.key)
+		if err == nil && s != "" {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(s), &parsed) == nil {
+				for uid, v := range parsed {
+					if m, ok := v.(map[string]any); ok && len(m) > 0 {
+						a.detailCache.Store(uid, detailCacheEntry{value: m, exp: exp})
+						seen[uid] = true
+					}
+				}
+			}
+		}
+		if len(seen) >= len(job.uids) {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	missing := 0
+	for _, uid := range job.uids {
+		if !seen[uid] {
+			missing++
+		}
+	}
+	fired := readGlobalMapString(a.napi, "__goqProfileFired", job.key)
+	diagLog(fmt.Sprintf("profileDetails stored=%d missing=%d source=%d fired=%s", len(seen), missing, job.source, truncateRunes(fired, 60)))
+	if len(seen) == 0 {
+		a.markDetailMiss(job.key)
+	}
+}
+
+// msgService resolves the live message service for raw SSO requests.
+func (a *friendAtom) msgService() (NapiValue, error) {
+	if s, err := a.sess(); err == nil && s != 0 {
+		if m, merr := a.napi.CallMethod(s, "getMsgService"); merr == nil && m != 0 {
+			switch a.ser.jsTag(m) {
+			case "[object Null]", "[object Undefined]":
+				release(m)
+			default:
+				return m, nil
+			}
+		}
+	}
+	if m, err := a.napi.LiveMsgs(); err == nil && m != 0 {
+		return m, nil
+	}
+	return 0, fmt.Errorf("msg service unavailable")
+}
+
+// loginDaysJSON finds the embedded JSON string in either a raw reply or an OIDB envelope.
+func loginDaysJSON(raw []byte) string {
+	var walk func(map[uint64]any, int) string
+	walk = func(m map[uint64]any, depth int) string {
+		if depth > 3 {
+			return ""
+		}
+		for _, v := range m {
+			if b, ok := v.([]byte); ok {
+				s := strings.TrimSpace(string(b))
+				if strings.HasPrefix(s, "{") && strings.Contains(s, "msg_rsp_basic_info") {
+					return s
+				}
+			}
+		}
+		for _, v := range m {
+			if b, ok := v.([]byte); ok && len(b) > 0 {
+				if s := walk(pbDecode(b), depth+1); s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	return walk(pbDecode(raw), 0)
+}
+
+// extractLoginDays walks arbitrary response JSON for uin/login-day entries.
+func extractLoginDays(v any, out map[string]int32) {
+	switch x := v.(type) {
+	case []any:
+		for _, e := range x {
+			extractLoginDays(e, out)
+		}
+	case map[string]any:
+		var uin string
+		for _, k := range []string{"uint64_uin", "uin", "uint64_request_uin"} {
+			if u, ok := x[k]; ok && u != nil {
+				uin = strAny(u)
+				if uin != "" {
+					break
+				}
+			}
+		}
+		var days int32
+		hasDays := false
+		for _, k := range []string{"uint32_login_days", "login_days", "uint32_login_day"} {
+			if d, ok := x[k]; ok && d != nil {
+				switch n := d.(type) {
+				case json.Number:
+					if i, err := n.Int64(); err == nil {
+						days = int32(i)
+						hasDays = true
+					}
+				default:
+					days = int32Any(n)
+					hasDays = true
+				}
+				break
+			}
+		}
+		if uin != "" && hasDays {
+			out[uin] = days
+		}
+		for _, e := range x {
+			extractLoginDays(e, out)
+		}
+	}
+}
+
+// loginDays returns cached login-day counts and schedules missing uins.
+func (a *friendAtom) loginDays(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	uins := argStrings(args, 0)
+	out := make(map[string]any, len(uins))
+	missing := make([]string, 0)
+	now := time.Now().Unix()
+	for _, u := range uins {
+		d := digitsOnly(u)
+		if d == "" {
+			continue
+		}
+		if v, ok := a.loginCache.Load(d); ok {
+			if ent, ok := v.(loginCacheEntry); ok && now < ent.exp {
+				out[d] = ent.days
+				continue
+			}
+		}
+		missing = append(missing, d)
+	}
+	if len(missing) > 0 && a.napi != nil {
+		a.enqueueLogin(missing)
+	}
+	return out, nil
+}
+
+func (a *friendAtom) enqueueLogin(uins []string) {
+	key := hashKey("l", uins...)
+	if exp, ok := a.loginMiss.Load(key); ok {
+		if t, ok := exp.(int64); ok && time.Now().Unix() < t {
+			return
+		}
+	}
+	if _, loaded := a.loginInFlight.LoadOrStore(key, true); loaded {
+		return
+	}
+	a.loginOnce.Do(func() {
+		a.loginQueue = make(chan loginJob, 128)
+		go a.loginLoop()
+	})
+	select {
+	case a.loginQueue <- loginJob{key: key, uins: uins}:
+	default:
+		a.loginInFlight.Delete(key)
+	}
+}
+
+func (a *friendAtom) loginLoop() {
+	for job := range a.loginQueue {
+		a.runLoginJob(job)
+	}
+}
+
+func (a *friendAtom) markLoginMiss(key string) {
+	a.loginMiss.Store(key, time.Now().Add(loginMissTTL).Unix())
+	diagLog(fmt.Sprintf("loginDays miss key=%s", key))
+}
+
+// loginDaysRespBytes reads the SSO response body from whichever field the build
+// put it in; the group-file reader's proven list plus the native rspbuffer name.
+func (a *friendAtom) loginDaysRespBytes(v NapiValue) ([]byte, bool) {
+	for _, name := range []string{"rspbuffer", "respBuf", "resp", "data", "pbContent", "responseData", "rspBuf", "rsp_buffer", "respBuffer", "resp_buffer", "responseBuf", "rsp", "pb", "payload", "body"} {
+		pv, err := a.napi.GetNamedProperty(v, name)
+		if err != nil || pv == 0 {
+			release(pv)
+			continue
+		}
+		tag := a.ser.jsTag(pv)
+		if tag == "[object Null]" || tag == "[object Undefined]" {
+			release(pv)
+			continue
+		}
+		raw, ok := a.ser.bufferBytes(pv)
+		release(pv)
+		if ok && len(raw) > 0 {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+func (a *friendAtom) runLoginJob(job loginJob) {
+	defer a.loginInFlight.Delete(job.key)
+	if a.napi == nil {
+		a.markLoginMiss(job.key)
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString(`{"msg_req_basic_info":{"uint64_request_uin":[`)
+	first := true
+	for _, u := range job.uins {
+		d := digitsOnly(u)
+		if d == "" {
+			continue
+		}
+		if !first {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(d)
+		first = false
+	}
+	if first {
+		return
+	}
+	sb.WriteString(`]},"uint32_req_login_info":1}`)
+	// The web OIDB transport expects the OidbBase envelope around the JSON body
+	// (command=0xdef, service_type=1); the previous field-2/3 shape reached the
+	// handler but its decode failed with ErrorCode 145.
+	payload := buildOidbRequestEnvelope(0xdef, 1, []byte(sb.String()), false)
+	m, err := a.msgService()
+	if err != nil {
+		a.markLoginMiss(job.key)
+		return
+	}
+	defer release(m)
+	if err := ensureJSQueue(a.napi); err != nil {
+		a.markLoginMiss(job.key)
+		return
+	}
+	buf, err := a.ser.bufferFrom(payload)
+	if err != nil {
+		a.markLoginMiss(job.key)
+		return
+	}
+	defer release(buf)
+	cmdV, err := a.napi.String("MQUpdateSvc_com_qq_ti.web.OidbSvc.0xdef_1")
+	if err != nil {
+		a.markLoginMiss(job.key)
+		return
+	}
+	defer release(cmdV)
+	r, cerr := a.napi.CallMethod(m, "sendSsoCmdReqByContend", cmdV, buf)
+	if cerr != nil {
+		release(r)
+		diagLog(fmt.Sprintf("loginDays send err=%v", cerr))
+		a.markLoginMiss(job.key)
+		return
+	}
+	if a.ser.isPromise(r) {
+		promise := r
+		r, err = a.napi.AwaitPromise(promise)
+		release(promise)
+		if err != nil {
+			diagLog(fmt.Sprintf("loginDays await err=%v", err))
+			a.markLoginMiss(job.key)
+			return
+		}
+	}
+	defer release(r)
+	resCode, _ := a.ser.readIntField(r, "result")
+	resMsg := a.ser.readStringField(r, "errMsg")
+	if resCode != 0 {
+		diagLog(fmt.Sprintf("loginDays result=%d errMsg=%s", resCode, truncateRunes(resMsg, 160)))
+		a.markLoginMiss(job.key)
+		return
+	}
+	raw, ok := a.loginDaysRespBytes(r)
+	if !ok || len(raw) == 0 {
+		diagLog(fmt.Sprintf("loginDays no body result=%d errMsg=%s", resCode, truncateRunes(resMsg, 160)))
+		a.markLoginMiss(job.key)
+		return
+	}
+	js := loginDaysJSON(raw)
+	if js == "" {
+		diagLog(fmt.Sprintf("loginDays no json rawlen=%d head=%x", len(raw), raw[:minInt(len(raw), 64)]))
+		a.markLoginMiss(job.key)
+		return
+	}
+	dec := json.NewDecoder(strings.NewReader(js))
+	dec.UseNumber()
+	var root map[string]any
+	if derr := dec.Decode(&root); derr != nil {
+		diagLog(fmt.Sprintf("loginDays json err=%v head=%s", derr, truncateRunes(js, 200)))
+		a.markLoginMiss(job.key)
+		return
+	}
+	daysMap := map[string]int32{}
+	extractLoginDays(root, daysMap)
+	exp := time.Now().Add(loginTTL).Unix()
+	stored := 0
+	for uin, days := range daysMap {
+		a.loginCache.Store(uin, loginCacheEntry{days: days, exp: exp})
+		stored++
+	}
+	if stored == 0 {
+		diagLog(fmt.Sprintf("loginDays empty list uins=%d json=%s", len(job.uins), truncateRunes(js, 300)))
+		a.markLoginMiss(job.key)
+		if len(job.uins) > 1 {
+			// Server answered no rows for a batch; probe smaller batches.
+			half := len(job.uins) / 2
+			a.enqueueLogin(job.uins[:half])
+			a.enqueueLogin(job.uins[half:])
+		}
+	} else {
+		diagLog(fmt.Sprintf("loginDays stored=%d requested=%d", stored, len(job.uins)))
+	}
+}
+
 func (a *friendAtom) strangerProfileSync(args []any) any {
 	p, err := a.profileService()
 	if err != nil {
@@ -1128,6 +1775,9 @@ func int32Any(v any) int32 {
 	case string:
 		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 		return int32(n)
+	case json.Number:
+		n, _ := x.Int64()
+		return int32(n)
 	}
 	return 0
 }
@@ -1146,6 +1796,9 @@ func int64Any(v any) int64 {
 		return int64(x)
 	case string:
 		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n
+	case json.Number:
+		n, _ := x.Int64()
 		return n
 	}
 	return 0
@@ -1183,10 +1836,10 @@ func flattenProfile(picked map[string]any) map[string]any {
 	vas := mapAny(picked["vasInfo"])
 	ce := mapAny(picked["commonExt"])
 	ql := mapAny(picked["qqLevel"])
-	if len(ql) == 0 {
-		ql = mapAny(ce["qqLevel"])
-	}
 	level := qqLevelOf(ql)
+	if level == 0 {
+		level = qqLevelOf(mapAny(ce["qqLevel"]))
+	}
 	nick := firstStr(strAny(core["nick"]), strAny(picked["nick"]))
 	sex := int32Any(base["sex"])
 	if sex == 0 {

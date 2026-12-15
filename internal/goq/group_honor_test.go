@@ -7,7 +7,7 @@ import (
 
 func TestHonorParseModernTalkative(t *testing.T) {
 	a := &groupAtom{}
-	body := []byte(`<html><script>window.__INITIAL_STATE__={"talkativeList":[{"uin":100000009,"name":"miniyv","avatar":"https://a/1","desc":"5"}],"actorList":[{"uin":1000000003,"name":"other","avatar":"https://a/2","desc":"9"}]};</script></html>`)
+	body := []byte(`<html><script>window.__INITIAL_STATE__={"talkativeList":[{"uin":10001,"name":"miniyv","avatar":"https://a/1","desc":"5"}],"actorList":[{"uin":10002,"name":"other","avatar":"https://a/2","desc":"9"}]};</script></html>`)
 	got, err := a.honorParse(body, 1)
 	if err != nil {
 		t.Fatalf("talkative parse: %v", err)
@@ -16,7 +16,7 @@ func TestHonorParseModernTalkative(t *testing.T) {
 		t.Fatalf("talkative len=%d want 1", len(got))
 	}
 	item := got[0].(map[string]any)
-	if item["uin"] != 100000009 || item["name"] != "miniyv" || item["desc"] != "5" {
+	if item["uin"] != 10001 || item["name"] != "miniyv" || item["desc"] != "5" {
 		t.Fatalf("talkative item=%v", item)
 	}
 
@@ -28,7 +28,7 @@ func TestHonorParseModernTalkative(t *testing.T) {
 		t.Fatalf("actor len=%d want 1", len(got))
 	}
 	item = got[0].(map[string]any)
-	if item["uin"] != 1000000003 || item["name"] != "other" {
+	if item["uin"] != 10002 || item["name"] != "other" {
 		t.Fatalf("actor item=%v", item)
 	}
 }
@@ -60,13 +60,13 @@ func TestHonorParseLegacyListAndError(t *testing.T) {
 }
 
 func TestHonorArgUinAndCookieMasking(t *testing.T) {
-	if got := honorArgUin([]any{"100000009", 1}, 0, ""); got != "100000009" {
+	if got := honorArgUin([]any{"10001", 1}, 0, ""); got != "10001" {
 		t.Fatalf("string uin=%q", got)
 	}
-	if got := honorArgUin([]any{"100000009", 1, float64(1000000003)}, 2, "fallback"); got != "1000000003" {
+	if got := honorArgUin([]any{"10001", 1, float64(10002)}, 2, "fallback"); got != "10002" {
 		t.Fatalf("numeric uin=%q", got)
 	}
-	if got := honorArgUin([]any{"100000009", 1}, 2, "fallback"); got != "fallback" {
+	if got := honorArgUin([]any{"10001", 1}, 2, "fallback"); got != "fallback" {
 		t.Fatalf("fallback uin=%q", got)
 	}
 	if names := honorCookieNames("uin=o1; skey=secret; p_skey=secret2"); names != "uin,skey,p_skey" {

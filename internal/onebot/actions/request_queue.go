@@ -16,7 +16,7 @@ import (
 // "not supported", so discovery never advertises something that cannot run.
 type requestQueueHost interface {
 	// GroupSystemMsg returns group system notices (join requests, invites)
-	// already split into the LLOneBot invited_requests/join_requests shape.
+	// split into the invited_requests/join_requests shape.
 	GroupSystemMsg(ctx context.Context, status string, count int32, groupID int64, onlyPending bool) (map[string]any, error)
 	// DoubtFriendsAddRequest returns the pending suspicious-friend requests.
 	DoubtFriendsAddRequest(ctx context.Context, count int32) ([]map[string]any, error)

@@ -7,12 +7,12 @@ import (
 	"obrt/internal/protocol/frames"
 )
 
-// The two records QQ writes when this account sends to a group, captured
-// verbatim: the tray decision pairs the conversation with the chat kind, and the
-// notification carries the summary prefixed with the sender.
+// Records shaped like the pair QQ writes when this account sends to a group:
+// the tray decision pairs the conversation with the chat kind, and the
+// notification prefixes the summary with the sender name.
 const (
 	sentHintLine = `[1795350775708][Main][QLogger][system-tray/TaskBarFlash] [TaskBarFlash] getIfNeedNotify:  10003 2 1 1 false false`
-	sentNotify   = `[1795350775708][Main][QLogger][notification-audio-service/NotificationAudioService] [notificationAudioService] onRecentContactNotification triggered isArray=true length=1 name=某群 summary=：捕获源自测769`
+	sentNotify   = `[1795350775708][Main][QLogger][notification-audio-service/NotificationAudioService] [notificationAudioService] onRecentContactNotification triggered isArray=true length=1 name=某群 summary=miniyv：捕获源自测769`
 )
 
 func TestNotificationBecomesGroupWithSelfSender(t *testing.T) {
@@ -31,7 +31,7 @@ func TestNotificationBecomesGroupWithSelfSender(t *testing.T) {
 		t.Fatalf("chat kind not filled from the hint: %q", std.Chat)
 	}
 
-	ev, ok := toModelEventSelf(std, 10001, "", nil)
+	ev, ok := toModelEventSelf(std, 10001, "miniyv", nil)
 	if !ok {
 		t.Fatal("no event")
 	}
@@ -46,5 +46,20 @@ func TestNotificationBecomesGroupWithSelfSender(t *testing.T) {
 	}
 	if !ev.IsSelfSent() {
 		t.Fatalf("IsSelfSent false: %+v", ev)
+	}
+}
+
+func TestNotificationWithoutSenderPrefixIsNotSelfSent(t *testing.T) {
+	std := frames.Classify(`[1795350775708][Main][QLogger][notification-audio-service/NotificationAudioService] [notificationAudioService] onRecentContactNotification triggered isArray=true length=1 name=某群 summary=：捕获源自测769`)
+	if std == nil {
+		t.Fatal("notification was not classified")
+	}
+	std.Peer, std.Chat = 10003, "group"
+	ev, ok := toModelEventSelf(std, 10001, "", nil)
+	if !ok {
+		t.Fatal("no event")
+	}
+	if ev.UserID != 0 || ev.IsSelfSent() {
+		t.Fatalf("blank sender must not be claimed as self-sent: %+v", ev)
 	}
 }

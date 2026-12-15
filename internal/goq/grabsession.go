@@ -495,6 +495,13 @@ const jsQueueSetup = `return (function(){
  if(!globalThis.__goqJSPush) globalThis.__goqJSPush=function(name,args){
    var out=null;
    try{
+     if(name==='onGroupListUpdate'&&args&&args.length>1&&Array.isArray(args[1])){
+       var gl=args[1]; var pl=[];
+       for(var gi=0;gi<gl.length&&gi<2000;gi++){ try{ pl.push(__goqPickGroupEntry(gl[gi])); }catch(e){} }
+       out=JSON.stringify({name:name,args:[args[0],pl]});
+       var q0=globalThis.__goqJSQ; q0.push(out); if(q0.length>32) q0.shift();
+       return undefined;
+     }
      var seen=[];
      out=JSON.stringify({name:name,args:args},function(k,v){
        if(typeof v==='function') return undefined;
@@ -625,6 +632,7 @@ const jsQueueSetup = `return (function(){
      var ce=o(src.commonExt);
      if(!ce.qqLevel&&!ce.regTime&&!ce.country) ce=o(simple.commonExt);
      var ql=o(src.qqLevel&&typeof src.qqLevel==='object'?src.qqLevel:simple.qqLevel);
+     if(!ql.crownNum&&!ql.sunNum&&!ql.moonNum&&!ql.starNum&&!ql.penguinNum) ql=o(ce.qqLevel);
      return {
        uid:s(src.uid||core.uid), uin:s(src.uin||core.uin),
        coreInfo:{uid:s(core.uid),uin:s(core.uin),nick:s(core.nick||core.nickName),remark:s(core.remark||core.remarkName)},
@@ -656,6 +664,168 @@ const jsQueueSetup = `return (function(){
    try{ o.errMsg=v.errMsg; }catch(e){}
    try{ var d=v.data||[]; for(var i=0;i<d.length;i++){ var c=d[i]; o.categories.push({id:c.categoryId,name:c.categroyName,count:n(c.categroyMbCount),sortId:c.categorySortId,onlineCount:c.onlineCount,uids:c.buddyUids||[]}); } }catch(e){}
    return JSON.stringify(o);
+ };
+ if(!globalThis.__goqPickGroupEntry) globalThis.__goqPickGroupEntry=function(g){
+   var o={};
+   function cp(k){ try{ var v=g[k]; if(v!==undefined&&v!==null&&typeof v!=='function') o[k]=v; }catch(e){} }
+   var ks=['groupCode','groupName','memberCount','maxMember','remarkName','createTime','groupCreateTime','groupShutupExpireTime','shutUpAllTimestamp','groupMemo','richFingerMemo','groupGrade','hasMemo','isTop','isGroupFreeze','ownerUin','ownerUid','memberRole','groupStatus'];
+   for(var j=0;j<ks.length;j++) cp(ks[j]);
+   return o;
+ };
+ if(!globalThis.__goqCollectGroupDetails) globalThis.__goqCollectGroupDetails=function(root){
+   var out={}; var seen=[];
+   function s(x){ if(x===undefined||x===null) return ''; return String(x); }
+   function n(x){ var z=Number(x); return isFinite(z)?z:0; }
+   function cp(o,k){ try{ var v=o[k]; if(v!==undefined&&v!==null&&typeof v!=='function') return v; }catch(e){} return undefined; }
+   function grab(o){
+     if(!o||typeof o!=='object') return;
+     var code=s(cp(o,'groupCode')||cp(o,'group_code')||cp(o,'groupId'));
+     if(!code||!isFinite(Number(code))) return;
+     var rec=out[code]||{groupCode:code};
+     var ks=['groupName','groupCreateTime','groupGrade','groupMemo','richFingerMemo','shutUpAllTimestamp','activeMemberNum','maxMemberNum','memberNum','remarkName','groupCode','createTime'];
+     for(var i=0;i<ks.length;i++){ var v=cp(o,ks[i]); if(v!==undefined&&v!==null) rec[ks[i]]= (typeof v==='number'&&!isFinite(v))?0:v; }
+     if(rec.groupCreateTime!==undefined) rec.groupCreateTime=n(rec.groupCreateTime);
+     if(rec.groupGrade!==undefined) rec.groupGrade=n(rec.groupGrade);
+     if(rec.shutUpAllTimestamp!==undefined) rec.shutUpAllTimestamp=n(rec.shutUpAllTimestamp);
+     out[code]=rec;
+   }
+   function scan(x,d){
+     if(d>5||!x||typeof x!=='object') return;
+     if(seen.indexOf(x)>=0) return; seen.push(x);
+     try{
+       if(Object.prototype.toString.call(x)==='[object Map]'){ x.forEach(function(v){ grab(v); scan(v,d+1); }); return; }
+     }catch(e){}
+     grab(x);
+     var keys=[]; try{ keys=Object.getOwnPropertyNames(x); }catch(e){}
+     for(var i=0;i<keys.length&&i<160;i++){ try{ scan(x[keys[i]],d+1); }catch(e){} }
+     var extra=['groupInfos','groupInfoList','groupDetailInfos','groupDetailInfoList','infos','details','groupList','data','result','list','detailInfos','errInfos','groupDetails'];
+     for(var ei=0;ei<extra.length;ei++){ try{ var ev=x[extra[ei]]; if(ev&&typeof ev==='object'){ scan(ev,d+1); } }catch(e){} }
+   }
+   try{ scan(root,0); }catch(e){}
+   return JSON.stringify(out);
+ };
+ if(!globalThis.__goqProfileWant) globalThis.__goqProfileWant={};
+ if(!globalThis.__goqProfileEvents) globalThis.__goqProfileEvents=[];
+ if(!globalThis.__goqProfileListener) globalThis.__goqProfileListener={ onUserDetailInfoChanged:function(arg){
+   try{
+     var info=arg&&(arg.info||arg);
+     if(info&&info.uid){
+       var ev={uid:String(info.uid), prof:__goqPickProfile(info)};
+       globalThis.__goqProfileEvents.push(ev);
+       if(globalThis.__goqProfileEvents.length>1024) globalThis.__goqProfileEvents.shift();
+     }
+   }catch(e){}
+ }};
+ if(!globalThis.__goqCollectProfileEvents) globalThis.__goqCollectProfileEvents=function(key){
+   try{
+     var want=globalThis.__goqProfileWant[key]||[];
+     var evs=globalThis.__goqProfileEvents||[];
+     var out={}; var n=0;
+     for(var i=0;i<evs.length;i++){
+       var e=evs[i];
+       if(e&&e.uid&&want.indexOf(e.uid)>=0){ out[e.uid]=e.prof; n++; }
+     }
+     return n>0?JSON.stringify(out):'';
+   }catch(e){ return ''; }
+ };
+ if(!globalThis.__goqRequestDetail) globalThis.__goqRequestDetail=function(svc, uids, source, key){
+   try{
+     globalThis.__goqDetailRes=globalThis.__goqDetailRes||{};
+     globalThis.__goqDetailErr=globalThis.__goqDetailErr||{};
+     function fail(e){ try{ globalThis.__goqDetailErr[key]=String(e).slice(0,200); }catch(ex){} }
+     function done(r){
+       try{
+         var m=r&&r.detail; var out={};
+         if(m&&typeof m.forEach==='function'){ m.forEach(function(v,k){ try{ out[String(k)]=__goqPickProfile(v); }catch(e){} }); }
+         globalThis.__goqDetailRes[key]=JSON.stringify(out);
+       }catch(e){ fail(e); }
+     }
+     if(source===1){
+       // Server profiles arrive on onUserDetailInfoChanged, not the promise.
+       if(!globalThis.__goqProfileListenerRegistered){
+         globalThis.__goqProfileListenerRegistered=true;
+         try{ globalThis.__goqProfileListenerId=svc.addKernelProfileListener(globalThis.__goqProfileListener); globalThis.__goqProfileListenerReg='ok:'+String(globalThis.__goqProfileListenerId); }catch(e){ globalThis.__goqProfileListenerReg='err:'+String(e).slice(0,80); }
+       }
+       globalThis.__goqProfileWant[key]=uids;
+       globalThis.__goqProfileFired=globalThis.__goqProfileFired||{};
+       globalThis.__goqProfileFired[key]='fired';
+       var sp=svc.fetchUserDetailInfo('BuddyProfileStore', uids, 1, [0]);
+       if(sp&&typeof sp.then==='function'){ sp.then(function(r){ try{ globalThis.__goqProfileFired[key]='ok:'+((r&&r.result!==undefined)?String(r.result):'?'); }catch(e){} }, function(e){ try{ globalThis.__goqProfileFired[key]='err:'+String(e).slice(0,80); }catch(ex){} }); } else { try{ globalThis.__goqProfileFired[key]='sync'; }catch(e){} }
+     } else {
+       var p=svc.fetchUserDetailInfo('BuddyProfileStore', uids, source, [0]);
+       if(p&&typeof p.then==='function'){ p.then(done, fail); } else { done(p); }
+     }
+   }catch(e){ try{ globalThis.__goqDetailErr=globalThis.__goqDetailErr||{}; globalThis.__goqDetailErr[key]=String(e).slice(0,200); }catch(ex){} }
+   return '1';
+ };
+ if(!globalThis.__goqRequestLoginDays) globalThis.__goqRequestLoginDays=function(m, cmd, buf, key){
+   try{
+     globalThis.__goqSsoRes=globalThis.__goqSsoRes||{};
+     globalThis.__goqSsoErr=globalThis.__goqSsoErr||{};
+     function fail(e){ try{ globalThis.__goqSsoErr[key]=String(e).slice(0,200); }catch(ex){} }
+     function tob64(x){
+       if(!x) return '';
+       try{ if(typeof x==='string') return x; }catch(e){}
+       try{ if(typeof x.toString==='function'){ var s0=x.toString('base64'); if(s0&&/^[A-Za-z0-9+/=]+$/.test(s0)){ return s0; } } }catch(e){}
+       try{
+         var B=globalThis.Buffer;
+         if(!B){ var req=(process.mainModule&&process.mainModule.require)?process.mainModule.require:null; if(req){ B=req('buffer').Buffer; } }
+         if(!B&&typeof Buffer!=='undefined') B=Buffer;
+         if(!B) return '';
+         return B.from(x).toString('base64');
+       }catch(e){ return ''; }
+     }
+     function done(v){
+       try{
+         var raw=''; var r0=0; var em='';
+         if(v&&typeof v==='object'){ r0=(v.result||0); em=(v.errMsg||v.err||''); }
+         if(v&&(typeof v==='string'||v.length!==undefined)&&!(v.result||v.errMsg)){ raw=tob64(v); }
+         if(!raw){
+           var names=['rspbuffer','rspBuffer','rspBuf','rsp_buffer','rsp_buf','respBuffer','resp_buffer','respBuf','resp_buf','responseBuf','resp','data','pb','payload','body'];
+           for(var i=0;i<names.length;i++){ try{ var x=v&&v[names[i]]; if(x){ raw=tob64(x); if(raw) break; } }catch(e){} }
+         }
+         globalThis.__goqSsoRes[key]=JSON.stringify({result:r0,errMsg:em,b64:raw});
+       }catch(e){ fail(e); }
+     }
+     var p=m.sendSsoCmdReqByContend(cmd, buf);
+     if(p&&typeof p.then==='function'){ p.then(done, fail); } else { done(p); }
+   }catch(e){ try{ globalThis.__goqSsoErr=globalThis.__goqSsoErr||{}; globalThis.__goqSsoErr[key]=String(e).slice(0,200); }catch(ex){} }
+   return '1';
+ };
+ if(!globalThis.__goqRequestGroupDetails) globalThis.__goqRequestGroupDetails=function(svc, codes, key){
+   try{
+     globalThis.__goqGroupRes=globalThis.__goqGroupRes||{};
+     globalThis.__goqGroupErr=globalThis.__goqGroupErr||{};
+     function fail(e){ try{ globalThis.__goqGroupErr[key]=String(e).slice(0,200); }catch(ex){} }
+     function usable(s){
+       try{
+         var o=JSON.parse(s||'{}');
+         for(var k in o){ if(Object.prototype.hasOwnProperty.call(o,k)&&o[k]&&Object.keys(o[k]).length>1) return s; }
+       }catch(e){}
+       return '{}';
+     }
+     function col(r){ try{ return usable(__goqCollectGroupDetails(r)); }catch(e){ return '{}'; } }
+     var settled=false;
+     function tryBatch(arg){ return Promise.resolve().then(function(){ if(settled) return null; return svc.batchQueryCachedGroupDetailInfo(arg); }); }
+     var nums=[];
+     try{ for(var ni=0;ni<codes.length;ni++){ nums.push(Number(codes[ni])); } }catch(e){ nums=codes; }
+     var variants=[{groupCodeList:codes},{groupCodes:codes},codes,{groupCodeList:nums},{groupCodes:nums},nums];
+     var vi=0;
+     function nextVariant(){
+       if(settled||vi>=variants.length) return Promise.resolve('{}');
+       var arg=variants[vi++];
+       return tryBatch(arg).then(function(r){ var s=col(r); if(s&&s!=='{}') return s; return nextVariant(); }, function(){ return nextVariant(); });
+     }
+     var seq=nextVariant().then(function(s){
+       if(settled) return '{}';
+       if(s&&s!=='{}') return s;
+       return '{}';
+     });
+     function finish(s){ if(settled) return; settled=true; try{ globalThis.__goqGroupRes[key]=(s&&s!=='{}')?s:'{}'; }catch(e){ fail(e); } }
+     try{ setTimeout(function(){ finish('{}'); }, 3000); }catch(e){}
+     seq.then(finish, fail);
+   }catch(e){ try{ globalThis.__goqGroupErr=globalThis.__goqGroupErr||{}; globalThis.__goqGroupErr[key]=String(e).slice(0,200); }catch(ex){} }
+   return '1';
  };
  if(!globalThis.__goqSendMsg) globalThis.__goqSendMsg=function(svc, argsJSON){
    function repair(o){

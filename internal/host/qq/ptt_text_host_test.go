@@ -3,41 +3,23 @@ package qq
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
+	"fmt"
 	"strings"
 	"testing"
 )
 
-// pttTextTransport records one pttText call and returns a canned reply, so a
-// test asserts the SSO args and response parsing without a live bridge.
-type pttTextTransport func(*http.Request) (*http.Response, error)
-
-func (f pttTextTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func pttTextService(reply string, inspect func(name string, args []json.RawMessage)) *Service {
-	return &Service{http: &http.Client{Transport: pttTextTransport(func(r *http.Request) (*http.Response, error) {
-		var req struct {
-			Name string            `json:"name"`
-			Args []json.RawMessage `json:"args"`
+func pttTestService(t *testing.T, reply map[string]any) (*Service, *pipeHarness) {
+	t.Helper()
+	return startPipeService(t, func(action string, _ []json.RawMessage) (any, error) {
+		if action != "pttText" {
+			return nil, fmt.Errorf("unexpected action %s", action)
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			return nil, err
-		}
-		if inspect != nil {
-			inspect(req.Name, req.Args)
-		}
-		body, err := json.Marshal(map[string]any{"ok": true, "json": reply})
-		if err != nil {
-			return nil, err
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
-			Body: io.NopCloser(strings.NewReader(string(body)))}, nil
-	})}}
+		return reply, nil
+	})
 }
 
 func TestPttTextUnresolvableAtServiceLayer(t *testing.T) {
-	svc := pttTextService(`{}`, nil)
+	svc, _ := pttTestService(t, map[string]any{})
 	_, err := svc.PttText(context.Background(), 42)
 	if err == nil || !strings.Contains(err.Error(), "not resolvable") {
 		t.Fatalf("PttText must report the resolution gap: %v", err)
@@ -45,7 +27,7 @@ func TestPttTextUnresolvableAtServiceLayer(t *testing.T) {
 }
 
 func TestPttTransRequiresMsgID(t *testing.T) {
-	svc := pttTextService(`{}`, nil)
+	svc, _ := pttTestService(t, map[string]any{})
 	if _, err := svc.PttTrans(context.Background(), PttTransInput{}); err == nil ||
 		!strings.Contains(err.Error(), "msgId") {
 		t.Fatalf("empty msgId must be rejected: %v", err)
@@ -53,17 +35,7 @@ func TestPttTransRequiresMsgID(t *testing.T) {
 }
 
 func TestPttTransSendsSSOArgs(t *testing.T) {
-	var got map[string]any
-	var name string
-	svc := pttTextService(`{"result":0,"errMsg":"","text":"hello text"}`, func(n string, args []json.RawMessage) {
-		name = n
-		if len(args) != 1 {
-			t.Fatalf("pttText must take one arg, got %d", len(args))
-		}
-		if err := json.Unmarshal(args[0], &got); err != nil {
-			t.Fatalf("arg decode: %v", err)
-		}
-	})
+	svc, h := pttTestService(t, map[string]any{"result": 0, "errMsg": "", "text": "hello text"})
 	text, err := svc.PttTrans(context.Background(), PttTransInput{
 		IsGroup: true, MsgID: "7715972130115815020", SenderUin: 10001,
 		PeerUin: 10003, MD5Hex: "abcdef0123456789abcdef0123456789",
@@ -72,8 +44,13 @@ func TestPttTransSendsSSOArgs(t *testing.T) {
 	if err != nil || text != "hello text" {
 		t.Fatalf("PttTrans: text=%q err=%v", text, err)
 	}
-	if name != "pttText" {
-		t.Fatalf("bridge atom name: %q", name)
+	calls := h.paramsFor("pttText")
+	if len(calls) != 1 || len(calls[0]) != 1 {
+		t.Fatalf("pttText must take one arg, got %v", calls)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(calls[0][0], &got); err != nil {
+		t.Fatalf("arg decode: %v", err)
 	}
 	if got["msgId"] != "7715972130115815020" || got["senderUin"] != float64(10001) ||
 		got["peerUin"] != float64(10003) || got["md5Hex"] != "abcdef0123456789abcdef0123456789" ||
@@ -83,7 +60,7 @@ func TestPttTransSendsSSOArgs(t *testing.T) {
 }
 
 func TestPttTransMapsNativeFailure(t *testing.T) {
-	svc := pttTextService(`{"result":-1079,"errMsg":"bad md5","text":""}`, nil)
+	svc, _ := pttTestService(t, map[string]any{"result": -1079, "errMsg": "bad md5", "text": ""})
 	_, err := svc.PttTrans(context.Background(), PttTransInput{MsgID: "1", MD5Hex: "00"})
 	if err == nil || !strings.Contains(err.Error(), "-1079") {
 		t.Fatalf("native failure must be surfaced: %v", err)
@@ -91,7 +68,7 @@ func TestPttTransMapsNativeFailure(t *testing.T) {
 }
 
 func TestPttTransPendingIsError(t *testing.T) {
-	svc := pttTextService(`{"result":0,"errMsg":"","text":""}`, nil)
+	svc, _ := pttTestService(t, map[string]any{"result": 0, "errMsg": "", "text": ""})
 	_, err := svc.PttTrans(context.Background(), PttTransInput{MsgID: "1"})
 	if err == nil || !strings.Contains(err.Error(), "pending") {
 		t.Fatalf("empty inline text must be reported: %v", err)

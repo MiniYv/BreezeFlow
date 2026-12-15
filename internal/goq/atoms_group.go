@@ -36,6 +36,25 @@ type groupAtom struct {
 	gcache sync.Map
 	// fillInFlight dedups concurrent background fills for the same key.
 	fillInFlight sync.Map
+	// gdetailCache holds background-filled group detail fields; one sequential
+	// worker keeps native detail calls off the hot path.
+	gdetailCache    sync.Map
+	gdetailMiss     sync.Map
+	gdetailInFlight sync.Map
+	gdetailQueue    chan gdetailJob
+	gdetailOnce     sync.Once
+	gbatchQueue     chan []string
+	gbatchInFlight  sync.Map
+	gbatchOnce      sync.Once
+}
+
+type gdetailJob struct {
+	code string
+}
+
+type gdetailEntry struct {
+	value map[string]any
+	exp   int64
 }
 
 // groupListCacheInvalidate drops the cached group list when a group notify
@@ -57,6 +76,7 @@ func registerGroup(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["groupMemberInfo"] = a.groupMemberInfo
 	actions["groupMemberFast"] = a.groupMemberFast
 	actions["groupDetailInfo"] = a.groupDetailInfo
+	actions["groupDetails"] = a.groupDetails
 	actions["groupRemainAtTimes"] = a.groupRemainAtTimes
 	actions["groupBulletinList"] = a.groupBulletinList
 	actions["publishGroupBulletin"] = a.publishGroupBulletin
@@ -520,10 +540,178 @@ func (a *groupAtom) groupList(params json.RawMessage) (any, error) {
 	force := a.argBool(args, 0)
 	key := fmt.Sprintf("groups:%v", force)
 	diagLog(fmt.Sprintf("groupList enter force=%v key=%s", force, key))
-	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupListSync(force) }); v != nil {
+	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any {
+		res := a.groupListSync(force)
+		a.prefetchGroupDetailCodes(res)
+		return res
+	}); v != nil {
+		a.prefetchGroupDetailCodes(v)
 		return v, nil
 	}
 	return map[string]any{"groups": []any{}}, nil
+}
+
+// prefetchGroupDetailCodes schedules background detail fills for listed groups.
+func (a *groupAtom) prefetchGroupDetailCodes(res any) {
+	if a == nil || a.napi == nil {
+		return
+	}
+	m, _ := res.(map[string]any)
+	arr, _ := m["groups"].([]map[string]any)
+	codes := make([]string, 0, len(arr))
+	for _, g := range arr {
+		if code := a.toStr(g["groupCode"]); code != "" {
+			codes = append(codes, code)
+		}
+	}
+	a.scheduleGroupDetails(codes)
+}
+
+// scheduleGroupDetails filters unknown codes and starts one batch attempt.
+func (a *groupAtom) scheduleGroupDetails(codes []string) {
+	now := time.Now().Unix()
+	missing := make([]string, 0, len(codes))
+	for _, code := range codes {
+		if code == "" {
+			continue
+		}
+		if v, ok := a.gdetailCache.Load(code); ok {
+			if ent, ok := v.(gdetailEntry); ok && now < ent.exp && groupEntryComplete(ent.value) {
+				continue
+			}
+		}
+		missing = append(missing, code)
+	}
+	if len(missing) > 0 {
+		a.enqueueGroupBatch(missing)
+	}
+}
+
+func (a *groupAtom) enqueueGroupBatch(codes []string) {
+	if len(codes) == 0 {
+		return
+	}
+	key := hashKey("gb", codes...)
+	if _, loaded := a.gbatchInFlight.LoadOrStore(key, true); loaded {
+		return
+	}
+	a.gbatchOnce.Do(func() {
+		a.gbatchQueue = make(chan []string, 32)
+		go a.gbatchLoop()
+	})
+	select {
+	case a.gbatchQueue <- codes:
+	default:
+		a.gbatchInFlight.Delete(key)
+	}
+}
+
+func (a *groupAtom) gbatchLoop() {
+	for codes := range a.gbatchQueue {
+		a.runGroupBatch(codes)
+	}
+}
+
+func (a *groupAtom) scheduleSlowGroupDetails(codes []string) {
+	for _, code := range codes {
+		a.enqueueGroupDetail(code)
+	}
+}
+
+func (a *groupAtom) runGroupBatch(codes []string) {
+	key := hashKey("gb", codes...)
+	defer a.gbatchInFlight.Delete(key)
+	if a.napi == nil {
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	svc, err := a.groupService()
+	if err != nil {
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	if err := ensureJSQueue(a.napi); err != nil {
+		release(svc)
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		release(svc)
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	fn, err := a.napi.GetNamedProperty(g, "__goqRequestGroupDetails")
+	if err != nil || fn == 0 || isNullishValue(a.napi, fn) {
+		release(fn)
+		release(g)
+		release(svc)
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	codesV, err := a.ser.goToJS(codes)
+	if err != nil {
+		release(fn)
+		release(g)
+		release(svc)
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	keyV, err := a.napi.String(key)
+	if err != nil {
+		release(codesV)
+		release(fn)
+		release(g)
+		release(svc)
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	res, cerr := a.napi.CallFunction(g, fn, []NapiValue{svc, codesV, keyV})
+	release(res)
+	release(codesV)
+	release(keyV)
+	release(fn)
+	release(g)
+	release(svc)
+	if cerr != nil {
+		a.scheduleSlowGroupDetails(codes)
+		return
+	}
+	filled := map[string]bool{}
+	deadline := time.Now().Add(groupBatchBudget)
+	for time.Now().Before(deadline) {
+		if es := readGlobalMapString(a.napi, "__goqGroupErr", key); es != "" {
+			diagLog(fmt.Sprintf("groupBatch js err=%s", truncateRunes(es, 160)))
+			break
+		}
+		rs := readGlobalMapString(a.napi, "__goqGroupRes", key)
+		if rs == "" {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		var parsed map[string]map[string]any
+		if json.Unmarshal([]byte(rs), &parsed) == nil {
+			exp := time.Now().Add(groupDetailTTL).Unix()
+			for code, val := range parsed {
+				if code == "" || val == nil || !groupEntryComplete(val) {
+					continue
+				}
+				a.gdetailCache.Store(code, gdetailEntry{value: val, exp: exp})
+				filled[code] = true
+			}
+		}
+		break
+	}
+	diagLog(fmt.Sprintf("groupBatch requested=%d filled=%d", len(codes), len(filled)))
+	var remaining []string
+	for _, code := range codes {
+		if !filled[code] {
+			remaining = append(remaining, code)
+		}
+	}
+	if len(remaining) > 0 {
+		a.scheduleSlowGroupDetails(remaining)
+	}
 }
 
 func (a *groupAtom) groupListSync(force bool) any {
@@ -2440,6 +2628,253 @@ func (a *groupAtom) normalizeFastMember(mi map[string]any, uid string) map[strin
 	return out
 }
 
+const (
+	groupBatchBudget   = 3 * time.Second
+	groupDetailMissTTL = 60 * time.Second
+	groupDetailTTL     = 30 * time.Minute
+)
+
+// groupDetails returns cached detail fields and schedules missing codes for a
+// bounded background worker; it never waits on native detail promises.
+func (a *groupAtom) groupDetails(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	codes := argStrings(args, 0)
+	out := make(map[string]any, len(codes))
+	missing := make([]string, 0)
+	now := time.Now().Unix()
+	for _, code := range codes {
+		if code == "" {
+			continue
+		}
+		if v, ok := a.gdetailCache.Load(code); ok {
+			if ent, ok := v.(gdetailEntry); ok && now < ent.exp && groupEntryComplete(ent.value) {
+				out[code] = ent.value
+				continue
+			}
+		}
+		missing = append(missing, code)
+	}
+	if len(missing) > 0 && a.napi != nil {
+		a.enqueueGroupBatch(missing)
+	}
+	return out, nil
+}
+
+func (a *groupAtom) enqueueGroupDetail(code string) {
+	if code == "" {
+		return
+	}
+	if exp, ok := a.gdetailMiss.Load(code); ok {
+		if t, ok := exp.(int64); ok && time.Now().Unix() < t {
+			return
+		}
+	}
+	if _, loaded := a.gdetailInFlight.LoadOrStore(code, true); loaded {
+		return
+	}
+	a.gdetailOnce.Do(func() {
+		a.gdetailQueue = make(chan gdetailJob, 512)
+		for i := 0; i < 6; i++ {
+			go a.gdetailLoop()
+		}
+	})
+	select {
+	case a.gdetailQueue <- gdetailJob{code: code}:
+	default:
+		a.gdetailInFlight.Delete(code)
+	}
+}
+
+func (a *groupAtom) gdetailLoop() {
+	for job := range a.gdetailQueue {
+		a.fillGroupDetail(job.code)
+	}
+}
+
+func (a *groupAtom) markGroupDetailMiss(code string) {
+	a.gdetailMiss.Store(code, time.Now().Add(groupDetailMissTTL).Unix())
+	diagLog(fmt.Sprintf("groupDetails miss code=%s", code))
+}
+
+// groupDetailForFill fetches one group's native detail via a temporary listener.
+func (a *groupAtom) groupDetailForFill(svc NapiValue, code string) (map[string]any, error) {
+	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGroupDetailInfoChange")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	gcV, err := a.napi.String(code)
+	if err != nil {
+		return nil, err
+	}
+	defer release(gcV)
+	twoV, err := a.napi.Int32(2)
+	if err != nil {
+		return nil, err
+	}
+	defer release(twoV)
+	if rr, rerr := a.napi.CallMethod(svc, "getGroupDetailInfo", gcV, twoV); rerr != nil {
+		return nil, rerr
+	} else {
+		release(rr)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return nil, fmt.Errorf("group detail timeout")
+		}
+		select {
+		case ev := <-ch:
+			if ev == nil || len(ev.Args) == 0 {
+				continue
+			}
+			infoV, aerr := a.napi.argToValue(ev.Args[0])
+			if aerr != nil {
+				continue
+			}
+			detail, serr := a.ser.serValue(infoV, 0, map[uintptr]bool{})
+			release(infoV)
+			if serr != nil {
+				continue
+			}
+			m, _ := detail.(map[string]any)
+			if m != nil && a.toStr(m["groupCode"]) == code {
+				return m, nil
+			}
+		case <-time.After(remain):
+			return nil, fmt.Errorf("group detail timeout")
+		}
+	}
+}
+
+func pickGroupFillFields(detail map[string]any, pick map[string]any) {
+	for _, k := range []string{"groupCreateTime", "groupGrade", "groupMemo", "richFingerMemo", "shutUpAllTimestamp", "groupName"} {
+		if v, ok := detail[k]; ok && v != nil {
+			pick[k] = v
+		}
+	}
+}
+
+// parseGroupListenerEvent extracts a group info map from listener arguments.
+func (a *groupAtom) parseGroupListenerEvent(ev *CallbackEvent, code string) map[string]any {
+	if ev == nil || len(ev.Args) == 0 {
+		return nil
+	}
+	for _, raw := range ev.Args {
+		infoV, err := a.napi.argToValue(raw)
+		if err != nil {
+			continue
+		}
+		val, serr := a.ser.serValue(infoV, 0, map[uintptr]bool{})
+		release(infoV)
+		if serr != nil {
+			continue
+		}
+		m, _ := val.(map[string]any)
+		if m == nil {
+			continue
+		}
+		if code == "" || a.toStr(m["groupCode"]) == code {
+			return m
+		}
+	}
+	return nil
+}
+
+// groupAllInfoForFill listens for onGroupAllInfoChange after getGroupAllInfo.
+func (a *groupAtom) groupAllInfoForFill(svc NapiValue, code string) (map[string]any, error) {
+	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGroupAllInfoChange")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	gcV, err := a.napi.String(code)
+	if err != nil {
+		return nil, err
+	}
+	defer release(gcV)
+	srcV, err := a.napi.Int32(4)
+	if err != nil {
+		return nil, err
+	}
+	defer release(srcV)
+	if rr, rerr := a.napi.CallMethod(svc, "getGroupAllInfo", gcV, srcV); rerr != nil {
+		return nil, rerr
+	} else {
+		release(rr)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return nil, fmt.Errorf("group all info timeout")
+		}
+		select {
+		case ev := <-ch:
+			if m := a.parseGroupListenerEvent(ev, code); m != nil {
+				return m, nil
+			}
+		case <-time.After(remain):
+			return nil, fmt.Errorf("group all info timeout")
+		}
+	}
+}
+
+func (a *groupAtom) fillGroupDetail(code string) {
+	defer a.gdetailInFlight.Delete(code)
+	svc, err := a.groupService()
+	if err != nil {
+		a.markGroupDetailMiss(code)
+		return
+	}
+	pick := make(map[string]any, 6)
+	var aerr error
+	if allInfo, e := a.groupAllInfoForFill(svc, code); e == nil {
+		pickGroupFillFields(allInfo, pick)
+		if groupEntryComplete(pick) {
+			release(svc)
+			a.storeGroupDetail(code, pick)
+			return
+		}
+	} else {
+		aerr = e
+	}
+	detail, derr := a.groupDetailForFill(svc, code)
+	release(svc)
+	if derr == nil {
+		pickGroupFillFields(detail, pick)
+	}
+	if !groupEntryComplete(pick) {
+		diagLog(fmt.Sprintf("groupDetails incomplete code=%s allerr=%v detailerr=%v keys=%d", code, aerr, derr, len(pick)))
+		a.markGroupDetailMiss(code)
+		return
+	}
+	a.storeGroupDetail(code, pick)
+}
+
+func (a *groupAtom) storeGroupDetail(code string, pick map[string]any) {
+	a.gdetailCache.Store(code, gdetailEntry{value: pick, exp: time.Now().Add(groupDetailTTL).Unix()})
+	diagLog(fmt.Sprintf("groupDetails filled code=%s memo=%q desc=%q level=%v create=%v", code, a.toStr(pick["groupMemo"]), a.toStr(pick["richFingerMemo"]), pick["groupGrade"], pick["groupCreateTime"]))
+}
+
+// groupEntryComplete reports whether a detail entry carries every target field.
+func groupEntryComplete(v any) bool {
+	m, _ := v.(map[string]any)
+	if m == nil {
+		return false
+	}
+	for _, k := range []string{"groupCreateTime", "groupGrade", "groupMemo", "richFingerMemo", "shutUpAllTimestamp"} {
+		if _, ok := m[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // groupDetailInfo answers on a listener callback (source 2, the data-card source
 // the client itself uses), so a temporary listener collects it the way groupList
 // does.
@@ -4177,15 +4612,123 @@ func oidbCmdName(cmd, sub int) string {
 	return fmt.Sprintf("OidbSvcTrpcTcp.0x%X_%d", cmd, sub)
 }
 
-// buildOidbRequestEnvelope wraps one OIDB body in OidbBase tags.
+// oidbCmdNameLower is the lowercase-hex spelling used by the proven contend path.
+func oidbCmdNameLower(cmd, sub int) string {
+	return fmt.Sprintf("OidbSvcTrpcTcp.0x%x_%d", cmd, sub)
+}
+
+// oidbWebCmdName spells the legacy web OIDB transport that QQ routes some
+// commands through instead of OidbSvcTrpcTcp; login-days uses it live.
+func oidbWebCmdName(cmd, sub int) string {
+	return fmt.Sprintf("MQUpdateSvc_com_qq_ti.web.OidbSvc.0x%x_%d", cmd, sub)
+}
+
+// oidbResultKind labels an OIDB result for the diag stream: 145 is the
+// envelope-level "decode req failed", anything else reached the business handler.
+func oidbResultKind(n int) string {
+	if n == 145 {
+		return "decode-reject"
+	}
+	return "handler-reject"
+}
+
+// resolveOidbCmdName asks QQ's own util for the SSO command spelling and falls
+// back to the lowercase contend name only when the util returns nothing. Any
+// non-empty string is trusted verbatim, including the web transport spelling
+// (MQUpdateSvc_com_qq_ti.web.OidbSvc.*) that the trpc-only guard used to drop.
+func (a *groupAtom) resolveOidbCmdName(cmd, sub int) string {
+	if a.napi == nil {
+		return oidbCmdNameLower(cmd, sub)
+	}
+	// The returned value is tagged with its JS type so the diag stream shows
+	// exactly what QQ's routing table answered instead of silently filtering.
+	js := fmt.Sprintf(`return (function(){try{
+		var w=globalThis.__goqWrapperFound;
+		var u=w&&w.NodeQQNTWrapperUtil;
+		if(!u) return "T:no-util";
+		if(typeof u.getSsoCmdOfOidbReq!=="function") return "T:no-fn";
+		var r=u.getSsoCmdOfOidbReq(0x%x,%d);
+		if(typeof r==="string") return "S:"+r;
+		if(r&&typeof r==="object"){
+			if(typeof r.cmd==="string") return "S:"+r.cmd;
+			try{ return "O:"+JSON.stringify(r).slice(0,200); }catch(e){ return "O:?"; }
+		}
+		if(r!==undefined&&r!==null) return "V:"+String(r);
+		return "E:empty";
+	}catch(e){return "X:"+String(e).slice(0,120);}})()`, cmd, sub)
+	raw, err := evalJS(a.napi, js)
+	if err != nil {
+		diagLog(fmt.Sprintf("resolveOidbCmdName cmd=0x%x sub=%d evalErr=%v", cmd, sub, err))
+		return oidbCmdNameLower(cmd, sub)
+	}
+	diagLog(fmt.Sprintf("resolveOidbCmdName cmd=0x%x sub=%d raw=%q", cmd, sub, truncateRunes(raw, 220)))
+	if strings.HasPrefix(raw, "S:") && len(raw) > 2 {
+		return raw[2:]
+	}
+	return oidbCmdNameLower(cmd, sub)
+}
+
+// buildOidbRequestEnvelope wraps one OIDB body in the canonical OidbBase
+// envelope; zero subcommands are omitted like a proto3 encoder.
 func buildOidbRequestEnvelope(cmd, sub uint64, body []byte, uinForm bool) []byte {
 	env := pbUint(1, cmd)
-	env = append(env, pbUint(2, sub)...)
+	if sub != 0 {
+		env = append(env, pbUint(2, sub)...)
+	}
 	env = append(env, pbBytes(4, body)...)
 	if uinForm {
 		env = append(env, pbUint(12, 1)...)
 	}
 	return env
+}
+
+// isOidbPackagingError reports whether the SSO reply rejected the envelope
+// itself rather than the business request, so another envelope shape is safe.
+func isOidbPackagingError(s string) bool {
+	return strings.Contains(s, "result=145") || strings.Contains(s, "invalid pkg") ||
+		strings.Contains(s, "result=236") || strings.Contains(s, "cmd not found")
+}
+
+// sendOidbWithEnvelope tries the proven lowercase raw-body contend shape first,
+// then envelope variants; retries only on package-level rejections. The command
+// name is resolved through QQ's own getSsoCmdOfOidbReq util so a routing
+// mismatch shows up as a different name instead of a silent 145.
+func (a *groupAtom) sendOidbWithEnvelope(cmd, sub int, body []byte, defaultReserved bool) ([]byte, error) {
+	resolved := a.resolveOidbCmdName(cmd, sub)
+	type variant struct {
+		cmd     string
+		raw     bool
+		uinForm bool
+	}
+	web := oidbWebCmdName(cmd, sub)
+	variants := []variant{
+		{resolved, true, defaultReserved},
+		{resolved, false, defaultReserved},
+		{resolved, false, !defaultReserved},
+		{web, false, defaultReserved},
+		{web, false, !defaultReserved},
+		{oidbCmdName(cmd, sub), true, defaultReserved},
+		{oidbCmdName(cmd, sub), false, defaultReserved},
+		{oidbCmdName(cmd, sub), false, !defaultReserved},
+	}
+	diagLog(fmt.Sprintf("sendOidbWithEnvelope cmd=0x%x sub=%d resolved=%q variants=%d", cmd, sub, resolved, len(variants)))
+	var errs []string
+	for i, v := range variants {
+		payload := body
+		if !v.raw {
+			payload = buildOidbRequestEnvelope(uint64(cmd), uint64(sub), body, v.uinForm)
+		}
+		raw, err := a.sendSsoOidb(v.cmd, payload)
+		if err == nil {
+			return raw, nil
+		}
+		diagLog(fmt.Sprintf("sendOidbWithEnvelope variant[%d] cmd=%s raw=%v uinForm=%v err=%s", i, v.cmd, v.raw, v.uinForm, err.Error()))
+		errs = append(errs, err.Error())
+		if !isOidbPackagingError(err.Error()) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("all OIDB wire variants rejected: %s", strings.Join(errs, " | "))
 }
 
 // buildGroupFileUploadInitBody encodes OidbGroupFileReq.file (0x6D6_0).
@@ -4346,8 +4889,7 @@ func (a *groupAtom) groupFileUploadInit(params json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("groupFileUploadInit requires sha1 and md5")
 	}
 	body := buildGroupFileUploadInitBody(groupUin, folderID, fileName, fileSize, sha1Raw, md5Raw, uint32(busID))
-	env := buildOidbRequestEnvelope(0x6d6, 0, body, true)
-	raw, err := a.sendSsoOidb(oidbCmdName(0x6d6, 0), env)
+	raw, err := a.sendOidbWithEnvelope(0x6d6, 0, body, true)
 	if err != nil {
 		return nil, fmt.Errorf("group file upload init: %w", err)
 	}
@@ -4382,8 +4924,7 @@ func (a *groupAtom) privateFileUploadInit(params json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("privateFileUploadInit requires md5, sha1 and head md5")
 	}
 	body := buildPrivateFileUploadInitBody(senderUID, receiverUID, fileName, fileSize, md5Head, sha1Raw, md5Raw)
-	env := buildOidbRequestEnvelope(0xe37, 1700, body, false)
-	raw, err := a.sendSsoOidb(oidbCmdName(0xe37, 1700), env)
+	raw, err := a.sendOidbWithEnvelope(0xe37, 1700, body, false)
 	if err != nil {
 		return nil, fmt.Errorf("private file upload init: %w", err)
 	}
@@ -4436,7 +4977,18 @@ func (a *groupAtom) sendSsoOidb(cmdName string, payload []byte) ([]byte, error) 
 	}
 	defer release(v)
 	if n, ok := a.ser.readIntField(v, "result"); ok && n != 0 {
-		return nil, fmt.Errorf("sso %s result=%d %s", cmdName, n, a.ser.readStringField(v, "errMsg"))
+		msg := a.ser.readStringField(v, "errMsg")
+		// Dump whatever response body came back: 145 carries no business body
+		// (the dispatcher rejected before the handler), non-145 may carry a
+		// decodable OIDB envelope whose inner body explains the handler rejection.
+		if resp, rok := a.ssoRespBytes(v); rok && len(resp) > 0 {
+			diagLog(fmt.Sprintf("sendSsoOidb cmd=%s result=%d kind=%s errMsg=%q respHex=%s",
+				cmdName, n, oidbResultKind(n), msg, hex.EncodeToString(resp[:minInt(len(resp), 256)])))
+		} else {
+			diagLog(fmt.Sprintf("sendSsoOidb cmd=%s result=%d kind=%s errMsg=%q respEmpty=true",
+				cmdName, n, oidbResultKind(n), msg))
+		}
+		return nil, fmt.Errorf("sso %s result=%d %s", cmdName, n, msg)
 	}
 	raw, ok := a.ssoRespBytes(v)
 	if !ok || len(raw) == 0 {

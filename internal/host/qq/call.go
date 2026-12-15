@@ -147,6 +147,14 @@ func (m *CallManager) Start(ctx context.Context, userID int64, opts model.CallOp
 		return m.finish(rec, model.CallStateFailed, model.RetCallRefused, "QQ did not accept the call request: "+err.Error()), nil
 	}
 	if !boolField(out, "dispatched") {
+		if boolField(out, "pending") {
+			// The async dispatch is still running, so the outcome is ambiguous:
+			// report unverified and let the deadline watchdog free the slot.
+			state = m.transition(rec, model.CallStateUnverified, model.RetCallUnverified,
+				"AVApi dispatch still pending; invite not confirmed")
+			rec.timer = time.AfterFunc(timeout, func() { m.expire(callID) })
+			return state, nil
+		}
 		msg := "QQ main refused the AVApi/open request"
 		if extra := stringField(out, "errs"); extra != "" {
 			msg += ": " + extra
@@ -154,14 +162,8 @@ func (m *CallManager) Start(ctx context.Context, userID int64, opts model.CallOp
 		return m.finish(rec, model.CallStateFailed, model.RetCallRefused, msg), nil
 	}
 
-	// "calling" means the invite went out and the peer is ringing -- it does NOT
-	// mean the peer answered. The AV window opening is the observable sign the
-	// invite left this client; connected would require an AVSDK media session.
-	//
-	// The window either opens promptly after the AVApi dispatch or the electron
-	// route did not actually open one (the goq build). Wait only a short budget,
-	// capped by the caller's timeout, so an unconfirmed invite surfaces as an
-	// honest "unverified" state instead of hanging until the HTTP deadline.
+	// dispatched=true means the invite left this client and the peer is ringing.
+	// The AV-window probe below is optional confirmation, not a gate.
 	waitBudget := time.Duration(callPolls) * callPollInterval
 	if waitBudget <= 0 {
 		waitBudget = callPollInterval
@@ -191,15 +193,13 @@ func (m *CallManager) Start(ctx context.Context, userID int64, opts model.CallOp
 		case <-time.After(callPollInterval):
 		}
 	}
+	msg := "voice invite sent; peer ringing"
 	if window {
-		state = m.transition(rec, model.CallStateCalling, 0, "voice invite sent; peer ringing")
-	} else {
-		msg := "AV window did not open; invite not confirmed"
-		if last != nil {
-			msg += fmt.Sprintf(" (windows=%d)", intField(last, "windows"))
-		}
-		state = m.transition(rec, model.CallStateUnverified, model.RetCallUnverified, msg)
+		msg = "voice invite sent; AV window open; peer ringing"
+	} else if last != nil {
+		msg += fmt.Sprintf(" (av window not observed, windows=%d)", intField(last, "windows"))
 	}
+	state = m.transition(rec, model.CallStateCalling, 0, msg)
 	rec.timer = time.AfterFunc(timeout, func() { m.expire(callID) })
 	return state, nil
 }
