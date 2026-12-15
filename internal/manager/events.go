@@ -78,6 +78,16 @@ type ntElement struct {
 		FileName   string `json:"fileName"`
 	} `json:"multiForwardMsgElement"`
 	StructLongMsg json.RawMessage `json:"structLongMsgElement"`
+	// Markdown carries QQ's rich-text body. AI or bot messages pair it with a
+	// text element whose content is only the "…" placeholder.
+	Markdown *struct {
+		Content string `json:"content"`
+		Summary string `json:"mdSummary"`
+		Process string `json:"processMsg"`
+	} `json:"markdownElement"`
+	// Raw keeps every unknown element field so placeholder/"…" payloads can be
+	// inspected (and their real text recovered) without another struct guess.
+	Raw map[string]json.RawMessage `json:"-"`
 	// Reply carries the quoted message; QQ uses elementType 7 for it.
 	Reply *struct {
 		ReplayMsgSeq        string `json:"replayMsgSeq"`
@@ -85,6 +95,94 @@ type ntElement struct {
 		SourceMsgText       string `json:"sourceMsgText"`
 		SenderUID           string `json:"senderUidStr"`
 	} `json:"replyElement"`
+}
+
+// UnmarshalJSON keeps the decoded fields and the raw element object.
+func (el *ntElement) UnmarshalJSON(b []byte) error {
+	type alias ntElement
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*el = ntElement(a)
+	var m map[string]json.RawMessage
+	if json.Unmarshal(b, &m) == nil {
+		el.Raw = m
+	}
+	return nil
+}
+
+func isEllipsisText(s string) bool {
+	s = strings.TrimSpace(s)
+	return s == "…" || s == "..." || s == "。。。"
+}
+
+// rawElementText finds the longest text-bearing string in the raw element,
+// preferring markdown/content/summary keys and skipping file/id metadata.
+func rawElementText(el ntElement) (string, string) {
+	if len(el.Raw) == 0 {
+		return "", ""
+	}
+	b, err := json.Marshal(el.Raw)
+	if err != nil {
+		return "", ""
+	}
+	var root any
+	if err := json.Unmarshal(b, &root); err != nil {
+		return "", ""
+	}
+	best, bestKey, bestWeight := "", "", 0
+	skip := []string{"filename", "filepath", "md5", "uuid", "url", "path", "busid", "templid", "avatar"}
+	var visit func(v any, d int, kp string)
+	visit = func(v any, d int, kp string) {
+		if d > 6 {
+			return
+		}
+		switch x := v.(type) {
+		case map[string]any:
+			for k, vv := range x {
+				lk := strings.ToLower(k)
+				next := kp + "." + lk
+				if s, ok := vv.(string); ok {
+					sv := strings.TrimSpace(s)
+					if sv == "" || isEllipsisText(sv) || len(sv) < 2 {
+						continue
+					}
+					if strings.HasPrefix(sv, "{") || strings.HasPrefix(sv, "[") {
+						continue
+					}
+					bad := false
+					for _, sk := range skip {
+						if strings.Contains(lk, sk) {
+							bad = true
+							break
+						}
+					}
+					if bad || lk == "id" || strings.HasSuffix(lk, "id") || strings.Contains(lk, "nick") || strings.Contains(lk, "name") {
+						continue
+					}
+					w := len(sv)
+					if strings.Contains(next, "markdown") {
+						w += 1000
+					}
+					if strings.Contains(lk, "content") || strings.Contains(lk, "summary") || strings.Contains(lk, "text") || strings.Contains(lk, "md") {
+						w += 500
+					}
+					if w > bestWeight {
+						best, bestKey, bestWeight = sv, next, w
+					}
+				} else {
+					visit(vv, d+1, next)
+				}
+			}
+		case []any:
+			for _, e := range x {
+				visit(e, d+1, kp)
+			}
+		}
+	}
+	visit(root, 0, "")
+	return best, bestKey
 }
 
 // ntGray is the system record QQ attaches to a conversation instead of a message:
@@ -153,7 +251,8 @@ type ntMsg struct {
 	Elements []ntElement `json:"elements"`
 	// Records carries the quoted messages a reply element points at; QQ keeps
 	// their full element payload here, so a quoted forward's resid is recoverable.
-	Records []ntRecord `json:"records"`
+	Records []ntRecord      `json:"records"`
+	MsgMeta json.RawMessage `json:"msgMeta"`
 }
 
 // watchEvents drains the listener ring until the context is cancelled.
@@ -216,6 +315,9 @@ func (l *qqLink) watchEvents(ctx context.Context) {
 			l.primeSelfUID(svc, selfUIN)
 		}
 
+		if len(events) > 0 {
+			l.lastEvtUnix.Store(time.Now().Unix())
+		}
 		if len(events) > 0 && l.log != nil {
 			l.log.Debugf("events: %d drained", len(events))
 			for _, e := range events {
@@ -496,6 +598,15 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 		// learning the remote nick under that key mislabels the operator.
 	}
 
+	// QQ pairs a rich markdown body with a text element that only says "…".
+	// The markdown is the real message, so the placeholder must not be emitted.
+	hasMarkdown := false
+	for _, el := range m.Elements {
+		if el.Markdown != nil && (strings.TrimSpace(el.Markdown.Content) != "" || strings.TrimSpace(el.Markdown.Summary) != "") {
+			hasMarkdown = true
+			break
+		}
+	}
 	for _, el := range m.Elements {
 		// A system record replaces the message: recall, poke, mute and member
 		// changes all arrive this way, with no text element at all.
@@ -504,6 +615,12 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 				return ev2, true
 			}
 			continue
+		}
+		if el.Text != nil && isEllipsisText(el.Text.Content) {
+			fb, _ := rawElementText(el)
+			if hasMarkdown && fb == "" {
+				continue
+			}
 		}
 		if e, ok := elementOf(el); ok {
 			var urlRef string
@@ -561,7 +678,7 @@ func (l *qqLink) msgEvent(m ntMsg, svc *qq.Service, selfUIN int64) (model.Event,
 	}
 	for _, e := range ev.Elements {
 		switch e.Type {
-		case model.ElemText:
+		case model.ElemText, model.ElemMarkdown:
 			ev.Text += e.Text
 		case model.ElemAt:
 			// The caption keeps the mention readable in string format; the
@@ -857,6 +974,23 @@ func forwardResidFromRecords(records []ntRecord, replyServerID string) string {
 
 // elementOf converts one element, keeping anything with recognisable content.
 func elementOf(el ntElement) (model.Element, bool) {
+	if el.Text != nil && isEllipsisText(el.Text.Content) {
+		if fb, _ := rawElementText(el); fb != "" {
+			return model.Element{Type: model.ElemText, Text: fb}, true
+		}
+		if el.Markdown != nil {
+			content := el.Markdown.Content
+			if content == "" {
+				content = el.Markdown.Summary
+			}
+			if content != "" {
+				return model.Element{Type: model.ElemMarkdown, Text: content, Summary: el.Markdown.Summary}, true
+			}
+		}
+		// Last resort: keep the placeholder so the message itself is not dropped;
+		// an unknown payload shape must never make the whole message vanish.
+		return model.Element{Type: model.ElemText, Text: strings.TrimSpace(el.Text.Content)}, true
+	}
 	switch {
 	case el.Text != nil:
 		if el.Text.AtType != 0 {
@@ -886,6 +1020,15 @@ func elementOf(el ntElement) (model.Element, bool) {
 		}
 		return model.Element{Type: model.ElemReply, ReplySeq: seq,
 			ReplyServerID: el.Reply.SourceMsgIDInRecord, Text: el.Reply.SourceMsgText}, true
+	case el.Markdown != nil:
+		content := el.Markdown.Content
+		if content == "" {
+			content = el.Markdown.Summary
+		}
+		if content == "" {
+			return model.Element{}, false
+		}
+		return model.Element{Type: model.ElemMarkdown, Text: content, Summary: el.Markdown.Summary}, true
 	case el.Face != nil:
 		return model.Element{Type: model.ElemFace, FaceID: int64(el.Face.FaceIndex), Text: el.Face.FaceText}, true
 	case el.Pic != nil:

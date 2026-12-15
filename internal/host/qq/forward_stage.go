@@ -26,6 +26,12 @@ type ForwardCard struct {
 	Summary     string
 }
 
+// forwardRecentCount bounds the "before" baseline and the poll window for the
+// forward card. The new card lands at the top of the recent list, so a small
+// count is enough to tell it apart from pre-forward history; it keeps each
+// recentMsgs serialization (the slow part) short.
+const forwardRecentCount = 20
+
 // SendCustomForward stages authored nodes through QQ's normal message path.
 func (s *Service) SendCustomForward(ctx context.Context, peer Peer, nodes []CustomForwardNode, selfUIN int64) (ForwardCard, error) {
 	return s.StageCustomForward(ctx, peer, nodes, selfUIN)
@@ -75,6 +81,8 @@ type stagedMessage struct {
 	MsgSeq     string          `json:"msgSeq"`
 	MsgTime    string          `json:"msgTime"`
 	SenderUin  string          `json:"senderUin"`
+	ChatType   int             `json:"chatType"`
+	PeerUID    string          `json:"peerUid"`
 	Elements   []stagedElement `json:"elements"`
 }
 
@@ -136,7 +144,8 @@ func stagedElementRecordKey(elem stagedElement) string {
 	switch {
 	case elem.Text != nil:
 		if elem.Text.AtType != 0 {
-			identity, _ := json.Marshal([]any{elem.Text.AtType, elem.Text.AtUID, elem.Text.AtNTUID, elem.Text.Content})
+			// QQ rewrites at content to the display name on echo; target fields identify it.
+			identity, _ := json.Marshal([]any{elem.Text.AtType, elem.Text.AtUID, elem.Text.AtNTUID})
 			return "A:" + string(identity)
 		}
 		return "T:" + elem.Text.Content
@@ -166,46 +175,6 @@ func stagedElementRecordKey(elem stagedElement) string {
 	default:
 		return ""
 	}
-}
-
-func (s *Service) recentStageRows(ctx context.Context, peerUID string, count int) ([]stagedMessage, error) {
-	raw, err := s.RecentRaw(ctx, ChatPrivate, peerUID, count)
-	if err != nil {
-		return nil, err
-	}
-	var rows []stagedMessage
-	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, err
-	}
-	return rows, nil
-}
-
-func (s *Service) findStagedMessage(ctx context.Context, selfUID, want string, before, used map[string]struct{}) (string, error) {
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		rows, err := s.recentStageRows(ctx, selfUID, 30)
-		if err == nil {
-			for i := len(rows) - 1; i >= 0; i-- {
-				row := rows[i]
-				if row.MsgID == "" || row.SenderUID != selfUID || row.SendType != 1 || row.SendStatus != 2 {
-					continue
-				}
-				if _, exists := before[row.MsgID]; exists {
-					continue
-				}
-				if _, exists := used[row.MsgID]; exists || stagedMessageKey(row) != want {
-					continue
-				}
-				return row.MsgID, nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
-	}
-	return "", fmt.Errorf("staged forward message did not appear")
 }
 
 func (s *Service) recentDestinationRows(ctx context.Context, dst Peer, count int) ([]stagedMessage, error) {
@@ -293,7 +262,7 @@ func (s *Service) ForwardExisting(ctx context.Context, dst Peer, src Peer, msgID
 			return ForwardCard{}, fmt.Errorf("cannot verify source message %s before forward: missing or unsupported content", id)
 		}
 	}
-	baselineRows, err := s.recentDestinationRows(ctx, dst, 50)
+	baselineRows, err := s.recentDestinationRows(ctx, dst, forwardRecentCount)
 	if err != nil {
 		return ForwardCard{}, fmt.Errorf("read destination before forward: %w", err)
 	}
@@ -311,18 +280,7 @@ func (s *Service) sendForwardConfirmed(ctx context.Context, dst, src Peer, ids, 
 	go func() {
 		result <- s.MultiForwardMsgWithComment(callCtx, dst, src, ids, names, metas)
 	}()
-	card, err := s.waitForwardCard(ctx, dst, baseline, selfUID, expected)
-	if err == nil {
-		return card, nil
-	}
-	select {
-	case callErr := <-result:
-		if callErr != nil {
-			return ForwardCard{}, fmt.Errorf("native forward failed: %v; card reconciliation failed: %w", callErr, err)
-		}
-	default:
-	}
-	return ForwardCard{}, err
+	return s.waitForwardCardWithCall(ctx, dst, baseline, selfUID, expected, result)
 }
 
 func forwardExpansionError(rows []stagedMessage, expected []string) error {
@@ -345,12 +303,20 @@ func forwardExpansionMatches(rows []stagedMessage, expected []string) bool {
 }
 
 func (s *Service) waitForwardCard(ctx context.Context, dst Peer, before map[string]struct{}, selfUID string, expected []string) (ForwardCard, error) {
+	return s.waitForwardCardWithCall(ctx, dst, before, selfUID, expected, nil)
+}
+
+// waitForwardCardWithCall also watches the native send result so a rejected or
+// timed-out forward fails promptly instead of polling the whole window. A card
+// seen in the conversation is still validated before being accepted.
+func (s *Service) waitForwardCardWithCall(ctx context.Context, dst Peer, before map[string]struct{}, selfUID string, expected []string, callDone <-chan error) (ForwardCard, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var expansionErr error
+	var callErr error
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		rows, err := s.recentDestinationRows(ctx, dst, 50)
+		rows, err := s.recentDestinationRows(ctx, dst, forwardRecentCount)
 		if err == nil {
 			for i := len(rows) - 1; i >= 0; i-- {
 				if _, exists := before[rows[i].MsgID]; exists {
@@ -376,14 +342,38 @@ func (s *Service) waitForwardCard(ctx context.Context, dst Peer, before map[stri
 				}
 			}
 		}
+		if callErr != nil {
+			if expansionErr != nil {
+				return ForwardCard{}, fmt.Errorf("native forward failed: %v; card reconciliation failed: %w", callErr, expansionErr)
+			}
+			return ForwardCard{}, fmt.Errorf("native forward failed: %v", callErr)
+		}
+		timer := time.NewTimer(300 * time.Millisecond)
+		if callDone == nil {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ForwardCard{}, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ForwardCard{}, ctx.Err()
-		case <-time.After(300 * time.Millisecond):
+		case err := <-callDone:
+			timer.Stop()
+			callDone = nil
+			callErr = err
+		case <-timer.C:
 		}
 	}
 	if expansionErr != nil {
 		return ForwardCard{}, expansionErr
+	}
+	if callErr != nil {
+		return ForwardCard{}, fmt.Errorf("native forward failed: %v", callErr)
 	}
 	return ForwardCard{}, fmt.Errorf("QQ native forward returned success but no card with resid appeared")
 }
@@ -447,15 +437,7 @@ func (s *Service) StageCustomForward(ctx context.Context, dst Peer, nodes []Cust
 			return ForwardCard{}, fmt.Errorf("resolve destination account: %w", err)
 		}
 	}
-	baselineStageRows, err := s.recentStageRows(ctx, selfUID, 50)
-	if err != nil {
-		return ForwardCard{}, fmt.Errorf("read staging conversation before send: %w", err)
-	}
-	before := make(map[string]struct{}, len(baselineStageRows))
-	for _, row := range baselineStageRows {
-		before[row.MsgID] = struct{}{}
-	}
-	baselineRows, err := s.recentDestinationRows(ctx, dst, 50)
+	baselineRows, err := s.recentDestinationRows(ctx, dst, forwardRecentCount)
 	if err != nil {
 		return ForwardCard{}, fmt.Errorf("read destination before staging: %w", err)
 	}
@@ -463,33 +445,20 @@ func (s *Service) StageCustomForward(ctx context.Context, dst Peer, nodes []Cust
 	for _, row := range baselineRows {
 		baseline[row.MsgID] = struct{}{}
 	}
-	// Keep staging messages in the private self-chat; only the final card reaches the destination.
-	used := make(map[string]struct{}, len(nodes))
+	// Keep staging messages in the private self-chat; only the final card reaches
+	// the destination. SendElements now returns the server id straight from the
+	// onAddSendMsg echo, so there is no findStagedMessage recentMsgs poll per node.
 	ids := make([]string, 0, len(nodes))
 	names := make([]string, 0, len(nodes))
 	for i, node := range nodes {
-		elems := builtNodes[i]
-		key := nativeElementKey(elems)
-		_, sendErr := s.SendElements(ctx, ChatPrivate, selfUID, elems)
-		lookupCtx := ctx
-		var cancel context.CancelFunc
+		sent, sendErr := s.SendElements(ctx, ChatPrivate, selfUID, builtNodes[i])
 		if sendErr != nil {
-			// QQ can commit a media send while its JS promise is still pending.
-			// Reconcile the self-chat before reporting failure or sending again.
-			lookupCtx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+			return ForwardCard{}, fmt.Errorf("send staging message: %w", sendErr)
 		}
-		id, err := s.findStagedMessage(lookupCtx, selfUID, key, before, used)
-		if cancel != nil {
-			cancel()
+		if sent.ServerMsgID == "" {
+			return ForwardCard{}, fmt.Errorf("staged forward message did not return a server id")
 		}
-		if err != nil {
-			if sendErr != nil {
-				return ForwardCard{}, fmt.Errorf("send staging message: %w", sendErr)
-			}
-			return ForwardCard{}, err
-		}
-		used[id] = struct{}{}
-		ids = append(ids, id)
+		ids = append(ids, sent.ServerMsgID)
 		names = append(names, node.Nickname)
 	}
 

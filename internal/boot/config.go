@@ -181,7 +181,7 @@ func (c *FileConfig) applyDefaults() {
 
 func defaultInstance() InstanceConfig {
 	inst := InstanceConfig{ID: "main", Enabled: true}
-	inst.Source = SourceConfig{Kind: "tcp", Addr: "127.0.0.1:6700", MaxFrameBytes: 1 << 20}
+	inst.Source = defaultSource()
 	// A protocol runtime ships no adapters: whether an HTTP or WS endpoint exists
 	// is the operator's decision, so both start disabled and are added by hand.
 	inst.OneBot.HTTP = OneBotHTTP{Enabled: false, Host: "127.0.0.1", Port: 3000, Path: "/", MaxBody: 4 << 20}
@@ -205,13 +205,13 @@ func normalizeInstance(inst *InstanceConfig, index int) {
 		inst.ID = fmt.Sprintf("instance-%d", index+1)
 	}
 	if inst.Source.Kind == "" {
-		inst.Source.Kind = "tcp"
+		inst.Source.Kind = defaultSourceKind()
 	}
 	if inst.Source.Kind == "qq" && inst.Source.InjectMode == "" {
-		inst.Source.InjectMode = "auto"
+		inst.Source.InjectMode = defaultInjectMode(inst.Source.Kind)
 	}
 	if inst.Source.Addr == "" {
-		inst.Source.Addr = "127.0.0.1:6700"
+		inst.Source.Addr = defaultSourceAddr()
 	}
 	if inst.Source.MaxFrameBytes == 0 {
 		inst.Source.MaxFrameBytes = 1 << 20

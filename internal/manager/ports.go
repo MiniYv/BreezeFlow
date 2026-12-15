@@ -45,7 +45,9 @@ func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
 		}
 		return session.StartStdio(cfg.Addr, max)
 	case "qq":
-		if cfg.DLLPath == "" {
+		// External mode never injects (Linux goq: the module is dlopen'd by
+		// start.sh), so a dllPath is only required for the local-injection modes.
+		if cfg.DLLPath == "" && !strings.EqualFold(cfg.InjectMode, "external") {
 			return nil, fmt.Errorf("manager: qq source requires source.dllPath")
 		}
 		return qq.New(qq.Config{
@@ -81,6 +83,15 @@ func reservePort(want int, used map[int]bool) int {
 	used[want] = true
 	return want
 }
+
+// Cache caps for the per-message and per-conversation state below. Each entry
+// only matters for recent traffic, so bounding keeps RSS flat over a long
+// session without touching recall, reply or lookup behaviour on live traffic.
+const (
+	msgRefCap  = 8192 // msgRefs / msgRefsByID / msgRefsByRuntime
+	sentRefCap = 4096 // most recent self-sent messages
+	convCap    = 8192 // distinct conversations the poller sweeps
+)
 
 // qqLink bridges a hook-pipe source into the event pipeline: accepts the
 // pipe connection, runs the capture reader and forwards model events to
@@ -119,6 +130,8 @@ type qqLink struct {
 	// reply carries none of them: they are learned from the listener, which
 	// reports this account's own messages.
 	sentRefs map[int64]sentRef
+	// sentRefOrder records insertion order so sentRefs can evict the oldest.
+	sentRefOrder []int64
 	// pending holds sends whose server id has not come back yet.
 	pending []pendingSend
 	// earlyEcho holds listener records that arrived before the send reply.
@@ -149,11 +162,14 @@ type qqLink struct {
 	reader *qqsrc.Reader
 	svc    *qq.Service
 	// call owns the voice-call control plane; callEmit is its event sink.
-	call    *qq.CallManager
+	call     *qq.CallManager
 	callEmit func(model.CallState)
 	// seenMsgs holds the message ids already reported: QQ delivers one message
 	// through several callbacks, and only the server id is common to all of them.
 	seenMsgs map[string]struct{}
+	// lastEvtUnix is the unix time of the last pushed listener event; pollers
+	// back off while events are flowing and only sweep after a long silence.
+	lastEvtUnix atomic.Int64
 	// startedUni is when this process began. A list-update callback replays the
 	// whole conversation, so a message timestamped before this moment is history
 	// the client re-sent, not news.
@@ -212,9 +228,10 @@ func (l *qqLink) rememberMsgRef(runtimeID int32, seq int64, msgID, senderNick, s
 	if l.msgRefsByRuntime == nil {
 		l.msgRefsByRuntime = make(map[int32]msgRef)
 	}
-	if len(l.msgRefs) > 8192 {
+	if len(l.msgRefs) > msgRefCap {
 		l.msgRefs = make(map[int64]msgRef)
 		l.msgRefsByID = make(map[string]int64)
+		l.msgRefsByRuntime = make(map[int32]msgRef)
 	}
 	ref := msgRef{Seq: seq, MsgID: msgID, SenderNick: senderNick, SenderUin: senderUin, SenderUID: senderUID, Text: text, Time: unix, PeerUID: peerUID, Chat: chat, Ptt: ptt}
 	l.msgRefs[seq] = ref
@@ -258,6 +275,21 @@ type pendingSend struct {
 	text    string
 }
 
+// rememberSentRef stores a sent reference, evicting the oldest entry once the
+// map outgrows its cap. Callers hold l.mu. Recall and reply targeting only
+// need recent sends, so a FIFO bound is enough.
+func (l *qqLink) rememberSentRef(seq int64, ref sentRef) {
+	if _, exists := l.sentRefs[seq]; !exists {
+		l.sentRefOrder = append(l.sentRefOrder, seq)
+	}
+	l.sentRefs[seq] = ref
+	for len(l.sentRefOrder) > sentRefCap {
+		oldest := l.sentRefOrder[0]
+		delete(l.sentRefs, oldest)
+		l.sentRefOrder = l.sentRefOrder[1:]
+	}
+}
+
 // rememberSent records the server id of a message this account sent, and pairs
 // the oldest pending send in the same conversation: sends are serialised
 // through the single bridge call path, so order is the pairing key.
@@ -269,7 +301,7 @@ func (l *qqLink) rememberSent(seq int64, msgID, peerUID string, chat int, text s
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if seq != 0 {
-		l.sentRefs[seq] = ref
+		l.rememberSentRef(seq, ref)
 	}
 	match := -1
 	for i, p := range l.pending {
@@ -284,7 +316,7 @@ func (l *qqLink) rememberSent(seq int64, msgID, peerUID string, chat int, text s
 	}
 	if match >= 0 {
 		p := l.pending[match]
-		l.sentRefs[p.seq] = ref
+		l.rememberSentRef(p.seq, ref)
 		l.pending = append(l.pending[:match], l.pending[match+1:]...)
 		return
 	}
@@ -437,6 +469,9 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 		l.mu.Lock()
 		l.svc = nil
 		l.reader = nil
+		// The call manager is bound to this svc; a re-attach hands over a fresh
+		// service, so drop the stale manager so callManager rebuilds it.
+		l.call = nil
 		l.mu.Unlock()
 	}()
 
@@ -893,7 +928,7 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 	l.mu.Lock()
 	key := convKey{group: chat, peer: pairUID}
 	if sent.ServerMsgID != "" {
-		l.sentRefs[pending.seq] = sentRef{MsgID: sent.ServerMsgID, PeerUID: pairUID, Chat: chat, Text: pending.text}
+		l.rememberSentRef(pending.seq, sentRef{MsgID: sent.ServerMsgID, PeerUID: pairUID, Chat: chat, Text: pending.text})
 		early := l.earlyEcho[key]
 		for i := len(early) - 1; i >= 0; i-- {
 			if early[i].MsgID == sent.ServerMsgID {
@@ -902,7 +937,7 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 		}
 		l.earlyEcho[key] = early
 		l.mu.Unlock()
-		return model.SendResult{MessageID: int32(pending.seq >> 20), Seq: pending.seq}, nil
+		return model.SendResult{MessageID: model.NextMessageID(), Seq: pending.seq}, nil
 	}
 	if early := l.earlyEcho[key]; len(early) > 0 {
 		match := -1
@@ -917,16 +952,16 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 			match = i
 		}
 		if match >= 0 {
-			l.sentRefs[pending.seq] = early[match]
+			l.rememberSentRef(pending.seq, early[match])
 			l.earlyEcho[key] = append(early[:match], early[match+1:]...)
 			l.mu.Unlock()
-			return model.SendResult{MessageID: int32(pending.seq >> 20), Seq: pending.seq}, nil
+			return model.SendResult{MessageID: model.NextMessageID(), Seq: pending.seq}, nil
 		}
 	}
 	l.mu.Unlock()
 	l.claimSent(pending)
 	return model.SendResult{
-		MessageID: int32(sent.MessageID >> 20),
+		MessageID: model.NextMessageID(),
 		Seq:       sent.MessageID,
 	}, nil
 }
@@ -937,18 +972,40 @@ func (l *qqLink) Send(ctx context.Context, req model.SendRequest) (model.SendRes
 // the server assigned and the conversation uid, both learned from the listener
 // when the message came back to us.
 func (l *qqLink) Delete(ctx context.Context, req model.DeleteRequest) error {
-	l.mu.Lock()
-	svc := l.svc
-	ref, ok := l.sentRefs[req.Seq]
-	if !ok {
+	lookup := func() (sentRef, bool, *qq.Service) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if ref, ok := l.sentRefs[req.Seq]; ok {
+			return ref, true, l.svc
+		}
 		// Not one of ours: fall back to the index built from the event stream,
 		// which covers every message this session has seen.
 		if mr, ok2 := l.msgRefs[req.Seq]; ok2 && mr.MsgID != "" {
-			ref = sentRef{MsgID: mr.MsgID, PeerUID: mr.PeerUID, Chat: mr.Chat, Text: mr.Text}
-			ok = true
+			return sentRef{MsgID: mr.MsgID, PeerUID: mr.PeerUID, Chat: mr.Chat, Text: mr.Text}, true, l.svc
+		}
+		return sentRef{}, false, l.svc
+	}
+	ref, ok, svc := lookup()
+	if !ok {
+		// The onAddSendMsg echo that carries the server id arrives ~0.1-
+		// 0.7s after a send reply. A recall issued immediately after send must
+		// wait briefly for rememberSent to fill sentRefs instead of failing.
+		deadline := time.Now().Add(2 * time.Second)
+		if d, has := ctx.Deadline(); has && d.Before(deadline) {
+			deadline = d
+		}
+		for time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(80 * time.Millisecond):
+			}
+			ref, ok, svc = lookup()
+			if ok {
+				break
+			}
 		}
 	}
-	l.mu.Unlock()
 	if svc == nil {
 		return fmt.Errorf("qq link: pipe not attached")
 	}
@@ -1007,9 +1064,12 @@ func (l *qqLink) callManager() (*qq.CallManager, error) {
 	}
 	if l.call == nil {
 		l.call = qq.NewCallManager(l.svc)
-		if l.callEmit != nil {
-			l.call.SetEmitter(l.callEmit)
-		}
+	}
+	// Re-apply on every access: a manager created before the emitter was
+	// installed (or after a pipe re-attach reset it) must still forward every
+	// transition. The no-op stays until the sink is wired, so fire() emits.
+	if l.callEmit != nil {
+		l.call.SetEmitter(l.callEmit)
 	}
 	return l.call, nil
 }
@@ -1257,7 +1317,13 @@ func (l *qqLink) Groups(ctx context.Context, force bool) ([]model.Group, error) 
 	}
 	out := make([]model.Group, 0, len(list))
 	for _, g := range list {
-		out = append(out, model.Group{Code: g.Code, Name: g.Name})
+		out = append(out, model.Group{
+			Code:           g.Code,
+			Name:           g.Name,
+			MemberCount:    g.MemberCount,
+			MaxMemberCount: g.MaxMemberCount,
+			Remark:         g.Remark,
+		})
 	}
 	return out, nil
 }
@@ -1310,11 +1376,15 @@ func (l *qqLink) toMember(svc *qq.Service, m qq.GroupMember) model.GroupMember {
 		Card:           m.CardName,
 		Sex:            sexName(m.Sex),
 		Age:            m.Age,
+		Area:           joinArea(m.Country, m.Province, m.City),
 		JoinTime:       m.JoinTime,
 		LastSentTime:   m.LastTime,
 		Level:          strconv.FormatInt(int64(m.Level), 10),
 		Role:           roleName(m.Role),
-		CardChangeable: true,
+		Unfriendly:     m.Unfriendly,
+		Title:          m.Title,
+		TitleExpire:    m.TitleExp,
+		CardChangeable: m.Role == 3 || m.Role == 4,
 	}
 	return out
 }
@@ -1441,6 +1511,17 @@ func roleName(code int32) string {
 	return "member"
 }
 
+// joinArea merges the country/province/city components into OneBot's area field.
+func joinArea(parts ...string) string {
+	var keep []string
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			keep = append(keep, s)
+		}
+	}
+	return strings.Join(keep, " ")
+}
+
 // peerKey names a conversation the way the poller does.
 func peerKey(groupID, peerID int64) string {
 	if groupID > 0 {
@@ -1561,6 +1642,14 @@ func (l *qqLink) GroupFilesByFolder(ctx context.Context, groupID int64, folderID
 		return model.GroupFileListing{}, err
 	}
 	return svc.GroupFilesByFolder(ctx, groupID, folderID)
+}
+
+func (l *qqLink) GroupFileURL(ctx context.Context, groupID int64, fileID string) (string, error) {
+	svc, err := l.groupSvc()
+	if err != nil {
+		return "", err
+	}
+	return svc.GroupFileURL(ctx, groupID, fileID)
 }
 
 func (l *qqLink) CreateGroupFolder(ctx context.Context, groupID int64, name, parentID string) (model.GroupFolderInfo, error) {

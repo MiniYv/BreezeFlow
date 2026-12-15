@@ -181,10 +181,9 @@ func serve(rw io.ReadWriteCloser, actions map[string]Action, events ...<-chan []
 		}
 		switch f.T {
 		case tCommand:
-			// Dispatch serially: concurrent dispatch lets several mutation atoms
-			// (sendMsg/modifyMemberRole/...) await promises at once, and QQ's
-			// native layer then never settles them, so they time out and pile up.
-			c.dispatch(&f, actions)
+			// Never block the read loop on one action; lockAction keeps
+			// mutations and stateful families serialized per lane.
+			go c.dispatch(&f, actions)
 		case tEvent:
 			// goq does not consume events from obrtd; ignore.
 		default:
@@ -206,15 +205,20 @@ func (c *frameConn) dispatch(f *frame, actions map[string]Action) {
 		_ = c.writeJSON(tAck, f.ID, ackBody{OK: false, Err: "unknown action: " + cmd.Action})
 		return
 	}
-	// An atom's bridge calls must not compete with listener handlers; hold the
-	// dispatch count so the listener worker yields until every in-flight action
-	// finishes. Dispatch runs on its own goroutine so a slow atom (a media upload
-	// or a long QQ await) never blocks the read loop and starves the next command.
-	dispatchMode.Add(1)
-	defer dispatchMode.Add(-1)
+	// Wait for the action's lane, then run it. The wait is logged when long so
+	// a slow family lane is visible without hiding fast-lane latency.
+	w0 := time.Now()
+	unlock := lockAction(cmd.Action)
+	wait := time.Since(w0)
+	if wait > 50*time.Millisecond {
+		diagLog(fmt.Sprintf("dispatch lane wait action=%s wait=%dms", cmd.Action, wait.Milliseconds()))
+	}
 	t0 := time.Now()
 	res, err := fn(cmd.Params)
-	diagLog(fmt.Sprintf("dispatch fn done action=%s err=%v cost=%dms", cmd.Action, err, time.Since(t0).Milliseconds()))
+	exec := time.Since(t0)
+	unlock()
+	diagLog(fmt.Sprintf("dispatch fn done action=%s err=%v cost=%dms wait=%dms",
+		cmd.Action, err, exec.Milliseconds(), wait.Milliseconds()))
 	if err != nil {
 		_ = c.writeJSON(tAck, f.ID, ackBody{OK: false, Err: err.Error()})
 		return
@@ -224,6 +228,12 @@ func (c *frameConn) dispatch(f *frame, actions map[string]Action) {
 		_ = c.writeJSON(tAck, f.ID, ackBody{OK: false, Err: merr.Error()})
 		return
 	}
-	_ = c.writeJSON(tAck, f.ID, ackBody{OK: true, Data: data})
+	if werr := c.writeJSON(tAck, f.ID, ackBody{OK: true, Data: data}); werr != nil {
+		// An oversized result cannot be sent; answer with a small error ack so
+		// the caller fails now instead of waiting for its command timeout.
+		diagLog(fmt.Sprintf("dispatch ack write err action=%s err=%v", cmd.Action, werr))
+		_ = c.writeJSON(tAck, f.ID, ackBody{OK: false, Err: "result write failed: " + werr.Error()})
+		return
+	}
 	diagLog(fmt.Sprintf("dispatch ack written action=%s", cmd.Action))
 }

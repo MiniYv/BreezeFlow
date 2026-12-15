@@ -175,7 +175,10 @@ func (l *qqLink) pollGroup(ctx context.Context, groupID int64, liveName string, 
 
 // watchGroups runs the poll loop for every watched group on a slow beat.
 func (l *qqLink) watchGroups(ctx context.Context, emit func(model.Event)) {
-	t := time.NewTicker(15 * time.Second)
+	// Slow fallback only: 15s polling of GroupMembers+Grous(true) starved the
+	// serial bridge. Listener gray tips cover normal changes; keep a 120s
+	// compensation sweep for self-admin actions QQ does not announce.
+	t := time.NewTicker(120 * time.Second)
 	defer t.Stop()
 	for {
 		select {
@@ -183,11 +186,14 @@ func (l *qqLink) watchGroups(ctx context.Context, emit func(model.Event)) {
 			return
 		case <-t.C:
 		}
+		if last := l.lastEvtUnix.Load(); last != 0 && time.Now().Unix()-last < 120 {
+			continue
+		}
 		l.mu.Lock()
 		ids := make([]int64, 0, len(l.groupWatch))
 		for id := range l.groupWatch {
 			ids = append(ids, id)
-			if len(ids) >= 4 {
+			if len(ids) >= 2 {
 				break
 			}
 		}

@@ -12,7 +12,6 @@ package main
 import (
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -71,17 +70,10 @@ func newCallbackHub() *callbackHub {
 
 // listenerLoop runs every persistent handler on one goroutine, serialized so
 // handlers that bridge napi calls never fan out into concurrent submits that
-// would queue on the single bridge slot and time out.
-// dispatchMode counts in-flight atom dispatches. While non-zero the listener
-// worker yields so a listener handler's bridge call never competes with — and
-// starves — an atom's bridge call under a message storm.
-var dispatchMode atomic.Int32
-
+// would queue on the single bridge slot and time out. It never waits for atom
+// dispatches: long atom awaits must not delay the event stream.
 func (h *callbackHub) listenerLoop() {
 	for ev := range h.listenerCh {
-		for dispatchMode.Load() > 0 {
-			time.Sleep(time.Millisecond)
-		}
 		h.mu.Lock()
 		fn := h.handlers[ev.CallbackID]
 		h.mu.Unlock()
@@ -183,39 +175,105 @@ func (e *Engine) AwaitPromise(promise NapiValue) (NapiValue, error) {
 	return e.awaitPromise(br, promise)
 }
 
+// awaitRetryInterval re-attaches .then while waiting. A promise that settled
+// while its reaction was queued fires the new reaction immediately.
+var awaitRetryInterval = 2 * time.Second
+
 func (e *Engine) awaitPromise(br *Bridge, promise NapiValue) (NapiValue, error) {
 	resID, resCh := br.hub.register()
 	defer br.hub.unregister(resID)
 	rejID, rejCh := br.hub.register()
 	defer br.hub.unregister(rejID)
 
-	// One bridge call does resolve/reject CreateFunction + then lookup + then
-	// call (FNAwait), so a promise await is a single submitC instead of four.
-	if r, err := br.submitOne(FNAwait, bridgeArgs{v0: promise, i32: int32(resID), v1: NapiValue(rejID)}); err != nil {
-		diagLog(fmt.Sprintf("awaitPromise await err=%v", err))
-		return 0, err
-	} else {
-		release(r.value)
+	var attachRef NapiValue
+	defer func() { release(attachRef) }()
+	attach := func() error {
+		// One bridge call does resolve/reject CreateFunction + then lookup +
+		// then call (FNAwait), so an await attach is one submitC. Keep the
+		// derived promise ref alive until the next attach or return.
+		r, err := br.submitOne(FNAwait, bridgeArgs{v0: promise, i32: int32(resID), v1: NapiValue(rejID)})
+		if err != nil {
+			return err
+		}
+		if attachRef != 0 {
+			release(attachRef)
+		}
+		attachRef = r.value
+		if r.status != NapiOK {
+			return fmt.Errorf("attach status=%d", int(r.status))
+		}
+		return nil
+	}
+	t0 := time.Now()
+	deadline := t0.Add(br.timeout)
+	attachErrs := 0
+	for {
+		err := attach()
+		if err == nil {
+			break
+		}
+		attachErrs++
+		if attachErrs <= 3 || attachErrs%10 == 0 {
+			diagLog(fmt.Sprintf("awaitPromise id=%d attach err=%v n=%d", resID, err, attachErrs))
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			diagLog(fmt.Sprintf("awaitPromise id=%d timeout after=%dms retries=0 attach_errs=%d", resID, time.Since(t0).Milliseconds(), attachErrs))
+			return 0, errBridgeTimeout
+		}
+		if br.timeout > submitTimeout+500*time.Millisecond && remaining <= submitTimeout+500*time.Millisecond {
+			time.Sleep(remaining)
+			diagLog(fmt.Sprintf("awaitPromise id=%d timeout after=%dms retries=0 attach_errs=%d", resID, time.Since(t0).Milliseconds(), attachErrs))
+			return 0, errBridgeTimeout
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	diagLog(fmt.Sprintf("awaitPromise id=%d then registered, waiting", resID))
-	t0 := time.Now()
 
 	var ev *CallbackEvent
-	select {
-	case ev = <-resCh:
-		diagLog(fmt.Sprintf("awaitPromise id=%d got event argc=%d after=%dms", resID, len(ev.Args), time.Since(t0).Milliseconds()))
-	case ev = <-rejCh:
-		if len(ev.Args) > 0 {
-			if rv, rerr := e.argToValue(ev.Args[0]); rerr == nil && rv != 0 {
-				release(rv)
-			}
+	attempt := 0
+	for ev == nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			diagLog(fmt.Sprintf("awaitPromise id=%d timeout after=%dms retries=%d", resID, time.Since(t0).Milliseconds(), attempt))
+			return 0, errBridgeTimeout
 		}
-		diagLog(fmt.Sprintf("awaitPromise id=%d rejected after=%dms", resID, time.Since(t0).Milliseconds()))
-		return 0, errPromiseRejected
-	case <-time.After(br.timeout):
-		diagLog(fmt.Sprintf("awaitPromise id=%d timeout after=%dms", resID, time.Since(t0).Milliseconds()))
-		return 0, errBridgeTimeout
+		wait := remaining
+		if wait > awaitRetryInterval {
+			wait = awaitRetryInterval
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case ev = <-resCh:
+			timer.Stop()
+			continue
+		case ev = <-rejCh:
+			timer.Stop()
+			if len(ev.Args) > 0 {
+				if rv, rerr := e.argToValue(ev.Args[0]); rerr == nil && rv != 0 {
+					release(rv)
+				}
+			}
+			diagLog(fmt.Sprintf("awaitPromise id=%d rejected after=%dms retries=%d", resID, time.Since(t0).Milliseconds(), attempt))
+			return 0, errPromiseRejected
+		case <-timer.C:
+		}
+		remaining = time.Until(deadline)
+		// Keep the total wait bounded: only re-attach when another submit
+		// plus margin still fits before the deadline (short test timeouts
+		// have no room for the margin, so they retry while time remains).
+		if br.timeout > submitTimeout+500*time.Millisecond &&
+			remaining <= submitTimeout+500*time.Millisecond {
+			continue
+		}
+		attempt++
+		diagLog(fmt.Sprintf("awaitPromise id=%d retry=%d after=%dms", resID, attempt, time.Since(t0).Milliseconds()))
+		if err := attach(); err != nil {
+			diagLog(fmt.Sprintf("awaitPromise id=%d retry err=%v", resID, err))
+		}
 	}
+
+	diagLog(fmt.Sprintf("awaitPromise id=%d got event argc=%d after=%dms retries=%d", resID, len(ev.Args), time.Since(t0).Milliseconds(), attempt))
 	if len(ev.Args) == 0 {
 		return e.Undefined()
 	}

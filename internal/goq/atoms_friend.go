@@ -37,10 +37,18 @@ type friendAtom struct {
 	services sync.Map
 }
 
-// fillSem limits concurrent background fills to a small number. The bridge is
-// single-slot, so unbounded concurrent fills only contend and stall each other;
-// a bounded semaphore keeps each fill fast without a global mutex deadlock.
-var fillSem = make(chan struct{}, 2)
+// fillSem limits concurrent background fills. The bridge is single-slot, so
+// unbounded concurrent fills only contend and stall each other; a bounded
+// semaphore keeps each fill fast without a global mutex deadlock. It covers
+// list/atom fills (groupList, recentMsgs, ...); profile fills use their own
+// serialized semaphore below so they cannot starve get_group_list.
+var fillSem = make(chan struct{}, 6)
+
+// profileFillSem serializes profile batch fills. Each getCoreAndBaseInfo call
+// runs heavy synchronous work on QQ's JS thread, so even a few concurrent
+// batches stretch every napi primitive to ~1s and starve list atoms. One at a
+// time keeps the bridge responsive; fills start on demand from coreInfo only.
+var profileFillSem = make(chan struct{}, 1)
 
 // friendCacheInvalidate drops the buddyList/coreInfo caches when QQ reports a
 // buddy-list change. registerFriend wires it to the friendAtom; the buddy
@@ -751,11 +759,8 @@ func (a *friendAtom) buddyListSync(pull bool, reqType int) any {
 	}
 	out := a.reshapeBuddyList(r, true)
 	release(r)
-	// Warm coreInfo for these uids so get_friend_list does not block on the slow
-	// profile getter right after the list returns (prewarm + first call share it).
-	if uids, ok := out["buddyUids"].([]any); ok {
-		a.warmCoreInfo(uids)
-	}
+	// Do not prewarm coreInfo here: one fill per 20 friends saturates QQ's JS
+	// thread at boot and starves get_group_list. coreInfo starts fills on demand.
 	diagLog(fmt.Sprintf("buddyListSync done uids=%d", len(out["buddyUids"].([]any))))
 	return out
 }
@@ -839,52 +844,56 @@ func (a *friendAtom) coreInfo(params json.RawMessage) (any, error) {
 }
 
 // startProfileFill begins one deduped background coreInfo fill for the given uid
-// batch. coreInfo blocks on it; warmCoreInfo fires it ahead of get_friend_list.
+// batch. coreInfo blocks on it and starts fills on demand.
 func (a *friendAtom) startProfileFill(key string, uids []string) {
 	if _, loaded := a.fillInFlight.LoadOrStore(key, true); !loaded {
 		go func() {
-			fillSem <- struct{}{}
-			defer func() { <-fillSem }()
+			diagLog(fmt.Sprintf("profileFill waiting sem n=%d", len(uids)))
+			t0 := time.Now()
+			profileFillSem <- struct{}{}
+			diagLog(fmt.Sprintf("profileFill got sem n=%d waited=%v", len(uids), time.Since(t0)))
+			defer func() { <-profileFillSem }()
 			defer a.fillInFlight.Delete(key)
 			a.fillProfile(key, uids)
+			diagLog(fmt.Sprintf("profileFill done key=%s", key))
 		}()
 	}
 }
 
-// invalidateBuddyCaches drops the buddyList and coreInfo entries so the next
-// get_friend_list re-fetches after a buddy add/delete. buddyList keys carry the
-// "buddy:" prefix; coreInfo keys are comma-joined uids (start with "u_").
+// invalidateBuddyCaches drops the buddyList, category and coreInfo entries so
+// the next get_friend_list re-fetches after a buddy add/delete.
 func (a *friendAtom) invalidateBuddyCaches() {
 	a.profileCache.Range(func(k, _ any) bool {
 		key, _ := k.(string)
-		if strings.HasPrefix(key, "buddy:") || (strings.HasPrefix(key, "u_") && strings.Contains(key, ",")) {
+		if strings.HasPrefix(key, "buddy:") || strings.HasPrefix(key, "friendsCat:") || strings.HasPrefix(key, "u_") {
 			a.profileCache.Delete(k)
 		}
 		return true
 	})
 }
 
-// warmCoreInfo fires background coreInfo fills for a uid list, split to the same
-// 20-uid batches profileNames uses. buddyListSync calls it so the profile cache
-// is warm before get_friend_list reads it, avoiding the first-call block.
-func (a *friendAtom) warmCoreInfo(uids []any) {
-	const batch = 20
-	for start := 0; start < len(uids); start += batch {
-		end := start + batch
-		if end > len(uids) {
-			end = len(uids)
+// invalidateFriendUid drops caches whose coreInfo batch contains uid, plus the
+// buddy/category lists, so get_friend_list sees a new remark immediately.
+func (a *friendAtom) invalidateFriendUid(uid string) {
+	if uid == "" {
+		return
+	}
+	a.profileCache.Range(func(k, _ any) bool {
+		key, _ := k.(string)
+		if strings.HasPrefix(key, "buddy:") || strings.HasPrefix(key, "friendsCat:") {
+			a.profileCache.Delete(k)
+			return true
 		}
-		strs := make([]string, 0, end-start)
-		for _, u := range uids[start:end] {
-			if s, ok := u.(string); ok {
-				strs = append(strs, s)
+		if strings.HasPrefix(key, "u_") {
+			for _, part := range strings.Split(key, ",") {
+				if part == uid {
+					a.profileCache.Delete(k)
+					break
+				}
 			}
 		}
-		if len(strs) == 0 {
-			continue
-		}
-		a.startProfileFill(strings.Join(strs, ","), strs)
-	}
+		return true
+	})
 }
 
 func (a *friendAtom) fillProfile(key string, uids []string) {
@@ -1085,7 +1094,13 @@ func (a *friendAtom) friendRemark(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callFireForget(b, "setBuddyRemark", obj)
+	res, err := a.ser.callAndSer(b, "setBuddyRemark", obj)
+	uid := argString(args, 0)
+	diagLog(fmt.Sprintf("setBuddyRemark uid=%s remark=%q result=%v err=%v", uid, argString(args, 1), res, err))
+	if err == nil {
+		a.invalidateFriendUid(uid)
+	}
+	return res, err
 }
 
 func (a *friendAtom) buddyLike(params json.RawMessage) (any, error) {

@@ -12,11 +12,11 @@ var (
 )
 
 const (
-	RetOK            = 0
-	RetFailed        = 100
-	RetInternal      = 1200
-	RetBadRequest    = 1400
-	RetUnauthorized  = 1401
+	RetOK           = 0
+	RetFailed       = 100
+	RetInternal     = 1200
+	RetBadRequest   = 1400
+	RetUnauthorized = 1401
 	// RetCallUnverified means the native hand-off happened but no call session
 	// was observed, so the call was not really placed.
 	RetCallUnverified = 1402
@@ -142,8 +142,11 @@ type StrangerInfo struct {
 
 // Group is one entry of the group list.
 type Group struct {
-	Code int64
-	Name string
+	Code           int64
+	Name           string
+	MemberCount    int64
+	MaxMemberCount int64
+	Remark         string
 }
 
 // GroupInfo is one group's profile as the host reports it. The curated fields

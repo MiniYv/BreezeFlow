@@ -78,7 +78,7 @@ typedef struct goq_bridge_res {
 // event (listeners tolerate loss; a dropped promise resolve is recovered by the
 // await timeout).
 
-#define GOQ_EVT_SLOTS  32
+#define GOQ_EVT_SLOTS  128
 #define GOQ_EVT_ARGC   8
 #define GOQ_EVT_STR    1024
 
@@ -114,6 +114,8 @@ typedef struct goq_evt_chan {
     uint32_t    write_seq;
     uint32_t    read_seq;
     goq_evt_slot slots[GOQ_EVT_SLOTS];
+    uint32_t    dropped;
+    uint32_t    reserved;
 } goq_evt_chan;
 
 // state: 0 idle, 1 pending (Go filled req), 2 running (C executing), 3 done (C
@@ -144,10 +146,12 @@ const (
 	bridgeDone    int32 = 3
 )
 
-// bridgePollInterval is the sleep between state polls. The JS thread answers in
-// microseconds on a healthy process, so 1ms keeps CPU cost near zero while
-// staying well under the timeout.
+// bridgePollInterval is the sleep between callback-ring event polls.
 const bridgePollInterval = time.Millisecond
+
+// bridgeSubmitPoll is the tighter sleep between submit state polls so the next
+// pipelined request is published while the JS thread is still draining a burst.
+const bridgeSubmitPoll = 250 * time.Microsecond
 
 //export goq_recv_bridge
 func goq_recv_bridge(b *C.goq_bridge) {
@@ -210,7 +214,7 @@ func submitC(state *int32, req *C.goq_bridge_req, res *C.goq_bridge_res, timeout
 			if time.Now().After(deadline) {
 				return bridgeRes{}, errBridgeTimeout
 			}
-			time.Sleep(bridgePollInterval)
+			time.Sleep(bridgeSubmitPoll)
 		}
 	}
 
@@ -244,7 +248,7 @@ acquired:
 			diagLog(fmt.Sprintf("submitC timeout state=%d fn=%d", atomic.LoadInt32(state), int(fn)))
 			return bridgeRes{}, errBridgeTimeout
 		}
-		time.Sleep(bridgePollInterval)
+		time.Sleep(bridgeSubmitPoll)
 	}
 }
 

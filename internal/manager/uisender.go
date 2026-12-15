@@ -50,7 +50,7 @@ func (u *uiSender) Send(ctx context.Context, req model.SendRequest) (model.SendR
 	if err != nil {
 		return model.SendResult{}, fmt.Errorf("uia send: %v: %s", err, string(out))
 	}
-	return model.SendResult{MessageID: int32(time.Now().UnixNano() >> 20), Seq: time.Now().UnixMilli()}, nil
+	return model.SendResult{MessageID: model.NextMessageID(), Seq: time.Now().UnixMilli()}, nil
 }
 
 func (u *uiSender) Delete(ctx context.Context, req model.DeleteRequest) error {

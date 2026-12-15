@@ -157,24 +157,38 @@ func (m *CallManager) Start(ctx context.Context, userID int64, opts model.CallOp
 	// "calling" means the invite went out and the peer is ringing -- it does NOT
 	// mean the peer answered. The AV window opening is the observable sign the
 	// invite left this client; connected would require an AVSDK media session.
+	//
+	// The window either opens promptly after the AVApi dispatch or the electron
+	// route did not actually open one (the goq build). Wait only a short budget,
+	// capped by the caller's timeout, so an unconfirmed invite surfaces as an
+	// honest "unverified" state instead of hanging until the HTTP deadline.
+	waitBudget := time.Duration(callPolls) * callPollInterval
+	if waitBudget <= 0 {
+		waitBudget = callPollInterval
+	}
+	if timeout > 0 && timeout < waitBudget {
+		waitBudget = timeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, waitBudget)
+	defer cancel()
+
 	window := false
 	var last map[string]any
-	for i := 0; i < callPolls; i++ {
-		if i > 0 {
-			select {
-			case <-ctx.Done():
-				return m.state(rec), ctx.Err()
-			case <-time.After(callPollInterval):
+	for {
+		probe, perr := m.invoke(probeCtx, "bfAvCallState", nil)
+		if perr == nil {
+			last = probe
+			if boolField(probe, "av_window") && boolField(probe, "visible") {
+				window = true
+				break
 			}
 		}
-		probe, perr := m.invoke(ctx, "bfAvCallState", nil)
-		if perr != nil {
-			continue
-		}
-		last = probe
-		if boolField(probe, "av_window") && boolField(probe, "visible") {
-			window = true
+		if probeCtx.Err() != nil {
 			break
+		}
+		select {
+		case <-probeCtx.Done():
+		case <-time.After(callPollInterval):
 		}
 	}
 	if window {

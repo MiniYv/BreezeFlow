@@ -22,6 +22,10 @@ func (f *fakeCredentials) Cookies(context.Context) (map[string]string, error) {
 	return nil, fmt.Errorf("no cookies")
 }
 func (f *fakeCredentials) ClientKey(context.Context) (string, error) { f.calls++; return "client", nil }
+func (f *fakeCredentials) ClientKeyForce(context.Context) (string, error) {
+	f.calls++
+	return "client", nil
+}
 func (f *fakeCredentials) SKey(context.Context, string, string) (string, error) {
 	f.calls++
 	return "sk", nil

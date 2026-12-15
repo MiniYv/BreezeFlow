@@ -32,6 +32,19 @@ type convKey struct {
 	peer  int64
 }
 
+// maxSeqIDs bounds the seq -> message_id map. It only serves recent recall and
+// echo pairing, so a full reset on overflow is fine.
+const maxSeqIDs = 16384
+
+// putSeqID records a seq -> message_id mapping, resetting the map once it grows
+// past maxSeqIDs. Caller holds e.mu.
+func (e *Engine) putSeqID(seq int64, id int32) {
+	if len(e.seqIDs) >= maxSeqIDs {
+		e.seqIDs = make(map[int64]int32)
+	}
+	e.seqIDs[seq] = id
+}
+
 func (e *Engine) rememberMessage(ev model.Event, payload map[string]any) {
 	if e.st == nil {
 		return
@@ -154,7 +167,7 @@ func (e *Engine) rememberSent(req model.SendRequest, res model.SendResult, paylo
 		e.pendingEcho[key] = append(e.pendingEcho[key][:match], e.pendingEcho[key][match+1:]...)
 		rec.Seq = echo.seq
 		if err := e.st.PutMessage(rec); err == nil {
-			e.seqIDs[echo.seq] = res.MessageID
+			e.putSeqID(echo.seq, res.MessageID)
 			delete(e.syntheticSends, res.MessageID)
 		}
 	}
@@ -203,7 +216,7 @@ func (e *Engine) updateSentSeq(ev model.Event) {
 		e.log.Warnf("update sent seq %d: %v", ev.Seq, err)
 	}
 	e.mu.Lock()
-	e.seqIDs[ev.Seq] = id
+	e.putSeqID(ev.Seq, id)
 	e.mu.Unlock()
 }
 

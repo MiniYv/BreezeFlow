@@ -3,6 +3,7 @@ package actions
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"regexp"
 	"strings"
 
@@ -51,11 +52,20 @@ func customFaceActions(deps Deps) []def {
 		if !found {
 			return model.Fail(model.RetFailed, "custom face not found: %s", faceID)
 		}
-		if face.URL == "" {
-			return model.Fail(model.RetFailed, "custom face has no downloadable url")
+		source := strings.TrimSpace(face.EmoPath)
+		if source != "" {
+			if st, err := os.Stat(source); err != nil || st.IsDir() {
+				source = ""
+			}
+		}
+		if source == "" {
+			source = strings.TrimSpace(face.URL)
+		}
+		if source == "" {
+			return model.Fail(model.RetFailed, "custom face has no local path or url")
 		}
 		req := model.SendRequest{Elements: []model.Element{{
-			Type: model.ElemMface, EmojiID: face.MD5, Summary: "0", FileID: face.EmoPath,
+			Type: model.ElemMface, EmojiID: face.MD5, Summary: "[动画表情]", FileID: source,
 		}}}
 		if groupID > 0 {
 			req.GroupID = groupID

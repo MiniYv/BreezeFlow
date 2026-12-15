@@ -278,6 +278,7 @@ func Run(ctx context.Context, opts Options) error {
 	if err := app.Start(ctx); err != nil {
 		return err
 	}
+	startMemDiag(ctx, app.Log)
 	if app.Web == nil {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

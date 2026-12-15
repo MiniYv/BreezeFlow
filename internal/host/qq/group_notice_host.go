@@ -14,7 +14,8 @@ import (
 // GroupShutList returns the members still muted at this instant, each shaped to
 // the OneBot field names. A member is muted while shutUpTime is past now.
 func (s *Service) GroupShutList(ctx context.Context, groupID int64) ([]map[string]any, error) {
-	members, err := s.GroupMembers(ctx, groupID, false)
+	// Force refresh: the member cache keeps the pre-mute shutUpTime otherwise.
+	members, err := s.GroupMembers(ctx, groupID, true)
 	if err != nil {
 		return nil, err
 	}

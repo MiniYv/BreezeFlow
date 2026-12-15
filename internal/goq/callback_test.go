@@ -6,6 +6,7 @@ package main
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -148,5 +149,132 @@ func TestAwaitPromiseResolve(t *testing.T) {
 		if fns[i] != want[i] {
 			t.Fatalf("fn sequence = %v, want %v", fns, want)
 		}
+	}
+}
+
+func TestAwaitPromiseReattachesAfterMissedCallback(t *testing.T) {
+	old := awaitRetryInterval
+	awaitRetryInterval = 30 * time.Millisecond
+	t.Cleanup(func() { awaitRetryInterval = old })
+
+	var attaches atomic.Int32
+	b := &Bridge{
+		timeout: 2 * time.Second,
+		hub:     newCallbackHub(),
+		submit: func(fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
+			if fn != FNAwait {
+				return bridgeRes{}, errors.New("unexpected fn")
+			}
+			attaches.Add(1)
+			return bridgeRes{status: NapiOK}, nil
+		},
+	}
+	e := NewEngine(0, nil)
+	done := make(chan NapiValue, 1)
+	go func() {
+		v, err := e.awaitPromise(b, NapiValue(50))
+		if err != nil {
+			done <- 0
+			return
+		}
+		done <- v
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for attaches.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if attaches.Load() < 2 {
+		t.Fatalf("await did not re-attach .then, attaches=%d", attaches.Load())
+	}
+	b.hub.mu.Lock()
+	ch := b.hub.waiters[0]
+	b.hub.mu.Unlock()
+	if ch == nil {
+		t.Fatal("waiter missing")
+	}
+	ch <- &CallbackEvent{CallbackID: 0, Args: []CallbackArg{{Kind: ArgObject, Ref: 777}}}
+	select {
+	case v := <-done:
+		if v != 777 {
+			t.Fatalf("want ref 777, got %d", uintptr(v))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("awaitPromise did not resolve after re-attach")
+	}
+}
+
+func TestAwaitPromiseRetriesFailedAttach(t *testing.T) {
+	var attaches atomic.Int32
+	b := &Bridge{
+		timeout: 2 * time.Second,
+		hub:     newCallbackHub(),
+		submit: func(fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
+			if fn != FNAwait {
+				return bridgeRes{}, errors.New("unexpected fn")
+			}
+			if attaches.Add(1) == 1 {
+				return bridgeRes{status: NapiGenericFailure}, nil
+			}
+			return bridgeRes{status: NapiOK}, nil
+		},
+	}
+	e := NewEngine(0, nil)
+	done := make(chan NapiValue, 1)
+	go func() {
+		v, err := e.awaitPromise(b, NapiValue(60))
+		if err != nil {
+			done <- 0
+			return
+		}
+		done <- v
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for attaches.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if attaches.Load() < 2 {
+		t.Fatalf("failed attach was not retried, attaches=%d", attaches.Load())
+	}
+	b.hub.mu.Lock()
+	ch := b.hub.waiters[0]
+	b.hub.mu.Unlock()
+	if ch == nil {
+		t.Fatal("waiter missing")
+	}
+	ch <- &CallbackEvent{CallbackID: 0, Args: []CallbackArg{{Kind: ArgObject, Ref: 888}}}
+	select {
+	case v := <-done:
+		if v != 888 {
+			t.Fatalf("want ref 888, got %d", uintptr(v))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("awaitPromise did not resolve after attach retry")
+	}
+}
+
+func TestAwaitPromiseRetryHonorsDeadline(t *testing.T) {
+	old := awaitRetryInterval
+	awaitRetryInterval = 20 * time.Millisecond
+	t.Cleanup(func() { awaitRetryInterval = old })
+
+	var attaches atomic.Int32
+	b := &Bridge{
+		timeout: 200 * time.Millisecond,
+		hub:     newCallbackHub(),
+		submit: func(fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
+			attaches.Add(1)
+			return bridgeRes{status: NapiOK}, nil
+		},
+	}
+	e := NewEngine(0, nil)
+	start := time.Now()
+	if _, err := e.awaitPromise(b, NapiValue(51)); err != errBridgeTimeout {
+		t.Fatalf("want timeout, got %v", err)
+	}
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Fatalf("retry loop exceeded deadline: %v", d)
+	}
+	if attaches.Load() < 2 {
+		t.Fatalf("expected retries, attaches=%d", attaches.Load())
 	}
 }

@@ -40,7 +40,9 @@ func (l *qqLink) queuePeerNick(uin int64) {
 
 // runNickFill drains the queue and resolves names in small batches.
 func (l *qqLink) runNickFill(ctx context.Context) {
-	beat := time.NewTicker(3 * time.Second)
+	// Nickname lookup calls coreInfo on the serial bridge. Keep it slow and
+	// bounded so resident polling never starves interactive actions.
+	beat := time.NewTicker(20 * time.Second)
 	defer beat.Stop()
 	pending := make([]int64, 0, 32)
 	for {
@@ -49,7 +51,7 @@ func (l *qqLink) runNickFill(ctx context.Context) {
 			return
 		case uin := <-l.nickQueue:
 			pending = append(pending, uin)
-			if len(pending) < 16 {
+			if len(pending) < 32 {
 				continue
 			}
 		case <-beat.C:
@@ -65,8 +67,14 @@ func (l *qqLink) runNickFill(ctx context.Context) {
 			pending = pending[:0]
 			continue
 		}
+		// Process at most 8 names per cycle; leave the rest queued for later.
 		batch := pending
-		pending = make([]int64, 0, 32)
+		if len(batch) > 8 {
+			batch = append([]int64(nil), pending[:8]...)
+			pending = pending[8:]
+		} else {
+			pending = make([]int64, 0, 32)
+		}
 		for _, uin := range batch {
 			uid := svc.UIDCached(uin)
 			if uid == "" {
@@ -85,6 +93,7 @@ func (l *qqLink) runNickFill(ctx context.Context) {
 		}
 	}
 }
+
 // resolvePeerNick is the fallback behind peerNickFor on a cache miss: the uid
 // route first (friends and group members), then the by-uin stranger route for a
 // deleted friend the friend list no longer reports. A hit fills friendNicks so

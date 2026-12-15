@@ -96,6 +96,11 @@ type goqClient struct {
 	// reads any frame.
 	eventMu sync.Mutex
 	onEvent func(RawEvent)
+	// subMu guards subs; additional event subscribers (the send echo waiter)
+	// register here so the Service can observe events without disturbing the
+	// projection handler set through SetEventHandler.
+	subMu sync.Mutex
+	subs  []func(RawEvent)
 }
 
 func newGoqClient() *goqClient {
@@ -145,6 +150,32 @@ func (g *goqClient) SetEventHandler(fn func(RawEvent)) {
 	g.eventMu.Lock()
 	g.onEvent = fn
 	g.eventMu.Unlock()
+}
+
+// SubscribeEvents adds an independent listener for the goq event stream. It is
+// distinct from SetEventHandler so the send echo waiter can observe onAddSendMsg
+// without replacing the projection handler. The callback must return quickly and
+// must not block: it runs on the serve goroutine.
+func (g *goqClient) SubscribeEvents(fn func(RawEvent)) {
+	if fn == nil {
+		return
+	}
+	g.subMu.Lock()
+	g.subs = append(g.subs, fn)
+	g.subMu.Unlock()
+}
+
+// snapshotSubs returns a copy of the subscriber list so the serve loop can
+// dispatch without holding subMu during callbacks.
+func (g *goqClient) snapshotSubs() []func(RawEvent) {
+	g.subMu.Lock()
+	defer g.subMu.Unlock()
+	if len(g.subs) == 0 {
+		return nil
+	}
+	out := make([]func(RawEvent), len(g.subs))
+	copy(out, g.subs)
+	return out
 }
 
 // infof logs at Info unless no logger is attached.
@@ -305,6 +336,9 @@ func (g *goqClient) serve(conn session.Conn) {
 				g.eventMu.Unlock()
 				if fn != nil {
 					fn(RawEvent{Name: body.Name, Payload: body.Payload})
+				}
+				for _, sub := range g.snapshotSubs() {
+					sub(RawEvent{Name: body.Name, Payload: body.Payload})
 				}
 			}
 		}

@@ -2,17 +2,20 @@ package model
 
 // GroupFile is one file entry of a group file listing.
 type GroupFile struct {
-	GroupID       int64  `json:"group_id"`
-	FileID        string `json:"file_id"`
-	FileName      string `json:"file_name"`
-	BusID         int32  `json:"busid"`
-	FileSize      int64  `json:"file_size"`
-	UploadTime    int64  `json:"upload_time"`
-	DeadTime      int64  `json:"dead_time"`
-	ModifyTime    int64  `json:"modify_time"`
-	DownloadTimes int32  `json:"download_times"`
-	Uploader      int64  `json:"uploader"`
-	UploaderName  string `json:"uploader_name"`
+	GroupID        int64  `json:"group_id"`
+	FileID         string `json:"file_id"`
+	FileName       string `json:"file_name"`
+	BusID          int32  `json:"busid"`
+	FileSize       int64  `json:"file_size"`
+	UploadTime     int64  `json:"upload_time"`
+	DeadTime       int64  `json:"dead_time"`
+	ModifyTime     int64  `json:"modify_time"`
+	DownloadTimes  int32  `json:"download_times"`
+	Uploader       int64  `json:"uploader"`
+	UploaderName   string `json:"uploader_name"`
+	ParentFolderID string `json:"parent_folder_id,omitempty"`
+	URL            string `json:"url,omitempty"`
+	FileModelID    string `json:"file_model_id,omitempty"`
 }
 
 // GroupFolder is one directory entry of a group file listing.

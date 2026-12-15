@@ -51,7 +51,11 @@ func (s *Service) DeleteFriend(ctx context.Context, userID int64, uid string) er
 			return fmt.Errorf("delete friend %d: %w", userID, err)
 		}
 	}
-	return s.friendOp(ctx, "friendDelete", uid)
+	if err := s.friendOp(ctx, "friendDelete", uid); err != nil {
+		return err
+	}
+	hostProfileCache.Delete(uid)
+	return nil
 }
 
 // SetFriendRemark changes a friend's display remark.
@@ -63,15 +67,24 @@ func (s *Service) SetFriendRemark(ctx context.Context, userID int64, remark stri
 	if err != nil {
 		return fmt.Errorf("set friend remark %d: %w", userID, err)
 	}
-	return s.friendOp(ctx, "friendRemark", uid, remark)
+	if err := s.friendOp(ctx, "friendRemark", uid, remark); err != nil {
+		return err
+	}
+	// Keep the profile memo in sync: only the remark changed; keep the cached
+	// nickname so the next friend-list read stays warm.
+	if e, ok := hostProfileGet(uid); ok {
+		e.Remark = remark
+		hostProfileSet(uid, e)
+	}
+	return nil
 }
 
 // FriendsWithCategory returns friends grouped by their buddy category, shaped
 // for the OneBot action.
 func (s *Service) FriendsWithCategory(ctx context.Context) ([]map[string]any, error) {
 	var reply struct {
-		Result int    `json:"result"`
-		ErrMsg string `json:"errMsg"`
+		Result     int    `json:"result"`
+		ErrMsg     string `json:"errMsg"`
 		Categories []struct {
 			ID   any      `json:"id"`
 			Name string   `json:"name"`

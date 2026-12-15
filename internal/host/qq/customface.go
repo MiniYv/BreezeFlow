@@ -2,6 +2,7 @@ package qq
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -59,6 +60,18 @@ type CustomFaceModifyItem struct {
 	ResID   string `json:"resId"`
 	MD5     string `json:"md5"`
 	Desc    string `json:"desc"`
+}
+
+// MarshalJSON emits both emoId and emojiId: the native list uses emoId, while
+// older callers wrote emojiId, and the parser may read either spelling.
+func (i CustomFaceModifyItem) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"emoId":   i.EmojiID,
+		"emojiId": i.EmojiID,
+		"resId":   i.ResID,
+		"md5":     i.MD5,
+		"desc":    i.Desc,
+	})
 }
 
 // ModifyCustomFace rewrites one sticker's remark.

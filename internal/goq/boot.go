@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 )
@@ -107,15 +108,19 @@ func boot(ctx *BootCtx) error {
 		}()
 	}
 	prewarm("buddyList", json.RawMessage(`[false,0]`))
-	prewarm("groupList", json.RawMessage(`[false]`))
+	// groupList is NOT prewarmed: its groupService() touches getGroupService,
+	// which drains through the bridge while QQ's C++ kernel is still initialising
+	// and creates the IKernelGroupService prematurely as a NULL-impl shell (the
+	// root cause of getGroupList throwing "Cannot convert undefined"). It is
+	// fetched on the first get_group_list instead, after the kernel has wired.
 	// qzoneCookies runs Electron session.cookies.get, a synchronous IPC that
 	// blocks the JS thread for ~5-8s per store (~35s total). Prewarming it right
 	// after boot starves every later submitC (each queues ~1.3s behind it), so it
 	// is fetched lazily on the first qzone action instead of at boot.
-	// qzoneClientKey/qzonePSkey stay async and overlap their awaits, so they are
-	// safe to prewarm.
-	prewarm("qzoneClientKey", json.RawMessage(`null`))
-	prewarm("qzonePSkey", json.RawMessage(`null`))
+	// qzoneClientKey/qzonePSkey are NOT prewarmed either: their awaits hold a
+	// fillSem slot for ~30-50s while not touching the bridge, so prewarming them
+	// starves on-demand atoms (get_group_list) behind the global fill semaphore.
+	// They lazy-load on the first qzone action, the same as qzoneCookies.
 
 	// Periodic Go-side memory diagnostics: the leak is suspected in the native
 	// napi ref table, which Go cannot see, so this ticker confirms whether the
@@ -141,9 +146,10 @@ func boot(ctx *BootCtx) error {
 func diagLog(s string) {
 	p := os.Getenv("BF_GOQ_DIAG")
 	if p == "" {
-		// TEMP: env may not propagate into QQ's spawned child; fall back to a
-		// fixed path for this diagnosis only. Remove after goq_boot is proven.
-		p = `E:\ai-agent\obrt\.work\probes\goq-diag.log`
+		// TEMP: env may not propagate into QQ's spawned child; fall back to the
+		// per-OS temp dir. The old hard-coded Windows path became a literal
+		// relative filename on Linux (CWD/E:\ai-agent\...), hiding the trace.
+		p = filepath.Join(os.TempDir(), "goq-diag.log")
 	}
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {

@@ -15,7 +15,8 @@ func (s *Service) GroupDetail(ctx context.Context, groupCode int64) (map[string]
 		Detail map[string]any `json:"detail"`
 		Err    string         `json:"err"`
 	}
-	if err := s.Call("groupDetailInfo", strconv.FormatInt(groupCode, 10)).Do(ctx, &reply); err != nil {
+	// Ask for a fresh detail so a rename is visible to the next query.
+	if err := s.Call("groupDetailInfo", strconv.FormatInt(groupCode, 10), true).Do(ctx, &reply); err != nil {
 		return nil, err
 	}
 	if reply.Detail == nil {

@@ -11,11 +11,14 @@ package main
 // net/http, since the injected process has no goq https closure.
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,10 +38,20 @@ type groupAtom struct {
 	fillInFlight sync.Map
 }
 
+// groupListCacheInvalidate drops the cached group list when a group notify
+// arrives; the group listener calls it so the next get_group_list is fresh.
+var groupListCacheInvalidate func()
+
+// groupMemberCacheInvalidate drops one group's member cache when a member
+// add/leave notify arrives; the group listener calls it with the group code.
+var groupMemberCacheInvalidate func(groupCode string)
+
 // registerGroup wires the group family into the action table. boot.go calls it
 // once; keeping the wiring here means this file never edits boot.go.
 func registerGroup(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	a := &groupAtom{napi: eng, ser: &msgAtom{napi: eng}}
+	groupListCacheInvalidate = a.invalidateGroupList
+	groupMemberCacheInvalidate = a.invalidateGroupMembers
 	actions["groupList"] = a.groupList
 	actions["groupMembers"] = a.groupMembers
 	actions["groupMemberInfo"] = a.groupMemberInfo
@@ -55,9 +68,42 @@ func registerGroup(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["quitGroup"] = a.quitGroup
 	actions["destroyGroup"] = a.destroyGroup
 	actions["groupHonorList"] = a.groupHonorList
+	actions["groupHonorAll"] = a.groupHonorAll
 	actions["groupFileList"] = a.groupFileList
 	actions["groupFileCreateFolder"] = a.groupFileCreateFolder
 	actions["groupFileMove"] = a.groupFileMove
+	actions["groupFileUrl"] = a.groupFileUrl
+	actions["groupFileInvalidate"] = a.groupFileInvalidate
+}
+
+// invalidateGroupList drops the cached group list (groups:*) so the next
+// get_group_list re-fetches after a join/leave/notify.
+func (a *groupAtom) invalidateGroupList() {
+	a.dropCachePrefix("groups:")
+}
+
+// invalidateGroupMembers drops one group's member base and per-member info
+// caches so the next get_group_member_list re-fetches after a member change.
+func (a *groupAtom) invalidateGroupMembers(groupCode string) {
+	if groupCode == "" {
+		return
+	}
+	a.gcache.Delete("mb:" + groupCode)
+	a.dropCachePrefix("mi:" + groupCode + ":")
+}
+
+// dropCachePrefix deletes every gcache key with the given prefix.
+func (a *groupAtom) dropCachePrefix(prefix string) {
+	keys := []string{}
+	a.gcache.Range(func(k, _ any) bool {
+		if ks, ok := k.(string); ok && strings.HasPrefix(ks, prefix) {
+			keys = append(keys, ks)
+		}
+		return true
+	})
+	for _, k := range keys {
+		a.gcache.Delete(k)
+	}
 }
 
 // --- service objects (the same chains goq used) ------------------------
@@ -235,6 +281,10 @@ func (a *groupAtom) toInt(v any) int {
 		return x
 	case int64:
 		return int(x)
+	case uint64:
+		return int(x)
+	case uint32:
+		return int(x)
 	case float64:
 		return int(x)
 	case string:
@@ -294,37 +344,22 @@ func (a *groupAtom) awaitIfPromise(v NapiValue) (NapiValue, error) {
 // --- native array builders ---------------------------------------------------
 
 func (a *groupAtom) strArray(ss []string) (NapiValue, error) {
-	arr, err := a.napi.Array(len(ss))
-	if err != nil {
-		return 0, err
+	if len(ss) == 0 {
+		return a.napi.Array(0)
 	}
-	for i, s := range ss {
-		sv, err := a.napi.String(s)
-		if err != nil {
-			return 0, err
-		}
-		if err := a.napi.SetElement(arr, uint32(i), sv); err != nil {
-			return 0, err
-		}
-	}
-	return arr, nil
+	// One JS JSON.parse builds the array instead of 2 bridge submits per uid.
+	return a.ser.goToJS(append([]string(nil), ss...))
 }
 
 func (a *groupAtom) anyStrArray(items []any) (NapiValue, error) {
-	arr, err := a.napi.Array(len(items))
-	if err != nil {
-		return 0, err
+	if len(items) == 0 {
+		return a.napi.Array(0)
 	}
+	ss := make([]string, len(items))
 	for i, e := range items {
-		sv, err := a.napi.String(a.toStr(e))
-		if err != nil {
-			return 0, err
-		}
-		if err := a.napi.SetElement(arr, uint32(i), sv); err != nil {
-			return 0, err
-		}
+		ss[i] = a.toStr(e)
 	}
-	return arr, nil
+	return a.ser.goToJS(ss)
 }
 
 func (a *groupAtom) intArray(items []any) (NapiValue, error) {
@@ -360,51 +395,109 @@ const listenerWait = 15 * time.Second
 func (a *groupAtom) tempListener(svc NapiValue, addMethod, removeMethod, cbMethod string) (chan *CallbackEvent, func(), error) {
 	br := currentBridge()
 	if br == nil || br.submit == nil || br.readEvent == nil || br.hub == nil {
+		diagLog(fmt.Sprintf("tempListener %s no bridge", cbMethod))
 		return nil, nil, ErrNoBridge
 	}
+	// Service tag/kind tell a shell service (null impl) from a wired one; a
+	// shell's add method throws while its method property still looks callable.
+	diagLog(fmt.Sprintf("tempListener %s enter svc=%d svcTag=%q methodKind=%q", cbMethod, uintptr(svc), a.ser.jsTag(svc), a.propKind(svc, addMethod)))
 	cbID, ch := br.hub.register()
 	diagLog(fmt.Sprintf("tempListener %s cbID=%d", cbMethod, cbID))
 	cleanup := func() {
 		br.hub.unregister(cbID)
 	}
+	t0 := time.Now()
 	cb, err := a.napi.CreateFunction(cbMethod, int32(cbID))
 	if err != nil {
+		diagLog(fmt.Sprintf("tempListener %s CreateFunction err=%v cost=%dms", cbMethod, err, time.Since(t0).Milliseconds()))
 		cleanup()
 		return nil, nil, err
 	}
+	diagLog(fmt.Sprintf("tempListener %s CreateFunction ok cb=%d cost=%dms", cbMethod, uintptr(cb), time.Since(t0).Milliseconds()))
+	// QQ's listener dispatch breaks on a bare native napi function object;
+	// wrap it in an ordinary JS function that forwards to the native callback.
+	if wrapped, werr := wrapNativeCallback(a.napi, cb); werr == nil && wrapped != 0 {
+		release(cb)
+		cb = wrapped
+		diagLog(fmt.Sprintf("tempListener %s wrapped callback=%d", cbMethod, uintptr(cb)))
+	} else {
+		release(wrapped)
+		diagLog(fmt.Sprintf("tempListener %s wrap callback failed err=%v", cbMethod, werr))
+	}
+	t0 = time.Now()
 	listener, err := a.napi.Object()
 	if err != nil {
+		diagLog(fmt.Sprintf("tempListener %s Object err=%v cost=%dms", cbMethod, err, time.Since(t0).Milliseconds()))
 		release(cb)
 		cleanup()
 		return nil, nil, err
 	}
+	diagLog(fmt.Sprintf("tempListener %s Object ok listener=%d cost=%dms", cbMethod, uintptr(listener), time.Since(t0).Milliseconds()))
+	t0 = time.Now()
 	if err := a.napi.SetNamedProperty(listener, cbMethod, cb); err != nil {
+		diagLog(fmt.Sprintf("tempListener %s SetNamedProperty err=%v cost=%dms", cbMethod, err, time.Since(t0).Milliseconds()))
 		release(listener)
 		release(cb)
 		cleanup()
 		return nil, nil, err
 	}
+	// Verify the argument really carries a callable callback so a TypeError from
+	// the service can be attributed to the service, not to a bad listener object.
+	if pv, perr := a.napi.GetNamedProperty(listener, cbMethod); perr != nil {
+		diagLog(fmt.Sprintf("tempListener %s listener prop read err=%v", cbMethod, perr))
+	} else {
+		diagLog(fmt.Sprintf("tempListener %s listenerTag=%q propKind=%q", cbMethod, a.ser.jsTag(listener), a.ser.jsTag(pv)))
+		release(pv)
+	}
+	diagLog(fmt.Sprintf("tempListener %s SetNamedProperty ok cost=%dms calling %s", cbMethod, time.Since(t0).Milliseconds(), addMethod))
+	t0 = time.Now()
 	lidV, err := a.napi.CallMethod(svc, addMethod, listener)
 	if err != nil {
+		diagLog(fmt.Sprintf("tempListener %s %s err=%v cost=%dms", cbMethod, addMethod, err, time.Since(t0).Milliseconds()))
 		release(listener)
 		release(cb)
 		cleanup()
 		return nil, nil, err
 	}
-	lid, _ := a.napi.ReadInt32(lidV)
-	release(lidV) // the id number is read; the ref is no longer needed
+	// QQ 9.9.37's addKernelGroupListener answers the listener id as a JS String,
+	// not an int32; keep both the numeric and string forms so remove receives
+	// the same type.
+	lid, lidErr := a.napi.ReadInt32(lidV)
+	lidStr := ""
+	lidIsStr := false
+	if lidErr != nil {
+		if s, serr := a.napi.ReadString(lidV); serr == nil {
+			lidStr = s
+			lidIsStr = true
+		}
+	}
+	diagLog(fmt.Sprintf("tempListener %s %s ok lidV=%d lid=%d lidStr=%q lidErr=%v cost=%dms", cbMethod, addMethod, uintptr(lidV), lid, lidStr, lidErr, time.Since(t0).Milliseconds()))
+	release(lidV) // the id is read; the ref is no longer needed
 	// Hold cb/listener refs until cleanup: releasing them here can let QQ GC the
 	// listener before the callback fires (the service may not hold a strong ref),
 	// which both drops the callback (empty data) and leaves a dangling listener
 	// ref in the service (crash on the next add/remove).
 	cleanup = func() {
 		br.hub.unregister(cbID)
-		if lidArg, e := a.napi.Int32(lid); e == nil {
+		var rmErr error
+		var lidArg NapiValue
+		var e error
+		if lidIsStr {
+			lidArg, e = a.napi.String(lidStr)
+		} else {
+			lidArg, e = a.napi.Int32(lid)
+		}
+		if e == nil {
 			if res, e2 := a.napi.CallMethod(svc, removeMethod, lidArg); e2 == nil {
 				release(res)
+			} else {
+				rmErr = e2
 			}
 			release(lidArg)
+		} else {
+			rmErr = e
 		}
+		diagLog(fmt.Sprintf("tempListener %s cleanup lid=%d lidStr=%q removeErr=%v", cbMethod, lid, lidStr, rmErr))
 		release(listener)
 		release(cb)
 	}
@@ -422,6 +515,7 @@ func (a *groupAtom) groupList(params json.RawMessage) (any, error) {
 	}
 	force := a.argBool(args, 0)
 	key := fmt.Sprintf("groups:%v", force)
+	diagLog(fmt.Sprintf("groupList enter force=%v key=%s", force, key))
 	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupListSync(force) }); v != nil {
 		return v, nil
 	}
@@ -429,53 +523,743 @@ func (a *groupAtom) groupList(params json.RawMessage) (any, error) {
 }
 
 func (a *groupAtom) groupListSync(force bool) any {
+	diagLog(fmt.Sprintf("groupListSync enter force=%v", force))
+	// The session probe already fires getGroupList successfully on this build;
+	// its onGroupListUpdate lands in the JS queue. Prefer that result over a
+	// fresh call on the cached session, which throws status 10.
+	if res := a.takeQueueGroupList(); res != nil {
+		diagLog("groupListSync using queued probe result")
+		return a.normalizeAndName(res)
+	}
+	if res := takeProbedGroupList(); res != nil {
+		diagLog("groupListSync using probed getGroupList return value")
+		return a.normalizeAndName(res)
+	}
+	// Do NOT start ensureGroupListener here: its retry goroutine calls
+	// getGroupService every second, which competes with this bridge-heavy
+	// lookup and caused bridge timeouts.
+	if res := a.groupListFromGroupListForce(); res != nil {
+		diagLog("groupListSync using getGroupList(true)")
+		return a.normalizeAndName(res)
+	}
+	if res := a.groupListFromGroupExt(); res != nil {
+		diagLog("groupListSync using getGroupExtList")
+		return a.normalizeAndName(res)
+	}
+	if res := a.groupListFromRecent(); res != nil {
+		return a.normalizeAndName(res)
+	}
+	diagLog("groupListSync: no group list source available")
+	return map[string]any{"groups": []any{}, "err": "unavailable"}
+}
+
+// normalizeAndName converts groups to []map[string]any and fills empty names
+// from cached get_group_info details or getGroupAllInfo.
+func (a *groupAtom) normalizeAndName(res any) any {
+	m, ok := res.(map[string]any)
+	if !ok {
+		return res
+	}
+	var gs []map[string]any
+	switch arr := m["groups"].(type) {
+	case []map[string]any:
+		gs = arr
+	case []any:
+		for _, e := range arr {
+			if em, ok := e.(map[string]any); ok {
+				gs = append(gs, em)
+			}
+		}
+		m["groups"] = gs
+	}
+	if len(gs) > 0 {
+		a.fillGroupNames(gs)
+	}
+	return m
+}
+
+func (a *groupAtom) fillGroupNames(groups []map[string]any) {
+	need := false
+	for _, g := range groups {
+		if a.toStr(g["groupName"]) == "" {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	svc, err := a.groupService()
+	if err != nil {
+		diagLog(fmt.Sprintf("fillGroupNames groupService err=%v", err))
+		return
+	}
+	defer release(svc)
+	fb, err := a.ser.jsBool(false)
+	if err != nil {
+		return
+	}
+	defer release(fb)
+	for i, g := range groups {
+		if a.toStr(g["groupName"]) != "" {
+			continue
+		}
+		code := a.toStr(g["groupCode"])
+		if code == "" {
+			continue
+		}
+		if v, ok := a.gcache.Load("gname:" + code); ok {
+			if s, _ := v.(string); s != "" {
+				g["groupName"] = s
+				continue
+			}
+		}
+		if v, ok := a.gcache.Load("detail:" + code); ok {
+			if s := groupNameFromAny(v, 0); s != "" {
+				a.gcache.Store("gname:"+code, s)
+				g["groupName"] = s
+				continue
+			}
+		}
+		gcV, err := a.napi.String(code)
+		if err != nil {
+			continue
+		}
+		r, cerr := a.napi.CallMethod(svc, "getGroupAllInfo", gcV, fb)
+		release(gcV)
+		if cerr != nil {
+			release(r)
+			if i < 2 {
+				diagLog(fmt.Sprintf("fillGroupNames getGroupAllInfo %s err=%v", code, cerr))
+			}
+			continue
+		}
+		v, werr := awaitIfNeeded(a.napi, a.ser, r)
+		if werr != nil || v == 0 {
+			release(v)
+			continue
+		}
+		raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{})
+		release(v)
+		if serr != nil {
+			continue
+		}
+		if i < 2 {
+			if b, merr := json.Marshal(raw); merr == nil {
+				diagLog(fmt.Sprintf("fillGroupNames getGroupAllInfo %s json=%s", code, truncateRunes(string(b), 400)))
+			}
+		}
+		if name := groupNameFromAny(raw, 0); name != "" {
+			a.gcache.Store("gname:"+code, name)
+			g["groupName"] = name
+		}
+	}
+}
+
+// groupNameFromAny finds a group name in a group-detail-like object.
+func groupNameFromAny(v any, depth int) string {
+	if depth > 4 {
+		return ""
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for _, key := range []string{"groupName", "groupNameInCard", "name"} {
+			if s, ok := x[key].(string); ok && s != "" {
+				return s
+			}
+		}
+		for _, vv := range x {
+			if s := groupNameFromAny(vv, depth+1); s != "" {
+				return s
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if s := groupNameFromAny(e, depth+1); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// listArg builds the argument shapes tried for enumeration APIs. none reports
+// that the call takes no argument.
+func (a *groupAtom) listArg(shape string) (NapiValue, bool) {
+	switch shape {
+	case "none":
+		return 0, true
+	case "bool":
+		v, err := a.ser.jsBool(false)
+		return v, err == nil && v != 0
+	case "boolTrue":
+		v, err := a.ser.jsBool(true)
+		return v, err == nil && v != 0
+	case "obj":
+		v, err := a.napi.Object()
+		return v, err == nil && v != 0
+	case "objForce":
+		v, err := a.napi.Object()
+		if err != nil || v == 0 {
+			return 0, false
+		}
+		b, berr := a.ser.jsBool(true)
+		if berr == nil {
+			_ = a.napi.SetNamedProperty(v, "force", b)
+			release(b)
+		}
+		return v, true
+	case "int100":
+		v, err := a.napi.Int32(100)
+		return v, err == nil && v != 0
+	}
+	return 0, false
+}
+
+// tryGroupSource calls obj[method] with one argument shape, logs the raw JSON,
+// and returns parsed groups when it finds any.
+func (a *groupAtom) tryGroupSource(obj NapiValue, method, shape, tag string) any {
+	if a.ser.hasMethod(obj, method) != nil {
+		return nil
+	}
+	arg, ok := a.listArg(shape)
+	if !ok {
+		return nil
+	}
+	var r NapiValue
+	var err error
+	if shape == "none" {
+		r, err = a.napi.CallMethod(obj, method)
+	} else {
+		r, err = a.napi.CallMethod(obj, method, arg)
+		release(arg)
+	}
+	if err != nil {
+		release(r)
+		diagLog(fmt.Sprintf("%s %s(%s) err=%v", tag, method, shape, err))
+		return nil
+	}
+	v, werr := awaitIfNeeded(a.napi, a.ser, r)
+	if werr != nil || v == 0 {
+		release(v)
+		diagLog(fmt.Sprintf("%s %s(%s) await err=%v", tag, method, shape, werr))
+		return nil
+	}
+	raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{})
+	release(v)
+	if serr != nil {
+		return nil
+	}
+	if b, merr := json.Marshal(raw); merr == nil {
+		diagLog(fmt.Sprintf("%s %s(%s) json=%s", tag, method, shape, truncateRunes(string(b), 400)))
+	}
+	if out := a.parseGroupListValue(raw); out != nil {
+		return out
+	}
+	if groups := a.extractRecentGroups(raw); len(groups) > 0 {
+		return map[string]any{"groups": groups}
+	}
+	return nil
+}
+
+// groupListFromGroupListForce tries getGroupList with a listener attached (the
+// result is delivered through onGroupListUpdate on this build) and then the
+// plain return-value shapes.
+func (a *groupAtom) groupListFromGroupListForce() any {
 	svc, err := a.groupService()
 	if err != nil {
 		return nil
 	}
-	if res, ok := a.groupListOnce(svc, force); ok {
-		release(svc)
-		return res
+	defer release(svc)
+	if out := a.groupListViaListener(svc, true); out != nil {
+		return out
 	}
-	release(svc)
-	// getGroupList threw (shell group service whose C++ member is NULL): re-grab
-	// a fresh session, re-get ITS group service, and retry once.
-	diagLog("groupListSync re-grab (shell group service)")
-	if fresh, ferr := reGrabSession(a.napi); ferr == nil && fresh != 0 {
-		if freshSvc, serr := a.napi.CallMethod(fresh, "getGroupService"); serr == nil && freshSvc != 0 {
-			res, _ := a.groupListOnce(freshSvc, force)
-			release(freshSvc)
-			return res
+	for _, shape := range []string{"boolTrue", "objForce"} {
+		if out := a.tryGroupSource(svc, "getGroupList", shape, "groupListForce"); out != nil {
+			return out
 		}
 	}
-	return map[string]any{"groups": []any{}, "err": "timeout"}
+	return nil
 }
 
-// groupListOnce registers a temp listener, fires getGroupList, then waits for
-// the callback. ok=false means the getGroupList call itself threw (so the
-// listener is useless and the caller should re-grab).
-func (a *groupAtom) groupListOnce(svc NapiValue, force bool) (any, bool) {
-	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGroupListUpdate")
-	if err != nil {
-		return nil, false
+// groupListViaListener registers a JS queue listener, calls getGroupList and
+// waits for the asynchronous onGroupListUpdate event carrying the full list.
+func (a *groupAtom) groupListViaListener(svc NapiValue, force bool) any {
+	// Build the whole listener object in the JS realm (like bridge.js's inline
+	// literal) and count invocations in __goqListenerHits.
+	listener, err := makeGroupListenerObj(a.napi)
+	if err != nil || listener == 0 {
+		release(listener)
+		diagLog(fmt.Sprintf("groupListViaListener makeGroupListenerObj err=%v", err))
+		return nil
 	}
-	defer cleanup()
+	defer release(listener)
+	lidV, err := a.napi.CallMethod(svc, "addKernelGroupListener", listener)
+	if err != nil || lidV == 0 {
+		release(lidV)
+		return nil
+	}
+	lidStr := ""
+	if s, serr := a.napi.ReadString(lidV); serr == nil {
+		lidStr = s
+	}
+	lidNum, _ := a.napi.ReadInt32(lidV)
+	release(lidV)
+	defer func() {
+		var arg NapiValue
+		var e error
+		if lidStr != "" {
+			arg, e = a.napi.String(lidStr)
+		} else {
+			arg, e = a.napi.Int32(lidNum)
+		}
+		if e == nil {
+			r, _ := a.napi.CallMethod(svc, "removeKernelGroupListener", arg)
+			release(arg)
+			release(r)
+		}
+	}()
+	clearJSQueue(a.napi)
 	fb, err := a.ser.jsBool(force)
 	if err != nil {
+		return nil
+	}
+	r, cerr := a.napi.CallMethod(svc, "getGroupList", fb)
+	release(fb)
+	if cerr != nil {
+		release(r)
+		diagLog(fmt.Sprintf("groupListViaListener getGroupList(%v) err=%v", force, cerr))
+		return nil
+	}
+	diagLog(fmt.Sprintf("groupListViaListener getGroupList(%v) ok tag=%s", force, objectTag(a.napi, r)))
+	v, aerr := awaitIfNeeded(a.napi, a.ser, r)
+	if aerr == nil && v != 0 {
+		if raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{}); serr == nil {
+			if b, merr := json.Marshal(raw); merr == nil {
+				diagLog(fmt.Sprintf("groupListViaListener getGroupList(%v) resolved json=%s", force, truncateRunes(string(b), 600)))
+			}
+		}
+	}
+	release(v)
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		evs, perr := pollJSQueue(a.napi)
+		if perr != nil {
+			diagLog(fmt.Sprintf("groupListViaListener poll err=%v", perr))
+		}
+		for _, ev := range evs {
+			diagLog(fmt.Sprintf("groupListViaListener event name=%q args=%d err=%q", ev.Name, len(ev.Args), ev.Err))
+			if ev.Name != "onGroupListUpdate" || len(ev.Args) < 2 {
+				continue
+			}
+			var raw any
+			if uerr := json.Unmarshal(ev.Args[1], &raw); uerr != nil {
+				diagLog(fmt.Sprintf("groupListViaListener args[1] unmarshal err=%v head=%s", uerr, truncateRunes(string(ev.Args[1]), 120)))
+				continue
+			}
+			if out := a.parseGroupListValue(raw); out != nil {
+				n := 0
+				if m, ok := out.(map[string]any); ok {
+					switch gs := m["groups"].(type) {
+					case []map[string]any:
+						n = len(gs)
+					case []any:
+						n = len(gs)
+					}
+				}
+				diagLog(fmt.Sprintf("groupListViaListener got groups=%d from onGroupListUpdate", n))
+				return out
+			}
+			diagLog(fmt.Sprintf("groupListViaListener parseGroupListValue nil head=%s", truncateRunes(string(ev.Args[1]), 160)))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	diagLog(fmt.Sprintf("groupListViaListener getGroupList(%v) no event listenerHits=%d meta=%q last=%q",
+		force, readGlobalInt(a.napi, "__goqListenerHits"), readGlobalString(a.napi, "__goqListenerMeta"), readGlobalString(a.napi, "__goqJSLast")))
+	return nil
+}
+
+// groupListFromGroupExt tries the group inspection/enumeration APIs as
+// alternative sources and logs their raw JSON so the field shape is verifiable.
+func (a *groupAtom) groupListFromGroupExt() any {
+	svc, err := a.groupService()
+	if err != nil {
+		diagLog(fmt.Sprintf("groupListFromGroupExt groupService err=%v", err))
+		return nil
+	}
+	defer release(svc)
+	sources := []struct {
+		method string
+		shapes []string
+	}{
+		{"getGroupExtList", []string{"bool", "boolTrue", "obj", "objForce"}},
+		{"getTransferableGroupList", []string{"bool", "obj"}},
+		{"batchQueryCachedGroupDetailInfo", []string{"obj", "int100"}},
+	}
+	for _, src := range sources {
+		for _, shape := range src.shapes {
+			if out := a.tryGroupSource(svc, src.method, shape, "groupListFromGroupExt"); out != nil {
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+// takeQueueGroupList drains the JS event queue and returns the first
+// onGroupListUpdate payload, or nil when none is queued.
+func (a *groupAtom) takeQueueGroupList() any {
+	evs, err := pollJSQueue(a.napi)
+	if err != nil {
+		return nil
+	}
+	for _, ev := range evs {
+		if ev.Name == "onGroupListUpdate" && len(ev.Args) >= 2 {
+			diagLog(fmt.Sprintf("groupList queue event args=%d", len(ev.Args)))
+			return a.groupListReplyJSON(ev.Args[1])
+		}
+	}
+	return nil
+}
+
+// waitQueueGroupList polls the JS queue until an onGroupListUpdate arrives or
+// the deadline passes.
+func (a *groupAtom) waitQueueGroupList(timeout time.Duration) any {
+	deadline := time.Now().Add(timeout)
+	for {
+		if res := a.takeQueueGroupList(); res != nil {
+			return res
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// groupListFromRecent builds the group list from QQ's recent-contact list: its
+// group entries carry the group code (peerUid) and display name. This is the
+// fallback for QQ 9.9.37 where getGroupList throws.
+func (a *groupAtom) groupListFromRecent() any {
+	s, err := a.sess()
+	if err != nil {
+		diagLog(fmt.Sprintf("groupListFromRecent sess err=%v", err))
+		return nil
+	}
+	defer release(s)
+	rc, err := a.napi.CallMethod(s, "getRecentContactService")
+	if err != nil || rc == 0 {
+		release(rc)
+		diagLog(fmt.Sprintf("groupListFromRecent getRecentContactService err=%v", err))
+		return nil
+	}
+	defer release(rc)
+	sources := []struct {
+		method string
+		shapes []string
+	}{
+		{"getRecentContactListSync", []string{"none"}},
+		{"getRecentContactList", []string{"none"}},
+		{"getRecentContactInfos", []string{"none"}},
+		{"getContacts", []string{"obj", "int100", "none"}},
+		{"getRecentContactListSnapShot", []string{"int100"}},
+		{"getRecentContactListSyncLimit", []string{"int100"}},
+	}
+	for _, src := range sources {
+		for _, shape := range src.shapes {
+			if out := a.tryGroupSource(rc, src.method, shape, "groupListFromRecent"); out != nil {
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+// extractRecentGroups walks the recent-contact response for maps that look like
+// group chats: numeric peerUid/groupCode (QQ user peers use "u_" uids).
+func (a *groupAtom) extractRecentGroups(raw any) []map[string]any {
+	seen := map[string]bool{}
+	out := []map[string]any{}
+	handle := func(m map[string]any) {
+		code := strings.TrimSpace(a.orStr(m["groupCode"], m["peerUid"], m["peerUin"], m["peer"], m["uin"]))
+		if code == "" || !isDigits(code) {
+			return
+		}
+		if seen[code] {
+			return
+		}
+		seen[code] = true
+		name := a.fieldStr(m["groupName"])
+		if name == "" {
+			name = a.fieldStr(m["peerName"])
+		}
+		if name == "" {
+			name = a.fieldStr(m["remark"])
+		}
+		if name == "" {
+			name = a.fieldStr(m["name"])
+		}
+		if name == "" {
+			name = a.fieldStr(m["displayName"])
+		}
+		if name == "" {
+			name = decodeByteString(m["stringGroupName"])
+		}
+		mc, mm, rm := a.groupMeta(m)
+		out = append(out, map[string]any{
+			"groupCode": code, "groupName": name,
+			"memberCount": mc, "maxMember": mm, "remarkName": rm,
+		})
+	}
+	var walk func(any, int)
+	walk = func(v any, d int) {
+		if d > 5 {
+			return
+		}
+		switch x := v.(type) {
+		case map[string]any:
+			if _, ok := x["peerUid"]; ok || x["chatType"] != nil || x["groupCode"] != nil {
+				handle(x)
+			}
+			for _, vv := range x {
+				walk(vv, d+1)
+			}
+		case []any:
+			for _, e := range x {
+				walk(e, d+1)
+			}
+		}
+	}
+	walk(raw, 0)
+	return out
+}
+
+// fieldStr returns a string field as-is and decodes byte-buffer objects
+// (e.g. stringGroupName serialized as {"0":49,"1":50,...}) as UTF-8.
+func (a *groupAtom) fieldStr(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return decodeByteString(v)
+}
+
+// numField returns the first present numeric field, tolerating the float64/
+// string encodings serValue produces. 0 counts as absent so a missing key and a
+// genuine zero both yield 0 without masking a later alias.
+func (a *groupAtom) numField(m map[string]any, keys ...string) int64 {
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		if n := a.toInt(v); n != 0 {
+			return int64(n)
+		}
+	}
+	return 0
+}
+
+// groupMeta reads a getGroupList entry's member counts and remark. The list
+// reply uses the Group shape (memberCount/maxMember/remarkName); some builds
+// fall back to the detail-style memberNum/maxMemberNum aliases.
+func (a *groupAtom) groupMeta(m map[string]any) (memberCount, maxMember int64, remark string) {
+	memberCount = a.numField(m, "memberCount", "memberNum", "groupMemberNum")
+	maxMember = a.numField(m, "maxMember", "maxMemberNum", "maxMemberCount")
+	remark = a.fieldStr(m["remarkName"])
+	if remark == "" {
+		remark = a.fieldStr(m["groupRemark"])
+	}
+	if remark == "" {
+		remark = a.fieldStr(m["remark"])
+	}
+	return
+}
+
+// decodeByteString decodes QQ's string-buffer shape (object keyed by byte index
+// or an array of byte values) into a UTF-8 string.
+func decodeByteString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []any:
+		bs := make([]byte, 0, len(x))
+		for _, e := range x {
+			f, ok := e.(float64)
+			if !ok || f < 0 || f > 255 {
+				return ""
+			}
+			bs = append(bs, byte(f))
+		}
+		return string(bs)
+	case map[string]any:
+		type kv struct {
+			i int
+			b byte
+		}
+		items := make([]kv, 0, len(x))
+		maxIdx := -1
+		for k, val := range x {
+			i, err := strconv.Atoi(k)
+			if err != nil || i < 0 || i > 100000 {
+				return ""
+			}
+			f, ok := val.(float64)
+			if !ok {
+				// serValue may already have converted numbers into string keys.
+				if s, ok2 := val.(string); ok2 {
+					n, e2 := strconv.Atoi(s)
+					if e2 != nil {
+						return ""
+					}
+					f = float64(n)
+					ok = true
+				}
+			}
+			if !ok || f < 0 || f > 255 {
+				return ""
+			}
+			items = append(items, kv{i, byte(f)})
+			if i > maxIdx {
+				maxIdx = i
+			}
+		}
+		if len(items) == 0 || maxIdx+1 != len(items) {
+			return ""
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].i < items[j].i })
+		bs := make([]byte, len(items))
+		for idx, it := range items {
+			bs[idx] = it.b
+		}
+		return string(bs)
+	}
+	return ""
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// groupListOnce registers a JS-side listener (no native napi callback, which
+// QQ's synchronous listener dispatch rejects), fires getGroupList, then polls
+// the JS queue for onGroupListUpdate. ok=false means the call sequence failed
+// before getGroupList could fire.
+func (a *groupAtom) groupListOnce(svc NapiValue, force bool) (any, bool) {
+	diagLog(fmt.Sprintf("groupListOnce enter svc=%d force=%v", uintptr(svc), force))
+	fn, err := makeJSListener(a.napi, "onGroupListUpdate")
+	if err != nil || fn == 0 {
+		release(fn)
+		diagLog(fmt.Sprintf("groupListOnce makeJSListener err=%v", err))
 		return nil, false
 	}
-	if rr, err := a.napi.CallMethod(svc, "getGroupList", fb); err != nil {
+	defer release(fn)
+	listener, err := a.napi.Object()
+	if err != nil || listener == 0 {
+		release(listener)
+		diagLog(fmt.Sprintf("groupListOnce listener object err=%v", err))
+		return nil, false
+	}
+	defer release(listener)
+	if err := a.napi.SetNamedProperty(listener, "onGroupListUpdate", fn); err != nil {
+		diagLog(fmt.Sprintf("groupListOnce set listener err=%v", err))
+		return nil, false
+	}
+	lidV, err := a.napi.CallMethod(svc, "addKernelGroupListener", listener)
+	if err != nil {
+		release(lidV)
+		diagLog(fmt.Sprintf("groupListOnce addKernelGroupListener err=%v", err))
+		return nil, false
+	}
+	lidStr := ""
+	if s, serr := a.napi.ReadString(lidV); serr == nil {
+		lidStr = s
+	}
+	lidNum, lidErr := a.napi.ReadInt32(lidV)
+	release(lidV)
+	diagLog(fmt.Sprintf("groupListOnce listener lidStr=%q lid=%d lidErr=%v", lidStr, lidNum, lidErr))
+	defer func() {
+		var arg NapiValue
+		var e error
+		if lidStr != "" {
+			arg, e = a.napi.String(lidStr)
+		} else {
+			arg, e = a.napi.Int32(lidNum)
+		}
+		if e == nil {
+			r, rerr := a.napi.CallMethod(svc, "removeKernelGroupListener", arg)
+			diagLog(fmt.Sprintf("groupListOnce cleanup lid=%q err=%v", lidStr, rerr))
+			release(r)
+			release(arg)
+		}
+	}()
+	fb, err := a.ser.jsBool(force)
+	if err != nil {
+		diagLog(fmt.Sprintf("groupListOnce jsBool err=%v", err))
+		return nil, false
+	}
+	defer release(fb)
+	clearJSQueue(a.napi)
+	res, err := a.callGetGroupList(svc, "groupListOnce")
+	if err != nil {
 		diagLog(fmt.Sprintf("groupListOnce getGroupList err=%v", err))
 		return nil, false
-	} else {
-		release(rr)
 	}
-	select {
-	case ev := <-ch:
-		return a.groupListReply(ev), true
-	case <-time.After(listenerWait):
-		return map[string]any{"groups": []any{}, "err": "timeout"}, true
+	if res != nil {
+		diagLog("groupListOnce got groups from getGroupList return value")
+		return res, true
 	}
+	_ = fb
+	diagLog("groupListOnce getGroupList fired, polling js queue")
+	deadline := time.Now().Add(listenerWait)
+	for time.Now().Before(deadline) {
+		evs, perr := pollJSQueue(a.napi)
+		if perr == nil {
+			for _, ev := range evs {
+				if ev.Name != "onGroupListUpdate" {
+					continue
+				}
+				diagLog(fmt.Sprintf("groupListOnce got js event args=%d", len(ev.Args)))
+				if len(ev.Args) >= 2 {
+					return a.groupListReplyJSON(ev.Args[1]), true
+				}
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	diagLog("groupListOnce timeout (no js event)")
+	return map[string]any{"groups": []any{}, "err": "timeout"}, true
+}
+
+// groupListReplyJSON builds the reply from the JSON-serialized list argument.
+func (a *groupAtom) groupListReplyJSON(raw json.RawMessage) any {
+	var arr []map[string]any
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		diagLog(fmt.Sprintf("groupListReplyJSON unmarshal err=%v", err))
+		return map[string]any{"groups": []any{}}
+	}
+	out := make([]map[string]any, 0, len(arr))
+	for _, g := range arr {
+		if g == nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"groupCode":   a.toStr(g["groupCode"]),
+			"groupName":   a.toStr(g["groupName"]),
+			"memberCount": a.numField(g, "memberCount", "memberNum"),
+			"maxMember":   a.numField(g, "maxMember", "maxMemberNum"),
+			"remarkName":  a.fieldStr(g["remarkName"]),
+		})
+	}
+	diagLog(fmt.Sprintf("groupListReplyJSON groups=%d", len(out)))
+	return map[string]any{"groups": out}
 }
 
 func (a *groupAtom) groupListReply(ev *CallbackEvent) any {
@@ -506,8 +1290,11 @@ func (a *groupAtom) groupListReply(ev *CallbackEvent) any {
 			continue
 		}
 		out = append(out, map[string]any{
-			"groupCode": a.toStr(g["groupCode"]),
-			"groupName": a.toStr(g["groupName"]),
+			"groupCode":   a.toStr(g["groupCode"]),
+			"groupName":   a.toStr(g["groupName"]),
+			"memberCount": a.numField(g, "memberCount", "memberNum"),
+			"maxMember":   a.numField(g, "maxMember", "maxMemberNum"),
+			"remarkName":  a.fieldStr(g["remarkName"]),
 		})
 	}
 	return map[string]any{"groups": out}
@@ -527,14 +1314,167 @@ func (a *groupAtom) groupMembers(params json.RawMessage) (any, error) {
 	}
 	groupCode := argString(args, 0)
 	force := a.argBool(args, 1)
-	key := fmt.Sprintf("members:%s:%v", groupCode, force)
-	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupMembersSync(groupCode, force) }); v != nil {
-		return v, nil
+	if out := a.groupMembersFresh(groupCode, force); out != nil {
+		return out, nil
 	}
-	return map[string]any{"members": []any{}}, nil
+	return map[string]any{"members": []any{}, "err": "unavailable"}, nil
 }
 
-func (a *groupAtom) groupMembersSync(groupCode string, force bool) any {
+// groupMembersFresh returns members immediately: base uid/uin list is cached in
+// gcache (mb:<group>), nick/card come from the mi:<group>:<uid> cache filled by a
+// background worker; it waits briefly (2s) for the first few fills so the first
+// call still carries some nicknames.
+func (a *groupAtom) groupMembersFresh(groupCode string, force bool) any {
+	var base map[string]any
+	if v, ok := a.gcache.Load("mb:" + groupCode); ok {
+		base, _ = v.(map[string]any)
+	}
+	if base == nil || force {
+		base = a.fetchMemberBase(groupCode, force)
+		if base == nil {
+			return nil
+		}
+		a.gcache.Store("mb:"+groupCode, base)
+	}
+	uids := memberUIDs(base)
+	out := a.mergeMemberCache(base, groupCode)
+	if len(uids) == 0 {
+		return out
+	}
+	// No background worker: fill nicknames synchronously within a 3s budget so
+	// other bridge atoms are never starved between calls. Cached entries make
+	// later calls fast and let each call extend the filled set.
+	a.fillMembersBudget(groupCode, uids, 3*time.Second)
+	out = a.mergeMemberCache(base, groupCode)
+	diagLog(fmt.Sprintf("groupMembers %s returning n=%d nicks=%d", groupCode, countMembers(out), nickCount(out)))
+	return out
+}
+
+// fillMembersBudget fetches missing memberInfo entries one uid at a time,
+// stopping when budget expires. It runs on the caller's goroutine.
+func (a *groupAtom) fillMembersBudget(groupCode string, uids []string, budget time.Duration) {
+	if err := ensureJSQueue(a.napi); err != nil {
+		return
+	}
+	svc, err := a.groupService()
+	if err != nil {
+		return
+	}
+	defer release(svc)
+	gcV, err := a.napi.String(groupCode)
+	if err != nil {
+		return
+	}
+	defer release(gcV)
+	start := time.Now()
+	fetched := 0
+	for _, uid := range uids {
+		if time.Since(start) > budget {
+			diagLog(fmt.Sprintf("fillMembersBudget %s budget hit fetched=%d cost=%v", groupCode, fetched, time.Since(start)))
+			return
+		}
+		if v, ok := a.gcache.Load("mi:" + groupCode + ":" + uid); ok {
+			if _, ok2 := v.(map[string]any); ok2 {
+				continue
+			}
+		}
+		uidV, err := a.napi.String(uid)
+		if err != nil {
+			continue
+		}
+		r, cerr := a.napi.CallMethod(svc, "getMemberInfoCache", gcV, uidV)
+		release(uidV)
+		if cerr != nil {
+			release(r)
+			continue
+		}
+		v, werr := awaitIfNeeded(a.napi, a.ser, r)
+		if werr != nil || v == 0 {
+			release(v)
+			continue
+		}
+		miObj, merr := a.napi.GetNamedProperty(v, "memberInfo")
+		release(v)
+		if merr != nil || miObj == 0 || isNullishValue(a.napi, miObj) {
+			release(miObj)
+			continue
+		}
+		sJSON, jerr := callJSString(a.napi, jsPickMemberFn, miObj)
+		release(miObj)
+		if jerr != nil || sJSON == "" {
+			continue
+		}
+		mi := map[string]any{}
+		if json.Unmarshal([]byte(sJSON), &mi) == nil && len(mi) > 0 {
+			a.gcache.Store("mi:"+groupCode+":"+uid, mi)
+			fetched++
+		}
+	}
+	diagLog(fmt.Sprintf("fillMembersBudget %s done fetched=%d cost=%v", groupCode, fetched, time.Since(start)))
+}
+
+// fetchMemberInfosJS runs __goqMemberInfoBatch(svc, groupCode, uids) in small
+// chunks so one JS turn never blocks the QQ thread for a whole member list.
+func (a *groupAtom) fetchMemberInfosJS(svc NapiValue, groupCode string, uids []string) []map[string]any {
+	if err := ensureJSQueue(a.napi); err != nil {
+		return nil
+	}
+	if jsMemberBatchFn == 0 {
+		return nil
+	}
+	gcV, err := a.napi.String(groupCode)
+	if err != nil {
+		return nil
+	}
+	defer release(gcV)
+	const chunk = 16
+	var out []map[string]any
+	start := time.Now()
+	for off := 0; off < len(uids); off += chunk {
+		end := off + chunk
+		if end > len(uids) {
+			end = len(uids)
+		}
+		arr, err := a.strArray(uids[off:end])
+		if err != nil {
+			break
+		}
+		r, cerr := a.napi.CallFunction(jsGlobalRef, jsMemberBatchFn, []NapiValue{svc, gcV, arr})
+		release(arr)
+		if cerr != nil || r == 0 {
+			release(r)
+			diagLog(fmt.Sprintf("memberInfoBatch %s call err=%v", groupCode, cerr))
+			continue
+		}
+		// The helper writes its JSON to __goqMemberBatchResult and returns "1":
+		// promise-resolution strings in the callback event ring are capped at
+		// GOQ_EVT_STR (1024), so a JSON return would be truncated/malformed.
+		v, werr := awaitIfNeeded(a.napi, a.ser, r)
+		if werr != nil || v == 0 {
+			release(v)
+			diagLog(fmt.Sprintf("memberInfoBatch %s await err=%v", groupCode, werr))
+			continue
+		}
+		release(v)
+		s := readGlobalString(a.napi, "__goqMemberBatchResult")
+		if s == "" {
+			diagLog(fmt.Sprintf("memberInfoBatch %s empty result chunk=%d", groupCode, off/chunk))
+			continue
+		}
+		var list []map[string]any
+		if uerr := json.Unmarshal([]byte(s), &list); uerr != nil {
+			diagLog(fmt.Sprintf("memberInfoBatch %s unmarshal err=%v len=%d head=%s", groupCode, uerr, len(s), truncateRunes(s, 120)))
+			continue
+		}
+		out = append(out, list...)
+	}
+	diagLog(fmt.Sprintf("memberInfoBatch %s parsed=%d of %d cost=%v", groupCode, len(out), len(uids), time.Since(start)))
+	return out
+}
+
+// fetchMemberBase performs getAllMemberList (+force retry/V2) and resolves uids
+// to uins in one batch, yielding members with uid+uin only.
+func (a *groupAtom) fetchMemberBase(groupCode string, force bool) map[string]any {
 	svc, err := a.groupService()
 	if err != nil {
 		return nil
@@ -545,22 +1485,720 @@ func (a *groupAtom) groupMembersSync(groupCode string, force bool) any {
 		return nil
 	}
 	defer release(gcV)
+	t0 := time.Now()
+	out, n := a.memberListCall(svc, "getAllMemberList", gcV, groupCode, force)
+	diagLog(fmt.Sprintf("fetchMemberBase %s memberList cost=%v n=%d", groupCode, time.Since(t0), n))
+	if n == 0 && !force {
+		if out2, n2 := a.memberListCall(svc, "getAllMemberList", gcV, groupCode, true); n2 > 0 || out == nil {
+			out = out2
+		}
+	}
+	if n == 0 && a.ser.hasMethod(svc, "getAllMemberListV2") == nil {
+		if out2, n2 := a.memberListCall(svc, "getAllMemberListV2", gcV, groupCode, true); n2 > 0 || out == nil {
+			out = out2
+		}
+	}
+	m, _ := out.(map[string]any)
+	if m == nil {
+		return nil
+	}
+	if uids := memberUIDs(m); len(uids) > 0 {
+		diagLog(fmt.Sprintf("groupMembers uids=%d from %s", len(uids), groupCode))
+		t0 := time.Now()
+		// One JS call loops getMemberInfoCache per uid and returns uid/uin/nick/
+		// card/role JSON, avoiding 2 bridge round-trips per member.
+		infos := a.fetchMemberInfosJS(svc, groupCode, uids)
+		diagLog(fmt.Sprintf("fetchMemberBase %s memberInfoBatch got=%d of %d cost=%v", groupCode, len(infos), len(uids), time.Since(t0)))
+		have := map[string]bool{}
+		for _, mi := range infos {
+			uid := a.toStr(mi["uid"])
+			if uid == "" {
+				continue
+			}
+			a.gcache.Store("mi:"+groupCode+":"+uid, mi)
+			if uin := a.toStr(mi["uin"]); uin != "" {
+				a.gcache.Store("uin:"+uid, uin)
+			}
+			have[uid] = true
+		}
+		missing := make([]string, 0)
+		for _, uid := range uids {
+			if !have[uid] {
+				missing = append(missing, uid)
+			}
+		}
+		// A group never opened in this QQ has empty memberInfoCache entries;
+		// fetch the cold members from the server through getMemberInfo(force).
+		if len(missing) > 0 {
+			t1 := time.Now()
+			server := a.fetchMemberInfosServer(svc, gcV, groupCode, missing)
+			diagLog(fmt.Sprintf("fetchMemberBase %s getMemberInfo got=%d of %d cost=%v", groupCode, len(server), len(missing), time.Since(t1)))
+			for _, mi := range server {
+				uid := a.toStr(mi["uid"])
+				if uid == "" {
+					continue
+				}
+				a.gcache.Store("mi:"+groupCode+":"+uid, mi)
+				if uin := a.toStr(mi["uin"]); uin != "" {
+					a.gcache.Store("uin:"+uid, uin)
+				}
+			}
+		}
+		// Resolve any uin still missing from both caches in one batch.
+		mapped := map[string]string{}
+		need := make([]string, 0)
+		for _, uid := range uids {
+			if v, ok := a.gcache.Load("uin:" + uid); ok {
+				if s, ok2 := v.(string); ok2 && s != "" {
+					mapped[uid] = s
+					continue
+				}
+			}
+			need = append(need, uid)
+		}
+		if len(need) > 0 {
+			if got := a.resolveUinsBatch(need); len(got) > 0 {
+				for k, v := range got {
+					mapped[k] = v
+					a.gcache.Store("uin:"+k, v)
+				}
+			}
+		}
+		diagLog(fmt.Sprintf("fetchMemberBase %s resolveUins cost=%v mapped=%d of %d", groupCode, time.Since(t0), len(mapped), len(uids)))
+		if len(mapped) > 0 {
+			a.mergeUins(m, mapped)
+		}
+	}
+	if countMembers(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+// fetchMemberInfosServer pulls cold member info from the server through
+// getMemberInfo(force=true), batches first then single-uid fallback.
+func (a *groupAtom) fetchMemberInfosServer(svc, gcV NapiValue, groupCode string, uids []string) []map[string]any {
+	if len(uids) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(uids))
+	chunk := 10
+	for start := 0; start < len(uids); {
+		end := start + chunk
+		if end > len(uids) {
+			end = len(uids)
+		}
+		infos, ok := a.memberInfoChunk(svc, gcV, groupCode, uids[start:end], true)
+		if !ok {
+			if chunk > 1 {
+				chunk = 1
+				continue
+			}
+			start++
+			continue
+		}
+		for i, raw := range infos {
+			em, _ := raw.(map[string]any)
+			if em == nil {
+				continue
+			}
+			fallbackUID := ""
+			if end-start == 1 {
+				fallbackUID = uids[start]
+			} else if i < end-start {
+				fallbackUID = uids[start+i]
+			}
+			mi := a.normalizeServerMember(em, fallbackUID)
+			if mi != nil {
+				out = append(out, mi)
+			}
+		}
+		start = end
+	}
+	return out
+}
+
+// normalizeServerMember unwraps {memberInfo:...} and normalizes field aliases.
+func (a *groupAtom) normalizeServerMember(raw map[string]any, fallbackUID string) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	mi := raw
+	for _, k := range []string{"memberInfo", "info", "member"} {
+		if nested, ok := raw[k].(map[string]any); ok && len(nested) > 0 {
+			cp := make(map[string]any, len(nested)+2)
+			for kk, vv := range nested {
+				cp[kk] = vv
+			}
+			for _, kk := range []string{"uid", "uin"} {
+				if a.toStr(cp[kk]) == "" {
+					if s := a.toStr(raw[kk]); s != "" {
+						cp[kk] = s
+					}
+				}
+			}
+			mi = cp
+			break
+		}
+	}
+	if a.toStr(mi["uid"]) == "" {
+		if s := a.toStr(raw["uid"]); s != "" {
+			mi["uid"] = s
+		} else if fallbackUID != "" {
+			mi["uid"] = fallbackUID
+		}
+	}
+	aliases := map[string][]string{
+		"nick":          {"nickName", "nickname"},
+		"cardName":      {"card"},
+		"remark":        {"autoRemark"},
+		"role":          {"memberRole"},
+		"joinTime":      {"join_time"},
+		"lastSpeakTime": {"last_speak_time"},
+		"shutUpTime":    {"shut_up_time"},
+		"memberLevel":   {"member_level"},
+	}
+	for dst, srcs := range aliases {
+		if a.toStr(mi[dst]) != "" && a.toStr(mi[dst]) != "0" {
+			continue
+		}
+		for _, s := range srcs {
+			if v, ok := mi[s]; ok && a.toStr(v) != "" {
+				mi[dst] = v
+				break
+			}
+		}
+	}
+	if a.toStr(mi["uid"]) == "" {
+		return nil
+	}
+	return mi
+}
+
+// mergeMemberCache builds a fresh member list from the base entries and any
+// cached memberInfo (nick/card/role etc.) or uin mapping without mutating base.
+func (a *groupAtom) mergeMemberCache(base map[string]any, groupCode string) map[string]any {
+	arr, _ := base["members"].([]any)
+	out := make([]any, 0, len(arr))
+	for _, e := range arr {
+		em, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		uid := a.toStr(em["uid"])
+		if v, ok := a.gcache.Load("mi:" + groupCode + ":" + uid); ok {
+			if mi, ok := v.(map[string]any); ok {
+				out = append(out, a.memberFromInfoMap(mi, em))
+				continue
+			}
+		}
+		cp := make(map[string]any, len(em))
+		for k, v := range em {
+			cp[k] = v
+		}
+		if a.toStr(cp["uin"]) == "" {
+			if v, ok := a.gcache.Load("uin:" + uid); ok {
+				if s, ok := v.(string); ok && s != "" {
+					cp["uin"] = s
+				}
+			}
+		}
+		out = append(out, cp)
+	}
+	return map[string]any{"errCode": 0, "errMsg": "", "members": out}
+}
+
+func nickCount(out any) int {
+	m, _ := out.(map[string]any)
+	arr, _ := m["members"].([]any)
+	n := 0
+	for _, e := range arr {
+		if em, ok := e.(map[string]any); ok && em["nick"] != nil && em["nick"] != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// diagMemberCacheOnce probes whether getMemberInfoCache accepts a uid array.
+var diagMemberCacheOnce sync.Once
+
+// diagMemberCacheBatch logs getMemberInfoCache(groupCode, [uid1,uid2]) raw JSON
+// once per process so batch support/shape can be verified.
+func (a *groupAtom) diagMemberCacheBatch(svc NapiValue, gcV NapiValue, groupCode string, uids []string) {
+	n := len(uids)
+	if n > 10 {
+		n = 10
+	}
+	arr, err := a.strArray(uids[:n])
+	if err != nil {
+		return
+	}
+	defer release(arr)
+	r, cerr := a.napi.CallMethod(svc, "getMemberInfoCache", gcV, arr)
+	if cerr != nil {
+		release(r)
+		diagLog(fmt.Sprintf("memberCacheBatch %s err=%v", groupCode, cerr))
+		return
+	}
+	v, werr := awaitIfNeeded(a.napi, a.ser, r)
+	if werr != nil || v == 0 {
+		release(v)
+		diagLog(fmt.Sprintf("memberCacheBatch %s await err=%v", groupCode, werr))
+		return
+	}
+	raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{})
+	release(v)
+	if serr != nil {
+		return
+	}
+	if b, merr := json.Marshal(raw); merr == nil {
+		diagLog(fmt.Sprintf("memberCacheBatch %s n=%d json=%s", groupCode, n, truncateRunes(string(b), 700)))
+	}
+}
+
+// enrichMembersByCache builds members from per-uid getMemberInfoCache calls
+// (batch getMemberInfo is unusable), caching each memberInfo and keeping the
+// uid/uin from the base list. Fetching stops after a time budget so the first
+// request still answers with the members fetched so far.
+func (a *groupAtom) enrichMembersByCache(svc NapiValue, gcV NapiValue, groupCode string, uids []string, base any) any {
+	baseMembers := map[string]map[string]any{}
+	if bm, ok := base.(map[string]any); ok {
+		if arr, ok := bm["members"].([]any); ok {
+			for _, e := range arr {
+				if em, ok := e.(map[string]any); ok {
+					if uid := a.toStr(em["uid"]); uid != "" {
+						baseMembers[uid] = em
+					}
+				}
+			}
+		}
+	}
+	if err := ensureJSQueue(a.napi); err != nil {
+		diagLog(fmt.Sprintf("enrichMembersByCache js infra err=%v", err))
+	}
+	deadline := time.Now().Add(9 * time.Second)
+	fetched := 0
+	for _, uid := range uids {
+		if v, ok := a.gcache.Load("mi:" + groupCode + ":" + uid); ok {
+			if mi, ok := v.(map[string]any); ok {
+				baseMembers[uid] = a.memberFromInfoMap(mi, baseMembers[uid])
+				fetched++
+			}
+			continue
+		}
+		if time.Now().After(deadline) {
+			continue
+		}
+		uidV, err := a.napi.String(uid)
+		if err != nil {
+			continue
+		}
+		r, cerr := a.napi.CallMethod(svc, "getMemberInfoCache", gcV, uidV)
+		release(uidV)
+		if cerr != nil {
+			release(r)
+			diagLog(fmt.Sprintf("enrichMembersByCache getMemberInfoCache %s err=%v", uid, cerr))
+			continue
+		}
+		v, werr := awaitIfNeeded(a.napi, a.ser, r)
+		if werr != nil || v == 0 {
+			release(v)
+			continue
+		}
+		miObj, merr := a.napi.GetNamedProperty(v, "memberInfo")
+		release(v)
+		if merr != nil || miObj == 0 || isNullishValue(a.napi, miObj) {
+			release(miObj)
+			if fetched == 0 {
+				diagLog(fmt.Sprintf("enrichMembersByCache %s getMemberInfoCache %s no memberInfo err=%v", groupCode, uid, merr))
+			}
+			continue
+		}
+		sJSON, jerr := callJSString(a.napi, jsPickMemberFn, miObj)
+		release(miObj)
+		if jerr != nil || sJSON == "" {
+			continue
+		}
+		mi := map[string]any{}
+		if uerr := json.Unmarshal([]byte(sJSON), &mi); uerr != nil {
+			continue
+		}
+		if len(mi) == 0 {
+			continue
+		}
+		if fetched == 0 {
+			diagLog(fmt.Sprintf("enrichMembersByCache %s first memberInfo=%s", groupCode, truncateRunes(sJSON, 300)))
+		}
+		a.gcache.Store("mi:"+groupCode+":"+uid, mi)
+		baseMembers[uid] = a.memberFromInfoMap(mi, baseMembers[uid])
+		fetched++
+	}
+	out := make([]any, 0, len(uids))
+	for _, uid := range uids {
+		if m, ok := baseMembers[uid]; ok {
+			out = append(out, m)
+		}
+	}
+	diagLog(fmt.Sprintf("enrichMembersByCache %s fetched=%d total=%d", groupCode, fetched, len(out)))
+	if len(out) == 0 {
+		return nil
+	}
+	return map[string]any{"errCode": 0, "errMsg": "", "members": out}
+}
+
+// memberFromInfoMap overlays getMemberInfoCache's memberInfo onto a base member
+// entry, keeping uid/uin and mapping autoRemark to remark when remark is empty.
+func (a *groupAtom) memberFromInfoMap(mi, base map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range mi {
+		out[k] = v
+	}
+	if a.toStr(out["uid"]) == "" {
+		if u, ok := base["uid"]; ok {
+			out["uid"] = u
+		}
+	}
+	if a.toStr(out["remark"]) == "" {
+		if s := a.fieldStr(mi["autoRemark"]); s != "" {
+			out["remark"] = s
+		}
+	}
+	// Normalize common QQ memberInfo aliases to the host's GroupMember tags.
+	if a.toStr(out["nick"]) == "" {
+		for _, k := range []string{"nickName", "nickname", "nick"} {
+			if s := a.fieldStr(mi[k]); s != "" {
+				out["nick"] = s
+				break
+			}
+		}
+	}
+	if a.toStr(out["cardName"]) == "" {
+		for _, k := range []string{"cardName", "card"} {
+			if s := a.fieldStr(mi[k]); s != "" {
+				out["cardName"] = s
+				break
+			}
+		}
+	}
+	if a.toStr(out["role"]) == "" {
+		for _, k := range []string{"role", "memberRole"} {
+			if v, ok := mi[k]; ok && v != nil {
+				out["role"] = v
+				break
+			}
+		}
+	}
+	return out
+}
+
+// mergeUins fills each member's uin from the uid->uin map when missing.
+func (a *groupAtom) mergeUins(out any, mapped map[string]string) {
+	m, ok := out.(map[string]any)
+	if !ok {
+		return
+	}
+	arr, ok := m["members"].([]any)
+	if !ok {
+		return
+	}
+	for _, e := range arr {
+		em, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		if uin, ok := mapped[a.toStr(em["uid"])]; ok && a.toStr(em["uin"]) == "" {
+			em["uin"] = uin
+		}
+	}
+}
+
+// resolveUinsBatch converts uids to uins through UixConvertService.getUin in one
+// call (Map uid->uin), avoiding a per-member RPC on the host side.
+func (a *groupAtom) resolveUinsBatch(uids []string) map[string]string {
+	out := map[string]string{}
+	s, err := a.sess()
+	if err != nil {
+		return out
+	}
+	defer release(s)
+	c, err := a.napi.CallMethod(s, "getUixConvertService")
+	if err != nil || c == 0 {
+		release(c)
+		diagLog(fmt.Sprintf("resolveUinsBatch getUixConvertService err=%v", err))
+		return out
+	}
+	defer release(c)
+	arr, err := a.strArray(uids)
+	if err != nil {
+		return out
+	}
+	defer release(arr)
+	r, err := a.napi.CallMethod(c, "getUin", arr)
+	if err != nil {
+		diagLog(fmt.Sprintf("resolveUinsBatch getUin err=%v", err))
+		return out
+	}
+	v, err := awaitIfNeeded(a.napi, a.ser, r)
+	if err != nil || v == 0 {
+		release(v)
+		diagLog(fmt.Sprintf("resolveUinsBatch getUin await err=%v", err))
+		return out
+	}
+	defer release(v)
+	m, err := a.napi.GetNamedProperty(v, "uinInfo")
+	if err != nil || m == 0 || isNullishValue(a.napi, m) {
+		release(m)
+		m, err = a.napi.GetNamedProperty(v, "uidInfo")
+		if err != nil || m == 0 || isNullishValue(a.napi, m) {
+			release(m)
+			if raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{}); serr == nil {
+				if b, merr := json.Marshal(raw); merr == nil {
+					diagLog(fmt.Sprintf("resolveUinsBatch unexpected json=%s", truncateRunes(string(b), 200)))
+				}
+			}
+			return out
+		}
+	}
+	defer release(m)
+	if err := ensureJSQueue(a.napi); err != nil {
+		diagLog(fmt.Sprintf("resolveUinsBatch js infra err=%v", err))
+		return out
+	}
+	// Converting the Map entry-by-entry costs 2-3 bridge round-trips per uid
+	// (~13s for 128 uids); one JS forEach+JSON.stringify call replaces all of it.
+	sJSON, jerr := callJSString(a.napi, jsMapJSONFn, m)
+	if jerr != nil || sJSON == "" {
+		diagLog(fmt.Sprintf("resolveUinsBatch mapToJSON err=%v", jerr))
+		return out
+	}
+	if err := json.Unmarshal([]byte(sJSON), &out); err != nil {
+		diagLog(fmt.Sprintf("resolveUinsBatch mapToJSON unmarshal err=%v", err))
+		return out
+	}
+	diagLog(fmt.Sprintf("resolveUinsBatch mapped=%d of %d", len(out), len(uids)))
+	return out
+}
+
+// memberUIDs collects the uid strings from a reply's members array.
+func memberUIDs(out any) []string {
+	m, _ := out.(map[string]any)
+	if m == nil {
+		return nil
+	}
+	arr, _ := m["members"].([]any)
+	seen := map[string]bool{}
+	uids := make([]string, 0, len(arr))
+	for _, e := range arr {
+		em, _ := e.(map[string]any)
+		if em == nil {
+			continue
+		}
+		uid, _ := em["uid"].(string)
+		if uid == "" || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		uids = append(uids, uid)
+	}
+	return uids
+}
+
+// enrichMembers calls getMemberInfo with the whole uid list and returns the
+// shaped reply, logging the raw JSON when the shape is unexpected.
+func (a *groupAtom) enrichMembers(svc NapiValue, gcV NapiValue, groupCode string, uids []string, force bool) any {
+	// getMemberInfo with 128 uids answers result:0 on this build, while a
+	// single uid succeeds; request in batches and fall back to 10 per batch.
+	chunk := 50
+	var members []any
+	okAny := false
+	for start := 0; start < len(uids); {
+		end := start + chunk
+		if end > len(uids) {
+			end = len(uids)
+		}
+		infos, ok := a.memberInfoChunk(svc, gcV, groupCode, uids[start:end], force)
+		if !ok && chunk > 10 {
+			chunk = 10
+			continue
+		}
+		if !ok {
+			break
+		}
+		okAny = true
+		members = append(members, infos...)
+		start = end
+	}
+	if !okAny {
+		return nil
+	}
+	diagLog(fmt.Sprintf("enrichMembers %s got %d/%d members", groupCode, len(members), len(uids)))
+	return map[string]any{"errCode": 0, "errMsg": "", "members": members}
+}
+
+// diagMemberOnce limits the one-off member-info API probe to the first group.
+var diagMemberOnce sync.Once
+
+// diagMemberInfo logs raw responses for getMemberInfo on a single uid and a few
+// alternative member-info APIs, so the nickname source can be identified.
+func (a *groupAtom) diagMemberInfo(svc NapiValue, gcV NapiValue, groupCode, uid string) {
+	uidV, err := a.napi.String(uid)
+	if err != nil {
+		return
+	}
+	defer release(uidV)
+	arr1, err := a.strArray([]string{uid})
+	if err != nil {
+		return
+	}
+	defer release(arr1)
+	logRaw := func(tag string, r NapiValue, cerr error) {
+		if cerr != nil {
+			release(r)
+			diagLog(fmt.Sprintf("diagMember %s %s err=%v", groupCode, tag, cerr))
+			return
+		}
+		v, werr := awaitIfNeeded(a.napi, a.ser, r)
+		if werr != nil || v == 0 {
+			release(v)
+			diagLog(fmt.Sprintf("diagMember %s %s await err=%v", groupCode, tag, werr))
+			return
+		}
+		raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{})
+		release(v)
+		if serr != nil {
+			return
+		}
+		if b, merr := json.Marshal(raw); merr == nil {
+			diagLog(fmt.Sprintf("diagMember %s %s json=%s", groupCode, tag, truncateRunes(string(b), 500)))
+		}
+	}
+	for _, f := range []bool{false, true} {
+		bv, berr := a.ser.jsBool(f)
+		if berr != nil {
+			continue
+		}
+		r, cerr := a.napi.CallMethod(svc, "getMemberInfo", gcV, arr1, bv)
+		release(bv)
+		logRaw(fmt.Sprintf("getMemberInfo(force=%v)", f), r, cerr)
+	}
+	if r, cerr := a.napi.CallMethod(svc, "getMemberInfoCache", gcV, uidV); true {
+		logRaw("getMemberInfoCache(gc,uid)", r, cerr)
+	}
+	if r, cerr := a.napi.CallMethod(svc, "getMemberInfoCache", gcV, arr1); true {
+		logRaw("getMemberInfoCache(gc,[uid])", r, cerr)
+	}
+	if r, cerr := a.napi.CallMethod(svc, "getMemberCommonInfo", uidV); true {
+		logRaw("getMemberCommonInfo(uid)", r, cerr)
+	}
+	if r, cerr := a.napi.CallMethod(svc, "getMemberExtInfo", uidV); true {
+		logRaw("getMemberExtInfo(uid)", r, cerr)
+	}
+	if r, cerr := a.napi.CallMethod(svc, "getGroupMemberCardInfo", uidV); true {
+		logRaw("getGroupMemberCardInfo(uid)", r, cerr)
+	}
+}
+
+// memberInfoChunk calls getMemberInfo for one batch of uids and returns the
+// infos it carried; ok is false when the response has no usable member list.
+func (a *groupAtom) memberInfoChunk(svc NapiValue, gcV NapiValue, groupCode string, uids []string, force bool) ([]any, bool) {
+	uidsV, err := a.strArray(uids)
+	if err != nil {
+		return nil, false
+	}
+	defer release(uidsV)
 	fb, err := a.ser.jsBool(force)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer release(fb)
-	r, err := a.napi.CallMethod(svc, "getAllMemberList", gcV, fb)
+	r, err := a.napi.CallMethod(svc, "getMemberInfo", gcV, uidsV, fb)
 	if err != nil {
-		return nil
+		diagLog(fmt.Sprintf("enrichMembers getMemberInfo %s n=%d err=%v", groupCode, len(uids), err))
+		return nil, false
 	}
-	v, err := a.awaitIfPromise(r)
-	if err != nil {
-		return nil
+	v, err := awaitIfNeeded(a.napi, a.ser, r)
+	if err != nil || v == 0 {
+		release(v)
+		diagLog(fmt.Sprintf("enrichMembers getMemberInfo %s n=%d await err=%v", groupCode, len(uids), err))
+		return nil, false
 	}
-	out := a.memberListReply(v)
+	raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{})
 	release(v)
-	return out
+	if serr != nil {
+		diagLog(fmt.Sprintf("enrichMembers getMemberInfo %s n=%d ser err=%v", groupCode, len(uids), serr))
+		return nil, false
+	}
+	if len(uids) <= 10 {
+		if b, merr := json.Marshal(raw); merr == nil {
+			diagLog(fmt.Sprintf("enrichMembers getMemberInfo %s n=%d json=%s", groupCode, len(uids), truncateRunes(string(b), 500)))
+		}
+	}
+	out := a.memberListReplyRaw(raw)
+	m, _ := out.(map[string]any)
+	if m == nil {
+		return nil, false
+	}
+	if arr, ok := m["members"].([]any); ok && len(arr) > 0 {
+		return arr, true
+	}
+	return nil, false
+}
+
+// memberListCall runs one member-list request and returns the shaped reply plus
+// the number of members it carried, logging the raw JSON so an unexpected
+// shape (e.g. infos as Map) is visible instead of looking like an empty list.
+func (a *groupAtom) memberListCall(svc NapiValue, method string, gcV NapiValue, groupCode string, force bool) (any, int) {
+	fb, err := a.ser.jsBool(force)
+	if err != nil {
+		return nil, 0
+	}
+	defer release(fb)
+	r, err := a.napi.CallMethod(svc, method, gcV, fb)
+	if err != nil {
+		diagLog(fmt.Sprintf("memberList %s %s err=%v", method, groupCode, err))
+		return nil, 0
+	}
+	v, err := awaitIfNeeded(a.napi, a.ser, r)
+	if err != nil {
+		release(v)
+		diagLog(fmt.Sprintf("memberList %s %s await err=%v", method, groupCode, err))
+		return nil, 0
+	}
+	if v == 0 {
+		diagLog(fmt.Sprintf("memberList %s %s nullish value", method, groupCode))
+		return nil, 0
+	}
+	raw, serr := a.ser.serValue(v, 0, map[uintptr]bool{})
+	release(v)
+	if serr != nil {
+		diagLog(fmt.Sprintf("memberList %s %s ser err=%v", method, groupCode, serr))
+		return nil, 0
+	}
+	if b, merr := json.Marshal(raw); merr == nil {
+		diagLog(fmt.Sprintf("memberList %s %s force=%v json=%s", method, groupCode, force, truncateRunes(string(b), 500)))
+	}
+	out := a.memberListReplyRaw(raw)
+	return out, countMembers(out)
+}
+
+func countMembers(out any) int {
+	m, _ := out.(map[string]any)
+	if m == nil {
+		return 0
+	}
+	if arr, ok := m["members"].([]any); ok {
+		return len(arr)
+	}
+	if res, ok := m["result"].(map[string]any); ok {
+		if arr, ok := res["infos"].([]any); ok {
+			return len(arr)
+		}
+	}
+	return 0
 }
 
 func (a *groupAtom) memberListReply(v NapiValue) any {
@@ -568,19 +2206,44 @@ func (a *groupAtom) memberListReply(v NapiValue) any {
 	if err != nil {
 		return nil
 	}
+	return a.memberListReplyRaw(raw)
+}
+
+func (a *groupAtom) memberListReplyRaw(raw any) any {
 	m, _ := raw.(map[string]any)
 	if m == nil {
 		return raw
+	}
+	if infos, ok := m["infos"].([]any); ok {
+		return map[string]any{"errCode": m["errCode"], "errMsg": m["errMsg"], "members": infos}
+	}
+	if arr, ok := m["members"].([]any); ok {
+		return map[string]any{"errCode": m["errCode"], "errMsg": m["errMsg"], "members": arr}
 	}
 	res, _ := m["result"].(map[string]any)
 	if res == nil {
 		return m
 	}
-	infos, ok := res["infos"].([]any)
-	if !ok {
-		return m
+	if infos, ok := res["infos"].([]any); ok {
+		return map[string]any{"errCode": m["errCode"], "errMsg": m["errMsg"], "members": infos}
 	}
-	return map[string]any{"errCode": m["errCode"], "errMsg": m["errMsg"], "members": infos}
+	// QQ 9.9.37's getAllMemberList result carries ids: [{index, uid}, ...].
+	if ids, ok := res["ids"].([]any); ok {
+		members := make([]any, 0, len(ids))
+		for _, e := range ids {
+			em, _ := e.(map[string]any)
+			if em == nil {
+				continue
+			}
+			uid := a.toStr(em["uid"])
+			if uid == "" {
+				continue
+			}
+			members = append(members, map[string]any{"uid": uid})
+		}
+		return map[string]any{"errCode": m["errCode"], "errMsg": m["errMsg"], "members": members}
+	}
+	return m
 }
 
 func (a *groupAtom) groupMemberInfo(params json.RawMessage) (any, error) {
@@ -620,54 +2283,68 @@ func (a *groupAtom) groupDetailInfo(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	groupCode := argString(args, 0)
+	force := a.argBool(args, 1)
 	key := "detail:" + groupCode
-	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupDetailSync(groupCode) }); v != nil {
-		return v, nil
+	if !force {
+		if v, ok := a.gcache.Load(key); ok {
+			return v, nil
+		}
 	}
-	return map[string]any{"detail": nil, "err": "pending"}, nil
+	res, err := a.groupDetailSync(groupCode)
+	if err != nil {
+		return nil, err
+	}
+	a.gcache.Store(key, res)
+	return res, nil
 }
 
-func (a *groupAtom) groupDetailSync(groupCode string) any {
+func (a *groupAtom) groupDetailSync(groupCode string) (any, error) {
+	diagLog(fmt.Sprintf("groupDetailInfo group=%s start", groupCode))
 	svc, err := a.groupService()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(svc)
 	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGroupDetailInfoChange")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer cleanup()
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	defer release(gcV)
 	twoV, err := a.napi.Int32(2)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	if rr, err := a.napi.CallMethod(svc, "getGroupDetailInfo", gcV, twoV); err != nil {
-		return nil
+	defer release(twoV)
+	if rr, rerr := a.napi.CallMethod(svc, "getGroupDetailInfo", gcV, twoV); rerr != nil {
+		return nil, rerr
 	} else {
 		release(rr)
 	}
 	select {
 	case ev := <-ch:
 		if ev == nil || len(ev.Args) == 0 {
-			return nil
+			return nil, fmt.Errorf("group detail callback empty")
 		}
 		infoV, err := a.napi.argToValue(ev.Args[0])
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		defer release(infoV)
-		detail, err := a.ser.serValue(infoV, 0, map[uintptr]bool{})
-		if err != nil {
-			return nil
+		detail, serr := a.ser.serValue(infoV, 0, map[uintptr]bool{})
+		release(infoV)
+		if serr != nil {
+			return nil, serr
 		}
-		return map[string]any{"detail": detail}
+		if b, jerr := json.Marshal(detail); jerr == nil {
+			diagLog(fmt.Sprintf("groupDetailInfo group=%s raw=%s", groupCode, truncateRunes(string(b), 600)))
+		}
+		return map[string]any{"detail": detail}, nil
 	case <-time.After(listenerWait):
-		return nil
+		return nil, fmt.Errorf("getGroupDetailInfo timeout")
 	}
 }
 
@@ -739,55 +2416,55 @@ func (a *groupAtom) groupBulletinList(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	groupCode := argString(args, 0)
-	key := "bulletin:" + groupCode
-	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.bulletinSync(groupCode) }); v != nil {
-		return v, nil
-	}
-	return map[string]any{"feeds": []any{}, "err": "pending"}, nil
+	return a.bulletinSync(groupCode)
 }
 
-// bulletinSync runs the slow bulletin-list walk (pskey + temporary listener) in
-// the background and returns the feeds reply, or nil on any failure.
-func (a *groupAtom) bulletinSync(groupCode string) any {
+// bulletinSync waits for the listener callback and returns its reply or the
+// underlying failure, never a placeholder that looks like an empty list.
+func (a *groupAtom) bulletinSync(groupCode string) (any, error) {
 	psKey, err := a.qunPSkey()
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	if psKey == "" {
+		return nil, fmt.Errorf("qun pskey empty")
+	}
+	diagLog(fmt.Sprintf("bulletinSync group=%s pskeyLen=%d", groupCode, len(psKey)))
 	svc, err := a.groupService()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(svc)
 	if err := a.ser.hasMethod(svc, "getGroupBulletinList"); err != nil {
-		return nil
+		return nil, err
 	}
 	ch, cleanup, err := a.tempListener(svc, "addKernelGroupListener", "removeKernelGroupListener", "onGetGroupBulletinListResult")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer cleanup()
 	paramsV, err := a.bulletinParams()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(paramsV)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(gcV)
 	psV, err := a.napi.String(psKey)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(psV)
 	emptyV, err := a.napi.String("")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(emptyV)
-	if rr, err := a.napi.CallMethod(svc, "getGroupBulletinList", gcV, psV, emptyV, paramsV); err != nil {
-		return nil
+	if rr, rerr := a.napi.CallMethod(svc, "getGroupBulletinList", gcV, psV, emptyV, paramsV); rerr != nil {
+		return nil, rerr
 	} else {
 		release(rr)
 	}
@@ -795,7 +2472,7 @@ func (a *groupAtom) bulletinSync(groupCode string) any {
 	case ev := <-ch:
 		return a.bulletinReply(ev)
 	case <-time.After(listenerWait):
-		return nil
+		return nil, fmt.Errorf("getGroupBulletinList timeout")
 	}
 }
 
@@ -819,18 +2496,22 @@ func (a *groupAtom) bulletinParams() (NapiValue, error) {
 	return obj, nil
 }
 
-func (a *groupAtom) bulletinReply(ev *CallbackEvent) any {
+func (a *groupAtom) bulletinReply(ev *CallbackEvent) (any, error) {
 	if ev == nil || len(ev.Args) < 3 {
-		return map[string]any{"feeds": []any{}}
+		diagLog(fmt.Sprintf("bulletinReply short ev=%v argc=%d", ev != nil, arglen(ev)))
+		return nil, fmt.Errorf("bulletin callback missing args argc=%d", arglen(ev))
 	}
 	resultV, err := a.napi.argToValue(ev.Args[2])
 	if err != nil {
-		return map[string]any{"feeds": []any{}}
+		return nil, err
 	}
-	defer release(resultV)
 	m, err := a.ser.serValue(resultV, 0, map[uintptr]bool{})
+	release(resultV)
 	if err != nil {
-		m = map[string]any{}
+		return nil, err
+	}
+	if b, jerr := json.Marshal(m); jerr == nil {
+		diagLog(fmt.Sprintf("bulletinReply raw=%s", truncateRunes(string(b), 500)))
 	}
 	obj, _ := m.(map[string]any)
 	if obj == nil {
@@ -840,7 +2521,7 @@ func (a *groupAtom) bulletinReply(ev *CallbackEvent) any {
 	if feeds == nil {
 		feeds = []any{}
 	}
-	return map[string]any{"feeds": feeds}
+	return map[string]any{"feeds": feeds}, nil
 }
 
 // publishGroupBulletin sends one notice. An optional image uploads first
@@ -854,87 +2535,101 @@ func (a *groupAtom) publishGroupBulletin(params json.RawMessage) (any, error) {
 	groupCode := argString(args, 0)
 	text := argString(args, 1)
 	imagePath := argString(args, 2)
-	key := fmt.Sprintf("bulletinPub:%s:%s:%s", groupCode, text, imagePath)
-	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.bulletinPublishSync(groupCode, text, imagePath) }); v != nil {
-		return v, nil
-	}
-	return map[string]any{"result": 0, "errMsg": "pending"}, nil
+	return a.bulletinPublishSync(groupCode, text, imagePath)
 }
 
-func (a *groupAtom) bulletinPublishSync(groupCode, text, imagePath string) any {
+// bulletinPublishSync runs the whole publish synchronously so pskey, upload
+// and publish failures surface to the caller instead of a fake result 0.
+func (a *groupAtom) bulletinPublishSync(groupCode, text, imagePath string) (any, error) {
 	psKey, err := a.qunPSkey()
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	if psKey == "" {
+		return nil, fmt.Errorf("qun pskey empty")
+	}
+	diagLog(fmt.Sprintf("bulletinPublish group=%s pskeyLen=%d textLen=%d image=%q", groupCode, len(psKey), len(text), imagePath))
 	svc, err := a.groupService()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(svc)
 	if err := a.ser.hasMethod(svc, "publishGroupBulletin"); err != nil {
-		return nil
+		return nil, err
 	}
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(gcV)
 	psV, err := a.napi.String(psKey)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(psV)
 	// Optional image upload; picInfo defaults to null (no image).
-	picInfo, _ := a.napi.Null()
+	picInfo, err := a.napi.Null()
+	if err != nil {
+		return nil, err
+	}
 	if imagePath != "" {
 		if err := a.ser.hasMethod(svc, "uploadGroupBulletinPic"); err != nil {
-			return nil
+			release(picInfo)
+			return nil, err
 		}
 		ipV, err := a.napi.String(imagePath)
 		if err != nil {
-			return nil
+			release(picInfo)
+			return nil, err
 		}
 		defer release(ipV)
 		ur, err := a.napi.CallMethod(svc, "uploadGroupBulletinPic", gcV, psV, ipV)
 		if err != nil {
-			return nil
+			release(picInfo)
+			return nil, err
 		}
 		uv, err := a.awaitIfPromise(ur)
 		if err != nil {
-			return nil
+			release(picInfo)
+			return nil, err
 		}
 		defer release(uv)
 		if n, ok := a.ser.readIntField(uv, "errCode"); ok && n != 0 {
-			return nil
+			release(picInfo)
+			return nil, fmt.Errorf("uploadGroupBulletinPic errCode=%d", n)
 		}
 		if pv, perr := a.napi.GetNamedProperty(uv, "picInfo"); perr == nil && pv != 0 {
+			release(picInfo)
 			picInfo = pv
-			defer release(picInfo)
 		}
 	}
+	defer release(picInfo)
 	dataV, err := a.bulletinData(text, picInfo)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer release(dataV)
 	r, err := a.napi.CallMethod(svc, "publishGroupBulletin", gcV, psV, dataV)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	v, err := a.awaitIfPromise(r)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	m, err := a.ser.serValue(v, 0, map[uintptr]bool{})
+	m, serr := a.ser.serValue(v, 0, map[uintptr]bool{})
 	release(v)
-	if err != nil {
-		m = map[string]any{}
+	if serr != nil {
+		return nil, serr
 	}
 	obj, _ := m.(map[string]any)
 	if obj == nil {
 		obj = map[string]any{}
 	}
-	return map[string]any{"result": a.toInt(obj["result"]), "errMsg": a.toStr(obj["errMsg"])}
+	result := a.toInt(obj["result"])
+	errMsg := a.toStr(obj["errMsg"])
+	diagLog(fmt.Sprintf("bulletinPublish group=%s result=%d errMsg=%q", groupCode, result, errMsg))
+	return map[string]any{"result": result, "errMsg": errMsg}, nil
 }
 
 func (a *groupAtom) bulletinData(text string, picInfo NapiValue) (NapiValue, error) {
@@ -1015,7 +2710,9 @@ func (a *groupAtom) setMemberShutUp(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callFireForget(svc, "setMemberShutUp", gcV, listV)
+	res, err := a.ser.callAndSer(svc, "setMemberShutUp", gcV, listV)
+	diagLog(fmt.Sprintf("setMemberShutUp group=%s items=%d result=%v err=%v", groupCode, len(items), res, err))
+	return res, err
 }
 
 func (a *groupAtom) shutUpItems(items []any) (NapiValue, error) {
@@ -1067,7 +2764,9 @@ func (a *groupAtom) setGroupShutUp(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callAndSer(svc, "setGroupShutUp", gcV, sb)
+	res, err := a.ser.callAndSer(svc, "setGroupShutUp", gcV, sb)
+	diagLog(fmt.Sprintf("setGroupShutUp group=%s enable=%v result=%v err=%v", groupCode, shutUp, res, err))
+	return res, err
 }
 
 func (a *groupAtom) modifyGroupName(params json.RawMessage) (any, error) {
@@ -1095,7 +2794,9 @@ func (a *groupAtom) modifyGroupName(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callFireForget(svc, "modifyGroupName", gcV, gnV, nb)
+	res, err := a.ser.callAndSer(svc, "modifyGroupName", gcV, gnV, nb)
+	diagLog(fmt.Sprintf("modifyGroupName group=%s name=%q normal=%v result=%v err=%v", groupCode, groupName, isNormalMember, res, err))
+	return res, err
 }
 
 func (a *groupAtom) modifyMemberCardName(params json.RawMessage) (any, error) {
@@ -1122,7 +2823,9 @@ func (a *groupAtom) modifyMemberCardName(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callFireForget(svc, "modifyMemberCardName", gcV, uidV, cnV)
+	res, err := a.ser.callAndSer(svc, "modifyMemberCardName", gcV, uidV, cnV)
+	diagLog(fmt.Sprintf("modifyMemberCardName group=%s uid=%s card=%q result=%v err=%v", groupCode, uid, cardName, res, err))
+	return res, err
 }
 
 func (a *groupAtom) modifyMemberRole(params json.RawMessage) (any, error) {
@@ -1149,7 +2852,9 @@ func (a *groupAtom) modifyMemberRole(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.ser.callFireForget(svc, "modifyMemberRole", gcV, uidV, rv)
+	res, err := a.ser.callAndSer(svc, "modifyMemberRole", gcV, uidV, rv)
+	diagLog(fmt.Sprintf("modifyMemberRole group=%s uid=%s role=%d result=%v err=%v", groupCode, uid, role, res, err))
+	return res, err
 }
 
 func (a *groupAtom) quitGroup(params json.RawMessage) (any, error) {
@@ -1194,21 +2899,165 @@ func (a *groupAtom) groupHonorList(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	groupCode := argString(args, 0)
+	if groupCode == "" {
+		return nil, fmt.Errorf("groupHonorList: missing group code")
+	}
 	numeric := argInt(args, 1)
-	uin := argString(args, 2)
+	// The host may pass the uin as a string or a number; both are accepted.
+	uin := honorArgUin(args, 2, a.selfUinGlobal())
 	path, listKey := a.honorPath(numeric, groupCode)
 	if path == "" {
-		return map[string]any{"list": []any{}}, nil
+		return nil, fmt.Errorf("groupHonorList: unsupported honor category %d", numeric)
+	}
+	if uin == "" {
+		return nil, fmt.Errorf("groupHonorList: no self uin for honor cookies")
 	}
 	cookie, bkn, err := a.honorCookies(uin)
 	if err != nil || cookie == "" {
-		return map[string]any{"list": []any{}}, nil
+		if err == nil {
+			err = fmt.Errorf("empty cookie")
+		}
+		diagLog(fmt.Sprintf("groupHonorList cookie failed group=%s cat=%d uin=%s err=%v", groupCode, numeric, uin, err))
+		return nil, fmt.Errorf("groupHonorList: honor cookies: %w", err)
 	}
-	body, err := a.honorFetch(path, bkn, cookie)
+	diagLog(fmt.Sprintf("groupHonorList cookie ok group=%s cat=%d uin=%s names=[%s] bknLen=%d",
+		groupCode, numeric, uin, honorCookieNames(cookie), len(bkn)))
+
+	body, status, err := a.honorFetch(groupCode, numeric, cookie)
+	if err == nil {
+		list, perr := a.honorParse(body, numeric)
+		if perr == nil {
+			diagLog(fmt.Sprintf("groupHonorList modern ok group=%s cat=%d n=%d", groupCode, numeric, len(list)))
+			return map[string]any{"list": list}, nil
+		}
+		err = perr
+	} else if status != 0 {
+		err = fmt.Errorf("status=%d %w", status, err)
+	}
+	diagLog(fmt.Sprintf("groupHonorList modern failed group=%s cat=%d err=%v", groupCode, numeric, err))
+
+	lbody, lstatus, lerr := a.honorLegacyFetch(path, bkn, cookie)
+	if lerr == nil {
+		list, perr := a.honorParseLegacy(lbody, listKey)
+		if perr == nil {
+			diagLog(fmt.Sprintf("groupHonorList legacy ok group=%s cat=%d n=%d", groupCode, numeric, len(list)))
+			return map[string]any{"list": list}, nil
+		}
+		lerr = perr
+	} else if lstatus != 0 {
+		lerr = fmt.Errorf("status=%d %w", lstatus, lerr)
+	}
+	diagLog(fmt.Sprintf("groupHonorList legacy failed group=%s cat=%d err=%v", groupCode, numeric, lerr))
+	return nil, fmt.Errorf("groupHonorList: modern: %v; legacy: %v", err, lerr)
+}
+
+// groupHonorAll fetches the four standard honor categories concurrently with
+// one shared cookie/bkn build, so honorType=all costs one round-trip instead of
+// four serial HTTP requests.
+func (a *groupAtom) groupHonorAll(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
 	if err != nil {
-		return map[string]any{"list": []any{}}, nil
+		return nil, err
 	}
-	return map[string]any{"list": a.honorParse(body, listKey)}, nil
+	groupCode := argString(args, 0)
+	if groupCode == "" {
+		return nil, fmt.Errorf("groupHonorAll: missing group code")
+	}
+	uin := honorArgUin(args, 1, a.selfUinGlobal())
+	if uin == "" {
+		return nil, fmt.Errorf("groupHonorAll: no self uin for honor cookies")
+	}
+	cookie, bkn, err := a.honorCookies(uin)
+	if err != nil || cookie == "" {
+		if err == nil {
+			err = fmt.Errorf("empty cookie")
+		}
+		return nil, fmt.Errorf("groupHonorAll: honor cookies: %w", err)
+	}
+	cats := []int{1, 2, 3, 6}
+	type honorRes struct {
+		cat  int
+		list []any
+		err  error
+	}
+	ch := make(chan honorRes, len(cats))
+	for _, cat := range cats {
+		go func(cat int) {
+			path, listKey := a.honorPath(cat, groupCode)
+			body, status, ferr := a.honorFetch(groupCode, cat, cookie)
+			if ferr == nil {
+				if list, perr := a.honorParse(body, cat); perr == nil {
+					ch <- honorRes{cat: cat, list: list}
+					return
+				} else {
+					ferr = perr
+				}
+			} else if status != 0 {
+				ferr = fmt.Errorf("status=%d %w", status, ferr)
+			}
+			lbody, lstatus, lerr := a.honorLegacyFetch(path, bkn, cookie)
+			if lerr == nil {
+				if list, perr := a.honorParseLegacy(lbody, listKey); perr == nil {
+					ch <- honorRes{cat: cat, list: list}
+					return
+				} else {
+					lerr = perr
+				}
+			} else if lstatus != 0 {
+				lerr = fmt.Errorf("status=%d %w", lstatus, lerr)
+			}
+			ch <- honorRes{cat: cat, err: fmt.Errorf("modern: %v; legacy: %v", ferr, lerr)}
+		}(cat)
+	}
+	out := map[string]any{}
+	for range cats {
+		r := <-ch
+		if r.err != nil {
+			return nil, fmt.Errorf("honor category %d: %w", r.cat, r.err)
+		}
+		out[strconv.Itoa(r.cat)] = r.list
+	}
+	return map[string]any{"categories": out}, nil
+}
+
+// honorArgUin reads the uin argument, tolerating JSON numbers from the host.
+func honorArgUin(args []any, i int, fallback string) string {
+	if i >= 0 && i < len(args) {
+		switch v := args[i].(type) {
+		case string:
+			if v != "" && v != "0" {
+				return v
+			}
+		case float64:
+			if v > 0 {
+				return strconv.FormatInt(int64(v), 10)
+			}
+		case int64:
+			if v > 0 {
+				return strconv.FormatInt(v, 10)
+			}
+		case int:
+			if v > 0 {
+				return strconv.Itoa(v)
+			}
+		}
+	}
+	return fallback
+}
+
+// honorCookieNames lists only cookie names so secrets never reach the diag log.
+func honorCookieNames(cookie string) string {
+	names := []string{}
+	for _, part := range strings.Split(cookie, ";") {
+		name := strings.TrimSpace(part)
+		if i := strings.IndexByte(name, '='); i > 0 {
+			name = name[:i]
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ",")
 }
 
 func (a *groupAtom) honorPath(numeric int, groupCode string) (string, string) {
@@ -1236,10 +3085,12 @@ func (a *groupAtom) honorCookies(uin string) (string, string, error) {
 	m := &miscAtom{napi: a.napi}
 	clientKey, err := m.qzoneClientKeySync()
 	if err != nil {
-		return "", "", err
+		diagLog(fmt.Sprintf("honorCookies uin=%s clientKey err=%v", uin, err))
+		return "", "", fmt.Errorf("no client key: %w", err)
 	}
 	ck, _ := clientKey.(string)
 	if ck == "" {
+		diagLog(fmt.Sprintf("honorCookies uin=%s clientKey empty", uin))
 		return "", "", fmt.Errorf("no client key")
 	}
 	path := "/jump?ptlang=1033&clientuin=" + m.encodeURIComponent(uin) +
@@ -1248,11 +3099,19 @@ func (a *groupAtom) honorCookies(uin string) (string, string, error) {
 		"&keyindex=19"
 	skey, jumpUin, err := a.ptloginJump(path)
 	if err != nil {
+		diagLog(fmt.Sprintf("honorCookies uin=%s ptlogin err=%v", uin, err))
 		return "", "", err
 	}
 	pskey := ""
+	var pverr error
 	if pv, err := m.qzonePSkeySync("qun.qq.com"); err == nil {
 		pskey, _ = pv.(string)
+	} else {
+		pverr = err
+	}
+	if skey == "" && pskey == "" {
+		diagLog(fmt.Sprintf("honorCookies uin=%s no skey/pskey pskeyErr=%v", uin, pverr))
+		return "", "", fmt.Errorf("ptlogin yielded no skey and pskey missing: %v", pverr)
 	}
 	u := jumpUin
 	if u == "" {
@@ -1269,26 +3128,40 @@ func (a *groupAtom) honorCookies(uin string) (string, string, error) {
 	for i := 0; i < len(skey); i++ {
 		hash = hash + ((hash << 5) + int32(skey[i]))
 	}
-	return strings.Join(parts, "; "), strconv.Itoa(int(hash & 0x7fffffff)), nil
+	bkn := strconv.Itoa(int(hash & 0x7fffffff))
+	diagLog(fmt.Sprintf("honorCookies uin=%s jumpUin=%q skeyLen=%d pskeyLen=%d pskeyErr=%v bknLen=%d",
+		uin, jumpUin, len(skey), len(pskey), pverr, len(bkn)))
+	return strings.Join(parts, "; "), bkn, nil
 }
 
 // ptloginJump follows the ssl.ptlogin2.qq.com jump and pulls skey + jump uin from
 // the Set-Cookie headers (the same regexes goq ran).
 func (a *groupAtom) ptloginJump(path string) (string, string, error) {
-	client := &http.Client{Timeout: 8 * time.Second}
+	// Do not follow the jump redirect: skey/uin arrive as Set-Cookie on the
+	// 302 response itself, and Go drops intermediate cookies when following.
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	req, err := http.NewRequest("GET", "https://ssl.ptlogin2.qq.com"+path, nil)
 	if err != nil {
 		return "", "", err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.Header.Set("Referer", "https://qun.qq.com/")
+	t0 := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
+		diagLog(fmt.Sprintf("honor ptlogin err cost=%dms err=%v", time.Since(t0).Milliseconds(), err))
 		return "", "", err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	skey, jumpUin := "", ""
-	for _, c := range resp.Header.Values("Set-Cookie") {
+	cookies := resp.Header.Values("Set-Cookie")
+	for _, c := range cookies {
 		if skey == "" {
 			skey = cookieValue(c, "skey")
 		}
@@ -1296,46 +3169,159 @@ func (a *groupAtom) ptloginJump(path string) (string, string, error) {
 			jumpUin = cookieValue(c, "uin")
 		}
 	}
+	diagLog(fmt.Sprintf("honor ptlogin status=%d cost=%dms setCookieN=%d skeyLen=%d jumpUin=%q",
+		resp.StatusCode, time.Since(t0).Milliseconds(), len(cookies), len(skey), jumpUin))
 	return skey, jumpUin, nil
 }
 
-func (a *groupAtom) honorFetch(path, bkn, cookie string) ([]byte, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
-	req, err := http.NewRequest("GET", "https://qun.qq.com"+path+"&bkn="+bkn, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-	req.Header.Set("Cookie", cookie)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+// honorFetch requests the qun.qq.com interactive honor page. It serves
+// window.__INITIAL_STATE__ JSON and is the endpoint current QQ clients use.
+func (a *groupAtom) honorFetch(groupCode string, numeric int, cookie string) ([]byte, int, error) {
+	u := "https://qun.qq.com/interactive/honorlist?gc=" + url.QueryEscape(groupCode) +
+		"&type=" + strconv.Itoa(numeric)
+	return a.honorHTTPGet(u, cookie, "honorFetch")
 }
 
-func (a *groupAtom) honorParse(body []byte, listKey string) []any {
-	var j struct {
-		Data map[string]json.RawMessage `json:"data"`
+// honorLegacyFetch requests the old cgi JSON endpoint as a fallback.
+func (a *groupAtom) honorLegacyFetch(path, bkn, cookie string) ([]byte, int, error) {
+	u := "https://qun.qq.com" + path + "&bkn=" + url.QueryEscape(bkn)
+	return a.honorHTTPGet(u, cookie, "honorLegacyFetch")
+}
+
+// honorHTTPGet performs one honor GET and logs status/url/error/body snippet.
+func (a *groupAtom) honorHTTPGet(rawURL, cookie, tag string) ([]byte, int, error) {
+	t0 := time.Now()
+	client := &http.Client{Timeout: 10 * time.Second}
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return nil, 0, err
 	}
-	if err := json.Unmarshal(body, &j); err != nil {
-		return []any{}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "text/html,application/json,*/*")
+	req.Header.Set("Referer", "https://qun.qq.com/")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
 	}
-	var list []map[string]any
-	if raw, ok := j.Data[listKey]; ok {
-		_ = json.Unmarshal(raw, &list)
+	resp, err := client.Do(req)
+	if err != nil {
+		diagLog(fmt.Sprintf("%s err cost=%dms url=%s err=%v", tag, time.Since(t0).Milliseconds(), honorMaskURL(rawURL), err))
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	diagLog(fmt.Sprintf("%s status=%d cost=%dms len=%d rerr=%v url=%s body=%q",
+		tag, resp.StatusCode, time.Since(t0).Milliseconds(), len(body), rerr, honorMaskURL(rawURL), truncateRunes(string(body), 500)))
+	if rerr != nil {
+		return body, resp.StatusCode, rerr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return body, resp.StatusCode, fmt.Errorf("http status %d", resp.StatusCode)
+	}
+	return body, resp.StatusCode, nil
+}
+
+// honorMaskURL hides the bkn token while keeping the URL shape visible.
+func honorMaskURL(u string) string {
+	i := strings.Index(u, "bkn=")
+	if i < 0 {
+		return u
+	}
+	j := i + len("bkn=")
+	k := j
+	for k < len(u) && u[k] != '&' {
+		k++
+	}
+	if k == j {
+		return u
+	}
+	return u[:j] + fmt.Sprintf("<%dbytes>", k-j) + u[k:]
+}
+
+// honorParse decodes window.__INITIAL_STATE__ from the interactive page.
+// talkativeList answers type 1; actorList answers performer/legend/emotion.
+func (a *groupAtom) honorParse(body []byte, numeric int) ([]any, error) {
+	s := string(body)
+	const marker = "__INITIAL_STATE__"
+	i := strings.Index(s, marker)
+	if i < 0 {
+		return nil, fmt.Errorf("honor page has no %s body=%s", marker, truncateRunes(s, 500))
+	}
+	rest := strings.TrimLeft(s[i+len(marker):], " \t\r\n")
+	if !strings.HasPrefix(rest, "=") {
+		return nil, fmt.Errorf("honor page %s not followed by '=' body=%s", marker, truncateRunes(s, 500))
+	}
+	rest = strings.TrimLeft(rest[1:], " \t\r\n")
+	var state struct {
+		TalkativeList []map[string]any `json:"talkativeList"`
+		ActorList     []map[string]any `json:"actorList"`
+	}
+	if err := json.NewDecoder(strings.NewReader(rest)).Decode(&state); err != nil {
+		return nil, fmt.Errorf("honor state decode: %w body=%s", err, truncateRunes(s, 500))
+	}
+	list := state.ActorList
+	if numeric == 1 {
+		list = state.TalkativeList
 	}
 	out := make([]any, 0, len(list))
 	for _, e := range list {
-		out = append(out, map[string]any{
-			"uin":    a.toInt(e["uin"]),
-			"name":   a.orStr(e["nick"], e["name"]),
-			"avatar": a.toStr(e["avatar"]),
-			"desc":   a.orStr(e["desc"], e["day_count"]),
-		})
+		out = append(out, a.honorItem(e))
 	}
-	return out
+	return out, nil
+}
+
+// honorParseLegacy decodes the old cgi JSON shape data[listKey].
+func (a *groupAtom) honorParseLegacy(body []byte, listKey string) ([]any, error) {
+	var j struct {
+		Code *int                       `json:"code"`
+		Msg  string                     `json:"msg"`
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &j); err != nil {
+		return nil, fmt.Errorf("honor legacy json: %w body=%s", err, truncateRunes(string(body), 500))
+	}
+	if j.Code != nil && *j.Code != 0 {
+		return nil, fmt.Errorf("honor legacy code=%d msg=%q body=%s", *j.Code, j.Msg, truncateRunes(string(body), 500))
+	}
+	raw, ok := j.Data[listKey]
+	if !ok {
+		// Some captures wrap the list under "list" or the category key.
+		for _, alt := range []string{"list", "continuous_list", "emotion_list", "talkative_list"} {
+			if v, found := j.Data[alt]; found {
+				raw, ok = v, true
+				break
+			}
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("honor legacy key %q missing body=%s", listKey, truncateRunes(string(body), 500))
+	}
+	var list []map[string]any
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("honor legacy list: %w", err)
+	}
+	out := make([]any, 0, len(list))
+	for _, e := range list {
+		out = append(out, a.honorItem(e))
+	}
+	return out, nil
+}
+
+// honorItem normalizes one honor entry from either endpoint.
+func (a *groupAtom) honorItem(e map[string]any) map[string]any {
+	day := a.toInt(e["day_count"])
+	if day == 0 {
+		day = a.toInt(e["dayCount"])
+	}
+	if day == 0 {
+		day = a.toInt(e["days"])
+	}
+	return map[string]any{
+		"uin":       a.toInt(e["uin"]),
+		"name":      a.orStr(e["name"], e["nick"]),
+		"avatar":    a.toStr(e["avatar"]),
+		"desc":      a.orStr(e["desc"], e["description"], e["day_count"]),
+		"day_count": day,
+	}
 }
 
 // --- group files -------------------------------------------------------------
@@ -1349,53 +3335,154 @@ func (a *groupAtom) groupFileList(params json.RawMessage) (any, error) {
 	folderId := argString(args, 1)
 	startIndex := argInt(args, 2)
 	key := fmt.Sprintf("file:%s:%s:%d", groupCode, folderId, startIndex)
-	if v := asyncCache(&a.gcache, &a.fillInFlight, key, func() any { return a.groupFileSync(groupCode, folderId, startIndex) }); v != nil {
+	if v, ok := a.gcache.Load(key); ok {
 		return v, nil
 	}
-	return map[string]any{"err": "pending"}, nil
+	prev, hadPrev := a.gcache.Load(key)
+	res := a.groupFileSync(groupCode, folderId, startIndex)
+	if m, ok := res.(map[string]any); ok {
+		if es, _ := m["err"].(string); es == "" {
+			a.gcache.Store(key, res)
+		} else if hadPrev {
+			diagLog(fmt.Sprintf("groupFileList %s %s timeout; serving previous cached list", groupCode, folderId))
+			return prev, nil
+		}
+	}
+	return res, nil
 }
 
 func (a *groupAtom) groupFileSync(groupCode, folderId string, startIndex int) any {
 	rm, err := a.richMedia()
 	if err != nil {
-		return nil
+		return map[string]any{"files": []any{}, "folders": []any{}, "err": "richMedia unavailable"}
 	}
 	defer release(rm)
 	if err := a.ser.hasMethod(rm, "getGroupFileList"); err != nil {
-		return nil
+		return map[string]any{"files": []any{}, "folders": []any{}, "err": "getGroupFileList missing"}
 	}
-	m, err := a.msgService()
-	if err != nil {
-		return nil
-	}
-	if err := a.ser.hasMethod(m, "addKernelMsgListener"); err != nil {
-		return nil
-	}
-	ch, cleanup, err := a.tempListener(m, "addKernelMsgListener", "removeKernelMsgListener", "onGroupFileInfoUpdate")
-	if err != nil {
-		return nil
-	}
-	defer cleanup()
+	// QQ dispatches onGroupFileInfoUpdate only to the persistent native msg
+	// listener (atoms_listener), not to a temporary JS/native listener object.
+	// The persistent handler publishes the serialized args to subscribers here.
+	subID, ch := subscribeGroupFileEvent()
+	defer unsubscribeGroupFileEvent(subID)
 	paramsV, err := a.groupFileParams(folderId, startIndex)
 	if err != nil {
-		return nil
+		return map[string]any{"files": []any{}, "folders": []any{}, "err": "params failed"}
 	}
 	defer release(paramsV)
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
-		return nil
+		return map[string]any{"files": []any{}, "folders": []any{}, "err": "groupCode failed"}
 	}
 	defer release(gcV)
 	if rr, err := a.napi.CallMethod(rm, "getGroupFileList", gcV, paramsV); err != nil {
-		return nil
+		release(rr)
+		return map[string]any{"files": []any{}, "folders": []any{}, "err": fmt.Sprintf("getGroupFileList: %v", err)}
 	} else {
 		release(rr)
 	}
+	diagLog(fmt.Sprintf("groupFileSync %s fired, waiting persistent listener event", groupCode))
 	select {
-	case ev := <-ch:
-		return a.groupFileReply(ev)
-	case <-time.After(listenerWait):
-		return nil
+	case payload := <-ch:
+		diagLog(fmt.Sprintf("groupFileSync %s persistent event len=%d", groupCode, len(payload)))
+		return a.groupFileReplyJSON(payload)
+	case <-time.After(6 * time.Second):
+		diagLog(fmt.Sprintf("groupFileSync %s timeout no persistent event", groupCode))
+		return map[string]any{"files": []any{}, "folders": []any{}, "err": "timeout"}
+	}
+}
+
+// groupFileReplyJSON shapes the persistent listener's serialized args ([data]).
+func (a *groupAtom) groupFileReplyJSON(payload json.RawMessage) any {
+	empty := map[string]any{"files": []any{}, "folders": []any{}}
+	var args []json.RawMessage
+	if json.Unmarshal(payload, &args) != nil || len(args) == 0 {
+		return empty
+	}
+	var fi any
+	if json.Unmarshal(args[0], &fi) != nil {
+		return empty
+	}
+	fiMap, _ := fi.(map[string]any)
+	if fiMap == nil {
+		return empty
+	}
+	return a.shapeGroupFileMap(fiMap)
+}
+
+// groupFileReplyValue shapes one onGroupFileInfoUpdate argument value.
+func (a *groupAtom) groupFileReplyValue(fiV NapiValue) any {
+	empty := map[string]any{"files": []any{}, "folders": []any{}}
+	if fiV == 0 {
+		return empty
+	}
+	fi, err := a.ser.serValue(fiV, 0, map[uintptr]bool{})
+	if err != nil {
+		return empty
+	}
+	fiMap, _ := fi.(map[string]any)
+	if fiMap == nil {
+		return empty
+	}
+	return a.shapeGroupFileMap(fiMap)
+}
+
+// shapeGroupFileMap converts one onGroupFileInfoUpdate payload into the host's
+// {files, folders, isEnd, nextIndex} shape.
+func (a *groupAtom) shapeGroupFileMap(fiMap map[string]any) any {
+	empty := map[string]any{"files": []any{}, "folders": []any{}}
+	if fiMap == nil {
+		return empty
+	}
+	items, _ := fiMap["item"].([]any)
+	var files, folders []any
+	for _, e := range items {
+		it, _ := e.(map[string]any)
+		if it == nil {
+			continue
+		}
+		if f, ok := it["fileInfo"].(map[string]any); ok {
+			url := a.fieldStr(f["url"])
+			if url == "" {
+				url = a.fieldStr(f["downloadUrl"])
+			}
+			if url == "" {
+				url = a.fieldStr(f["fileUrl"])
+			}
+			files = append(files, map[string]any{
+				"file_id":          a.toStr(f["fileId"]),
+				"file_name":        a.toStr(f["fileName"]),
+				"busid":            a.toInt(f["busId"]),
+				"file_size":        a.toInt(f["fileSize"]),
+				"upload_time":      a.toInt(f["uploadTime"]),
+				"dead_time":        a.toInt(f["deadTime"]),
+				"modify_time":      a.toInt(f["modifyTime"]),
+				"download_times":   a.toInt(f["downloadTimes"]),
+				"uploader":         a.toInt(f["uploaderUin"]),
+				"uploader_name":    a.toStr(f["uploaderName"]),
+				"url":              url,
+				"file_model_id":    a.toStr(f["fileModelId"]),
+				"parent_folder_id": a.toStr(f["parentFolderId"]),
+			})
+		} else if d, ok := it["folderInfo"].(map[string]any); ok {
+			folders = append(folders, map[string]any{
+				"folder_id":          a.toStr(d["folderId"]),
+				"folder_name":        a.toStr(d["folderName"]),
+				"create_time":        a.toInt(d["createTime"]),
+				"creator":            a.toInt(d["createUin"]),
+				"create_name":        a.toStr(d["creatorName"]),
+				"total_file_count":   a.toInt(d["totalFileCount"]),
+				"last_upload_time":   a.toInt(d["modifyTime"]),
+				"last_uploader":      a.toInt(d["modifyUin"]),
+				"last_uploader_name": a.orStr(d["modifierName"], d["modifyName"]),
+			})
+		}
+	}
+	return map[string]any{
+		"files":     files,
+		"folders":   folders,
+		"isEnd":     a.toBool(fiMap["isEnd"]),
+		"nextIndex": a.toInt(fiMap["nextIndex"]),
 	}
 }
 
@@ -1437,54 +3524,11 @@ func (a *groupAtom) groupFileReply(ev *CallbackEvent) any {
 		return empty
 	}
 	defer release(fiV)
-	fi, err := a.ser.serValue(fiV, 0, map[uintptr]bool{})
-	if err != nil {
-		return empty
-	}
-	fiMap, _ := fi.(map[string]any)
-	if fiMap == nil {
-		return empty
-	}
-	items, _ := fiMap["item"].([]any)
-	var files, folders []any
-	for _, e := range items {
-		it, _ := e.(map[string]any)
-		if it == nil {
-			continue
-		}
-		if f, ok := it["fileInfo"].(map[string]any); ok {
-			files = append(files, map[string]any{
-				"file_id":        a.toStr(f["fileId"]),
-				"file_name":      a.toStr(f["fileName"]),
-				"busid":          a.toInt(f["busId"]),
-				"file_size":      a.toInt(f["fileSize"]),
-				"upload_time":    a.toInt(f["uploadTime"]),
-				"dead_time":      a.toInt(f["deadTime"]),
-				"modify_time":    a.toInt(f["modifyTime"]),
-				"download_times": a.toInt(f["downloadTimes"]),
-				"uploader":       a.toInt(f["uploaderUin"]),
-				"uploader_name":  a.toStr(f["uploaderName"]),
-			})
-		} else if d, ok := it["folderInfo"].(map[string]any); ok {
-			folders = append(folders, map[string]any{
-				"folder_id":        a.toStr(d["folderId"]),
-				"folder_name":      a.toStr(d["folderName"]),
-				"create_time":      a.toInt(d["createTime"]),
-				"creator":          a.toInt(d["createUin"]),
-				"create_name":      a.toStr(d["creatorName"]),
-				"total_file_count": a.toInt(d["totalFileCount"]),
-			})
-		}
-	}
-	return map[string]any{
-		"files":     files,
-		"folders":   folders,
-		"isEnd":     a.toBool(fiMap["isEnd"]),
-		"nextIndex": a.toInt(fiMap["nextIndex"]),
-	}
+	return a.groupFileReplyValue(fiV)
 }
 
-// groupFileCreateFolder and groupFileMove answer directly (no listener).
+// groupFileCreateFolder / groupFileMove resolve their promises; the native
+// calls answer through the returned promise, not a listener.
 func (a *groupAtom) groupFileCreateFolder(params json.RawMessage) (any, error) {
 	args, err := parseArgs(params)
 	if err != nil {
@@ -1494,8 +3538,9 @@ func (a *groupAtom) groupFileCreateFolder(params json.RawMessage) (any, error) {
 	folderName := argString(args, 1)
 	rm, err := a.richMedia()
 	if err != nil {
-		return nil, fmt.Errorf("createGroupFolder unavailable")
+		return nil, fmt.Errorf("createGroupFolder unavailable: %w", err)
 	}
+	defer release(rm)
 	if err := a.ser.hasMethod(rm, "createGroupFolder"); err != nil {
 		return nil, fmt.Errorf("createGroupFolder unavailable")
 	}
@@ -1505,46 +3550,130 @@ func (a *groupAtom) groupFileCreateFolder(params json.RawMessage) (any, error) {
 	}
 	fnV, err := a.napi.String(folderName)
 	if err != nil {
+		release(gcV)
 		return nil, err
 	}
-	return a.ser.callFireForget(rm, "createGroupFolder", gcV, fnV)
+	raw, err := a.ser.callAndSer(rm, "createGroupFolder", gcV, fnV)
+	if err != nil {
+		return nil, err
+	}
+	out := a.createFolderReplyValue(raw, folderName)
+	if a.toInt(out["retCode"]) == 0 && a.toStr(out["folderId"]) != "" {
+		a.clearGroupFileCache(groupCode)
+	}
+	return out, nil
+}
+
+// findKeyNum walks a reply for the first numeric field with one of keys.
+func (a *groupAtom) findKeyNum(v any, keys ...string) (int, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, k := range keys {
+			if val, ok := x[k]; ok && val != nil {
+				if s, ok := val.(string); ok {
+					if n, err := strconv.Atoi(s); err == nil {
+						return n, true
+					}
+					continue
+				}
+				return a.toInt(val), true
+			}
+		}
+		for _, vv := range x {
+			if n, ok := a.findKeyNum(vv, keys...); ok {
+				return n, true
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if n, ok := a.findKeyNum(e, keys...); ok {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// findKeyStr walks a reply for the first non-empty string field with one of keys.
+func (a *groupAtom) findKeyStr(v any, keys ...string) (string, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, k := range keys {
+			if val, ok := x[k]; ok && val != nil {
+				if s := a.toStr(val); s != "" {
+					return s, true
+				}
+			}
+		}
+		for _, vv := range x {
+			if s, ok := a.findKeyStr(vv, keys...); ok {
+				return s, true
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if s, ok := a.findKeyStr(e, keys...); ok {
+				return s, true
+			}
+		}
+	}
+	return "", false
+}
+
+// findFolder locates the first map carrying a non-empty folderId.
+func (a *groupAtom) findFolder(v any) (string, string, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		if id := a.toStr(x["folderId"]); id != "" {
+			return id, a.toStr(x["folderName"]), true
+		}
+		for _, k := range []string{"folderInfo", "groupItem", "resultWithGroupItem", "result"} {
+			if vv, ok := x[k]; ok {
+				if id, name, ok2 := a.findFolder(vv); ok2 {
+					return id, name, true
+				}
+			}
+		}
+		for _, vv := range x {
+			if id, name, ok2 := a.findFolder(vv); ok2 {
+				return id, name, true
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if id, name, ok2 := a.findFolder(e); ok2 {
+				return id, name, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (a *groupAtom) createFolderReplyValue(raw any, fallbackName string) map[string]any {
+	out := map[string]any{"retCode": 0, "retMsg": "", "folderId": "", "folderName": fallbackName}
+	if m, ok := raw.(map[string]any); ok {
+		if code, ok2 := a.findKeyNum(m, "retCode", "retcode"); ok2 {
+			out["retCode"] = code
+		}
+		if msg, ok2 := a.findKeyStr(m, "retMsg", "errMsg", "clientWording"); ok2 {
+			out["retMsg"] = msg
+		}
+		if id, name, ok2 := a.findFolder(m); ok2 {
+			out["folderId"] = id
+			if name != "" {
+				out["folderName"] = name
+			}
+		}
+	}
+	return out
 }
 
 func (a *groupAtom) createFolderReply(v NapiValue) any {
-	out := map[string]any{"retCode": 0, "retMsg": "", "folderId": "", "folderName": ""}
 	m, err := a.ser.serValue(v, 0, map[uintptr]bool{})
 	if err != nil {
 		m = map[string]any{}
 	}
-	obj, _ := m.(map[string]any)
-	if obj == nil {
-		obj = map[string]any{}
-	}
-	g, _ := obj["resultWithGroupItem"].(map[string]any)
-	if g == nil {
-		g = obj
-	}
-	if r, ok := g["result"].(map[string]any); ok {
-		out["retCode"] = a.toInt(r["retCode"])
-		out["retMsg"] = a.toStr(r["retMsg"])
-	}
-	items, _ := g["groupItem"].([]any)
-	for _, e := range items {
-		it, _ := e.(map[string]any)
-		if it == nil {
-			continue
-		}
-		fi, _ := it["folderInfo"].(map[string]any)
-		if fi == nil {
-			fi = it
-		}
-		if a.toStr(fi["folderId"]) != "" || a.toStr(fi["folderName"]) != "" {
-			out["folderId"] = a.toStr(fi["folderId"])
-			out["folderName"] = a.toStr(fi["folderName"])
-			break
-		}
-	}
-	return out
+	return a.createFolderReplyValue(m, "")
 }
 
 func (a *groupAtom) groupFileMove(params json.RawMessage) (any, error) {
@@ -1559,8 +3688,9 @@ func (a *groupAtom) groupFileMove(params json.RawMessage) (any, error) {
 	targetDir := argString(args, 4)
 	rm, err := a.richMedia()
 	if err != nil {
-		return nil, fmt.Errorf("moveGroupFile unavailable")
+		return nil, fmt.Errorf("moveGroupFile unavailable: %w", err)
 	}
+	defer release(rm)
 	if err := a.ser.hasMethod(rm, "moveGroupFile"); err != nil {
 		return nil, fmt.Errorf("moveGroupFile unavailable")
 	}
@@ -1570,21 +3700,57 @@ func (a *groupAtom) groupFileMove(params json.RawMessage) (any, error) {
 	}
 	filesV, err := a.anyStrArray(fileIds)
 	if err != nil {
+		release(busV)
 		return nil, err
 	}
 	gcV, err := a.napi.String(groupCode)
 	if err != nil {
+		release(busV)
+		release(filesV)
 		return nil, err
 	}
 	cdV, err := a.napi.String(a.orDefault(currentDir, "/"))
 	if err != nil {
+		release(busV)
+		release(filesV)
+		release(gcV)
 		return nil, err
 	}
 	tdV, err := a.napi.String(a.orDefault(targetDir, "/"))
 	if err != nil {
+		release(busV)
+		release(filesV)
+		release(gcV)
+		release(cdV)
 		return nil, err
 	}
-	return a.ser.callFireForget(rm, "moveGroupFile", gcV, busV, filesV, cdV, tdV)
+	raw, err := a.ser.callAndSer(rm, "moveGroupFile", gcV, busV, filesV, cdV, tdV)
+	if err != nil {
+		return nil, err
+	}
+	out := a.moveReplyValue(raw)
+	if a.toInt(out["retCode"]) == 0 {
+		a.clearGroupFileCache(groupCode)
+	}
+	return out, nil
+}
+
+func (a *groupAtom) moveReplyValue(raw any) map[string]any {
+	out := map[string]any{"retCode": 0, "retMsg": ""}
+	if m, ok := raw.(map[string]any); ok {
+		if code, ok2 := a.findKeyNum(m, "retCode", "retcode"); ok2 {
+			out["retCode"] = code
+		} else if result, ok3 := m["result"]; ok3 {
+			switch result.(type) {
+			case float64, int, int64, uint64, int32, uint32:
+				out["retCode"] = a.toInt(result)
+			}
+		}
+		if msg, ok2 := a.findKeyStr(m, "retMsg", "errMsg", "clientWording"); ok2 {
+			out["retMsg"] = msg
+		}
+	}
+	return out
 }
 
 func (a *groupAtom) moveReply(v NapiValue) any {
@@ -1592,26 +3758,411 @@ func (a *groupAtom) moveReply(v NapiValue) any {
 	if err != nil {
 		m = map[string]any{}
 	}
-	obj, _ := m.(map[string]any)
-	if obj == nil {
-		obj = map[string]any{}
+	return a.moveReplyValue(m)
+}
+
+// clearGroupFileCache drops every cached listing page of one group.
+func (a *groupAtom) clearGroupFileCache(groupCode string) {
+	prefix := "file:" + groupCode + ":"
+	drop := func(m *sync.Map) {
+		keys := []string{}
+		m.Range(func(k, _ any) bool {
+			if ks, ok := k.(string); ok && strings.HasPrefix(ks, prefix) {
+				keys = append(keys, ks)
+			}
+			return true
+		})
+		for _, k := range keys {
+			m.Delete(k)
+		}
 	}
-	mr, _ := obj["moveGroupFileResult"].(map[string]any)
-	var r map[string]any
-	if mr != nil {
-		r, _ = mr["result"].(map[string]any)
+	drop(&a.gcache)
+	drop(&a.fillInFlight)
+}
+
+func (a *groupAtom) groupFileInvalidate(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
 	}
-	if r == nil {
-		r, _ = obj["result"].(map[string]any)
+	groupCode := argString(args, 0)
+	if groupCode == "" {
+		return nil, fmt.Errorf("groupFileInvalidate requires groupId")
 	}
-	if r == nil {
-		r = map[string]any{}
+	a.clearGroupFileCache(groupCode)
+	return map[string]any{"ok": true}, nil
+}
+
+func pbPBString(v any) string {
+	if b, ok := v.([]byte); ok {
+		return string(b)
 	}
-	code := a.toInt(r["retCode"])
-	if _, ok := r["retCode"]; !ok || r["retCode"] == nil {
-		code = -1
+	return ""
+}
+
+// sendSsoOidb sends one raw SSO command and returns the response payload.
+func (a *groupAtom) sendSsoOidb(cmdName string, payload []byte) ([]byte, error) {
+	m, err := a.msgService()
+	if err != nil {
+		return nil, err
 	}
-	return map[string]any{"retCode": code, "retMsg": a.toStr(r["retMsg"])}
+	defer release(m)
+	if err := a.ser.hasMethod(m, "sendSsoCmdReqByContend"); err != nil {
+		return nil, err
+	}
+	buf, err := a.ser.bufferFrom(payload)
+	if err != nil {
+		return nil, err
+	}
+	defer release(buf)
+	// Verify the JS Buffer carries exactly the intended bytes; a mismatch would
+	// otherwise look like a server-side decode rejection.
+	match := false
+	if back, bok := a.ser.bufferBytes(buf); bok {
+		match = string(back) == string(payload)
+	}
+	diagLog(fmt.Sprintf("sendSsoOidb cmd=%s len=%d bufMatch=%v hex=%s", cmdName, len(payload), match, hex.EncodeToString(payload[:minInt(len(payload), 96)])))
+	cv, err := a.napi.String(cmdName)
+	if err != nil {
+		return nil, err
+	}
+	defer release(cv)
+	r, err := a.napi.CallMethod(m, "sendSsoCmdReqByContend", cv, buf)
+	if err != nil {
+		release(r)
+		return nil, err
+	}
+	v, err := awaitIfNeeded(a.napi, a.ser, r)
+	if err != nil {
+		release(v)
+		return nil, err
+	}
+	defer release(v)
+	if n, ok := a.ser.readIntField(v, "result"); ok && n != 0 {
+		return nil, fmt.Errorf("sso %s result=%d %s", cmdName, n, a.ser.readStringField(v, "errMsg"))
+	}
+	raw, ok := a.ssoRespBytes(v)
+	if !ok || len(raw) == 0 {
+		return nil, fmt.Errorf("sso %s: empty response", cmdName)
+	}
+	return raw, nil
+}
+
+// ssoRespBytes reads the response Buffer from sendSsoCmdReqByContend; the
+// native field is rspbuffer, alongside the older respBuf/data names.
+func (a *groupAtom) ssoRespBytes(v NapiValue) ([]byte, bool) {
+	if raw, ok := a.ser.respBytes(v); ok && len(raw) > 0 {
+		return raw, true
+	}
+	for _, name := range []string{"rspbuffer", "rspBuf", "rsp_buffer", "respBuffer", "resp_buffer", "respBuf", "responseBuf"} {
+		pv, err := a.napi.GetNamedProperty(v, name)
+		if err != nil || pv == 0 {
+			release(pv)
+			continue
+		}
+		tag := a.ser.jsTag(pv)
+		if tag == "[object Null]" || tag == "[object Undefined]" {
+			release(pv)
+			continue
+		}
+		raw, ok := a.ser.bufferBytes(pv)
+		release(pv)
+		if ok && len(raw) > 0 {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+// parseGroupFileDownloadURL decodes 0x6D6_2 and builds the ftn_handler link.
+func parseGroupFileDownloadURL(raw []byte, fileID string) (string, error) {
+	env := pbDecode(raw)
+	body := raw
+	if cmd, ok := env[1].(uint64); ok && cmd == 0x6d6 {
+		if code, ok2 := env[3].(uint64); ok2 && code != 0 {
+			return "", fmt.Errorf("oidb 0x6d6_2 error %d: %s", code, pbPBString(env[5]))
+		}
+		if b, ok2 := env[4].([]byte); ok2 {
+			body = b
+		}
+	}
+	m := pbDecode(body)
+	dl := m
+	if b, ok2 := m[3].([]byte); ok2 {
+		dl = pbDecode(b)
+	}
+	if code, ok2 := dl[1].(uint64); ok2 && code != 0 {
+		return "", fmt.Errorf("group file url retCode=%d %s", code, pbPBString(dl[2]))
+	}
+	dns := pbPBString(dl[5])
+	if dns == "" {
+		dns = pbPBString(dl[4])
+	}
+	urlBytes, _ := dl[6].([]byte)
+	if dns == "" || len(urlBytes) == 0 {
+		return "", fmt.Errorf("group file url response missing dns/url")
+	}
+	return fmt.Sprintf("https://%s/ftn_handler/%s/?fname=%s", dns, strings.ToUpper(hex.EncodeToString(urlBytes)), fileID), nil
+}
+
+// groupFileUrl resolves a group file id to a downloadable ftn_handler URL over
+// OIDB 0x6D6_2. The native rich-media list carries no url.
+func (a *groupAtom) groupFileUrl(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	groupCode := argString(args, 0)
+	fileID := argString(args, 1)
+	busID := argInt(args, 2)
+	if groupCode == "" || fileID == "" {
+		return nil, fmt.Errorf("groupFileUrl requires groupId and fileId")
+	}
+	if busID <= 0 {
+		busID = 102
+	}
+	// QQ 9.9.37's 0x6d6_2 body is the uid-era flat request: field1 is the peer
+	// uid string (group number), field2 is 4, field3 is the file business id,
+	// field4 is the file uuid, and fields 5/7 are mutually exclusive flags.
+	buildBody := func(file string, flags int) []byte {
+		b := pbStr(1, groupCode)
+		b = append(b, pbUint(2, 4)...)
+		b = append(b, pbUint(3, uint64(busID))...)
+		if file != "" {
+			b = append(b, pbStr(4, file)...)
+		}
+		if flags&1 != 0 {
+			b = append(b, pbUint(5, 1)...)
+		}
+		if flags&2 != 0 {
+			b = append(b, pbUint(7, 1)...)
+		}
+		return b
+	}
+	buildEnv := func(body []byte, reserved bool) []byte {
+		e := pbUint(1, 0x6d6)
+		e = append(e, pbUint(2, 2)...)
+		e = append(e, pbBytes(4, body)...)
+		if reserved {
+			e = append(e, pbUint(12, 1)...)
+		}
+		return e
+	}
+	type attempt struct {
+		cmd     string
+		payload []byte
+		label   string
+	}
+	// Ask QQ's own utility what SSO command it maps to OIDB 0x6d6/2; keeps the
+	// command spelling authoritative instead of guessing.
+	cmdFromUtil := ""
+	if s, jerr := evalJS(a.napi, `return (function(){try{
+		var w=globalThis.__goqWrapperFound;
+		var u=w&&w.NodeQQNTWrapperUtil;
+		if(!u) return "no-util";
+		if(typeof u.getSsoCmdOfOidbReq!=="function") return "no-fn";
+		var r=u.getSsoCmdOfOidbReq(0x6d6,2);
+		if(typeof r==="string") return r;
+		if(r&&r.cmd) return String(r.cmd);
+		return JSON.stringify(r);
+	}catch(e){return "err:"+String(e).slice(0,120);}})()`); jerr == nil && s != "" {
+		cmdFromUtil = s
+	}
+	diagLog(fmt.Sprintf("groupFileUrl getSsoCmdOfOidbReq=%q", truncateRunes(cmdFromUtil, 120)))
+	cmdL := "OidbSvcTrpcTcp.0x6d6_2"
+	if strings.HasPrefix(cmdFromUtil, "OidbSvc") {
+		cmdL = cmdFromUtil
+	}
+	bodyF5 := buildBody(fileID, 1)
+	bodyF7 := buildBody(fileID, 2)
+	envF5 := buildEnv(bodyF5, true)
+	// The SSO "contend" path reports cmd not found for every spelling, so try
+	// the numeric OIDB APIs (ECDH sendOIDBRequest*) and raw MSF send first.
+	if u, diag := a.tryJsOidbFallbacks(fileID, bodyF5, bodyF7, envF5); u != "" {
+		return map[string]any{"url": u}, nil
+	} else if diag != "" {
+		diagLog(fmt.Sprintf("groupFileUrl jsOidbFallback result=%s", truncateRunes(diag, 1400)))
+	}
+	// Keep the last known SSO shapes as a short fallback.
+	attempts := []attempt{
+		{cmdL, bodyF5, "raw-f5"},
+		{cmdL, bodyF7, "raw-f7"},
+		{cmdL, envF5, "env-f5"},
+	}
+	var errs []string
+	for _, at := range attempts {
+		raw, serr := a.sendSsoOidb(at.cmd, at.payload)
+		if serr != nil {
+			diagLog(fmt.Sprintf("groupFileUrl attempt %s cmd=%s payloadLen=%d payloadHex=%s err=%v", at.label, at.cmd, len(at.payload), hex.EncodeToString(at.payload[:minInt(len(at.payload), 96)]), serr))
+			errs = append(errs, at.label+": "+serr.Error())
+			continue
+		}
+		u, perr := parseGroupFileDownloadURL(raw, fileID)
+		if perr == nil {
+			diagLog(fmt.Sprintf("groupFileUrl attempt %s ok rawLen=%d", at.label, len(raw)))
+			return map[string]any{"url": u}, nil
+		}
+		diagLog(fmt.Sprintf("groupFileUrl attempt %s cmd=%s payloadLen=%d payloadHex=%s rawLen=%d parseErr=%v rawHex=%s", at.label, at.cmd, len(at.payload), hex.EncodeToString(at.payload[:minInt(len(at.payload), 96)]), len(raw), perr, hex.EncodeToString(raw[:minInt(len(raw), 96)])))
+		errs = append(errs, at.label+": "+perr.Error())
+	}
+	return nil, fmt.Errorf("groupFileUrl failed: %s", strings.Join(errs, " | "))
+}
+
+// tryJsOidbFallbacks tries the numeric OIDB APIs exposed on the live session
+// (ECDH sendOIDBRequest/V2 with cmd/serviceType/subCmd) and raw MSF
+// sendMsfRequest. Calls run as JS promises with a bounded poll so a hanging
+// native promise never blocks the bridge thread.
+func (a *groupAtom) tryJsOidbFallbacks(fileID string, bodyF5, bodyF7, envF5 []byte) (string, string) {
+	hexF5 := hex.EncodeToString(bodyF5)
+	hexF7 := hex.EncodeToString(bodyF7)
+	b64F5 := base64.StdEncoding.EncodeToString(bodyF5)
+	hexEnv := hex.EncodeToString(envF5)
+	setup := `return (function(){try{
+		var w=globalThis.__goqWrapperFound;
+		var s=globalThis.__goqLiveSess||globalThis.__bf_sess;
+		if(!s && w && w.NodeIQQNTWrapperSession){
+			var C=w.NodeIQQNTWrapperSession;
+			var g=C.getNTWrapperSession||C.get||C.getSession;
+			if(g){ var ids=['nt_1','nt_2','nt_3','nt_4','nt_5']; for(var i=0;i<ids.length;i++){try{var t=g(ids[i]); if(t){s=t;break;}}catch(e){}} }
+		}
+		if(!s) return 'ERR no-session wrapper='+(!!w);
+		var e=null; try{ if(typeof s.getECDHService==='function') e=s.getECDHService(); }catch(ex){}
+		var m=null; try{ if(typeof s.getMSFService==='function') m=s.getMSFService(); }catch(ex){}
+		globalThis.__goqEcdh=e; globalThis.__goqMsf=m;
+		return 'OK ecdh='+(!!e)+' sendOIDBRequest='+(e?typeof e.sendOIDBRequest:'-')+' sendOIDBRequestV2='+(e?typeof e.sendOIDBRequestV2:'-')+' msf='+(!!m)+' sendMsfRequest='+(m?typeof m.sendMsfRequest:'-');
+	}catch(ex){return 'EXC '+String(ex).slice(0,160);}})()`
+	if s, serr := a.sess(); serr == nil && s != 0 {
+		if g, gerr := a.napi.GetGlobal(); gerr == nil {
+			_ = a.napi.SetNamedProperty(g, "__goqLiveSess", s)
+			release(g)
+		}
+	}
+	setupOut, serr := evalJS(a.napi, setup)
+	diagLog(fmt.Sprintf("groupFileUrl jsOidbFallback setup=%s err=%v", truncateRunes(setupOut, 300), serr))
+	if serr != nil || !strings.HasPrefix(setupOut, "OK") {
+		return "", "setup=" + setupOut
+	}
+	fire := fmt.Sprintf(`return (function(){try{
+		var R={}; globalThis.__goqOidbResults=R;
+		function pack(v){
+			var o={}; try{
+				if(v&&typeof v==='object'&&typeof v.length==='number'&&typeof v.slice==='function'){
+					o.kind=Object.prototype.toString.call(v); o.len=v.length;
+					try{o.b64=Buffer.from(v).toString('base64');}catch(e){}
+				} else if(v&&typeof v==='object'){
+					o.kind=Object.prototype.toString.call(v);
+					o.keys=Object.keys(v).slice(0,20);
+					['result','errMsg','retCode','code','error','status'].forEach(function(k){ if(v[k]!==undefined&&v[k]!==null) o[k]=String(v[k]).slice(0,200); });
+					var ks=['rspbuffer','pbBuffer','buffer','data','rspBuf','respBuf','body'];
+					for(var i=0;i<ks.length;i++){ var b=v[ks[i]]; if(b!==undefined&&b!==null){ try{o.b64=Buffer.from(b).toString('base64');}catch(e){ try{o.str=String(b).slice(0,500);}catch(e2){} } break; } }
+				} else { o.val=String(v).slice(0,300); }
+			}catch(e){o.serErr=String(e).slice(0,120);}
+			return o;
+		}
+		function attach(tag,p){
+			if(p&&typeof p.then==='function'){
+				p.then(function(v){R[tag]={done:true,snap:pack(v)};},function(er){R[tag]={done:true,err:String(er).slice(0,300)};});
+				setTimeout(function(){ if(R[tag]&&!R[tag].done) R[tag]={done:true,timeout:true}; },4000);
+			} else { R[tag]={done:true,snap:pack(p)}; }
+		}
+		function goE(tag,meth,data,extra){
+			R[tag]={done:false};
+			try{ var e=globalThis.__goqEcdh; if(!e||typeof e[meth]!=='function'){R[tag]={done:true,err:'no-'+meth};return;} attach(tag,e[meth].call(e,0x6d6,0,2,data,extra)); }
+			catch(ex){R[tag]={done:true,err:'EXC '+String(ex).slice(0,220)};}
+		}
+		function goM(tag,cmd,hexdata){
+			R[tag]={done:false};
+			try{ var m=globalThis.__goqMsf; if(!m||typeof m.sendMsfRequest!=='function'){R[tag]={done:true,err:'no-sendMsfRequest'};return;}
+				var opt={sendTimeout:5000,sendTimeoutOnSlowNet:5000,resendNum:0,sendOptions:0,reqTargetAccountType:0,account:'',accountType:0,transInfoMap:new Map()};
+				attach(tag,m.sendMsfRequest.call(m,'1',cmd,Buffer.from(hexdata,'hex'),opt));
+			}catch(ex){R[tag]={done:true,err:'EXC '+String(ex).slice(0,220)};}
+		}
+		var H5='%s', B5='%s', H7='%s', HE='%s';
+		goE('ecdh-hex-f5','sendOIDBRequest',H5,'');
+		goE('ecdh-b64-f5','sendOIDBRequest',B5,'');
+		goE('ecdh-hex-f5-arr','sendOIDBRequest',H5,[]);
+		goE('ecdh-hex-f7','sendOIDBRequest',H7,'');
+		goE('ecdh-env-hex','sendOIDBRequest',HE,'');
+		goE('ecdh2-hex-f5','sendOIDBRequestV2',H5,'');
+		goE('ecdh2-b64-f5','sendOIDBRequestV2',B5,'');
+		goM('msf-env-l','OidbSvcTrpcTcp.0x6d6_2',HE);
+		goM('msf-env-u','OidbSvcTrpcTcp.0x6D6_2',HE);
+		goM('msf-raw-l','OidbSvcTrpcTcp.0x6d6_2',H5);
+		goM('msf-raw-u','OidbSvcTrpcTcp.0x6D6_2',H5);
+		return 'fired';
+	}catch(ex){return 'EXC '+String(ex).slice(0,180);}})()`, hexF5, b64F5, hexF7, hexEnv)
+	fireOut, ferr := evalJS(a.napi, fire)
+	diagLog(fmt.Sprintf("groupFileUrl jsOidbFallback fire=%s err=%v", truncateRunes(fireOut, 200), ferr))
+	if ferr != nil || fireOut != "fired" {
+		return "", "fire=" + fireOut
+	}
+	deadline := time.Now().Add(5500 * time.Millisecond)
+	lastJSON := ""
+	for time.Now().Before(deadline) {
+		js, jerr := evalJS(a.napi, `return JSON.stringify(globalThis.__goqOidbResults||{});`)
+		if jerr == nil && js != "" {
+			lastJSON = js
+			var rm map[string]map[string]any
+			if json.Unmarshal([]byte(js), &rm) == nil && len(rm) > 0 {
+				allDone := true
+				for _, v := range rm {
+					if d, _ := v["done"].(bool); !d {
+						allDone = false
+						break
+					}
+				}
+				if allDone {
+					for name, v := range rm {
+						if errs, _ := v["err"].(string); errs != "" {
+							diagLog(fmt.Sprintf("groupFileUrl fallback %s err=%s", name, truncateRunes(errs, 260)))
+							continue
+						}
+						if to, _ := v["timeout"].(bool); to {
+							diagLog(fmt.Sprintf("groupFileUrl fallback %s timeout", name))
+							continue
+						}
+						snap, _ := v["snap"].(map[string]any)
+						if snap == nil {
+							diagLog(fmt.Sprintf("groupFileUrl fallback %s no-snap", name))
+							continue
+						}
+						rawHex, _ := snap["str"].(string)
+						rawB64, _ := snap["b64"].(string)
+						var raw []byte
+						if rawB64 != "" {
+							if b, derr := base64.StdEncoding.DecodeString(rawB64); derr == nil {
+								raw = b
+							}
+						}
+						if raw == nil && rawHex != "" {
+							if b, derr := hex.DecodeString(strings.TrimSpace(rawHex)); derr == nil {
+								raw = b
+							}
+						}
+						diagLog(fmt.Sprintf("groupFileUrl fallback %s result kind=%v result=%v errMsg=%v keys=%v rawLen=%d", name, snap["kind"], snap["result"], snap["errMsg"], snap["keys"], len(raw)))
+						if len(raw) > 0 {
+							if u, perr := parseGroupFileDownloadURL(raw, fileID); perr == nil {
+								diagLog(fmt.Sprintf("groupFileUrl fallback %s ok urlLen=%d", name, len(u)))
+								return u, ""
+							} else {
+								diagLog(fmt.Sprintf("groupFileUrl fallback %s parseErr=%v rawHex=%s", name, perr, hex.EncodeToString(raw[:minInt(len(raw), 96)])))
+							}
+						}
+					}
+					return "", js
+				}
+			}
+		}
+		time.Sleep(180 * time.Millisecond)
+	}
+	return "", "timeout " + lastJSON
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // --- helpers ---------------------------------------------------------------

@@ -73,8 +73,8 @@ func (a *selfAtom) readAuthData() (uin, nick, avatar string) {
 	}
 	defer release(auth)
 	uin = a.readAnyStr(auth, "uin", "Uin", "uinStr")
-	nick = a.readAnyStr(auth, "nick", "nickName", "nickname")
-	avatar = a.readAnyStr(auth, "avatar", "faceUrl", "avatarUrl", "header")
+	nick = a.readAnyStr(auth, "nick", "nickName", "nickname", "name")
+	avatar = a.readAnyStr(auth, "avatar", "faceUrl", "avatarUrl", "header", "headUrl", "face", "profilePhoto")
 	return
 }
 
@@ -93,17 +93,14 @@ func (a *selfAtom) readAnyStr(o NapiValue, names ...string) string {
 // empty Map for a uin.
 func (a *selfAtom) readProfileSelf(uin string) (nick, avatar string) {
 	diagLog(fmt.Sprintf("readProfileSelf start uin=%s", uin))
-	g, err := a.napi.GetGlobal()
-	if err != nil {
-		return
-	}
-	defer release(g)
-	sess, err := a.napi.GetNamedProperty(g, "__bf_sess")
+	// globalThis.__bf_sess is an obsolete Windows-only global the Linux shell never
+	// sets; the grabbed/C-held session lives behind LiveSession() for every other
+	// atom, so read it there instead of the dead global.
+	sess, err := a.napi.LiveSession()
 	if err != nil || sess == 0 {
-		diagLog("readProfileSelf: __bf_sess missing")
+		diagLog(fmt.Sprintf("readProfileSelf: no live session err=%v", err))
 		return
 	}
-	defer release(sess)
 	ps, err := a.napi.CallMethod(sess, "getProfileService")
 	if err != nil || ps == 0 {
 		diagLog(fmt.Sprintf("readProfileSelf: getProfileService err=%v", err))
@@ -120,13 +117,18 @@ func (a *selfAtom) readProfileSelf(uin string) (nick, avatar string) {
 		diagLog(fmt.Sprintf("readProfileSelf: getUserDetailInfoByUin err=%v", err))
 		return
 	}
-	defer release(r)
+	// AwaitPromise hands back a fresh ref to the resolved value; drop the promise
+	// ref once resolved and keep the value for the walk below.
 	if rv, aerr := a.napi.AwaitPromise(r); aerr == nil && rv != 0 {
+		release(r)
 		r = rv
 	}
+	defer release(r)
 	diagLog(fmt.Sprintf("readProfileSelf: result value=%d", uintptr(r)))
-	// detail.simpleInfo.coreInfo holds nick; detail.simpleInfo.baseInfo holds the
-	// avatar. Fall back to detail itself for both.
+	// detail.simpleInfo.coreInfo holds nick and detail.simpleInfo.baseInfo the
+	// avatar on Windows. Linux often resolves to the detail object directly (no
+	// "detail" wrapper) or places the fields under a different shape, so walk
+	// r -> detail -> simpleInfo and read every level, stopping at the first hit.
 	d := r
 	if dd, derr := a.napi.GetNamedProperty(r, "detail"); derr == nil && dd != 0 {
 		d = dd
@@ -137,40 +139,83 @@ func (a *selfAtom) readProfileSelf(uin string) (nick, avatar string) {
 		si = ss
 		defer release(ss)
 	}
-	a.dumpSelfJSON("readProfileSelf: simpleInfo", si)
 	if core, cerr := a.napi.GetNamedProperty(si, "coreInfo"); cerr == nil && core != 0 {
 		defer release(core)
-		nick = a.readAnyStr(core, "nick", "nickName", "nickname")
+		nick = a.readNick(core)
 	}
 	if base, berr := a.napi.GetNamedProperty(si, "baseInfo"); berr == nil && base != 0 {
 		defer release(base)
-		avatar = a.readAnyStr(base, "avatar", "faceUrl", "avatarUrl", "header")
+		avatar = a.readAvatar(base)
 	}
 	if nick == "" {
-		nick = a.readAnyStr(d, "nick", "nickName", "nickname")
+		nick = a.readNick(si)
 	}
 	if avatar == "" {
-		avatar = a.readAnyStr(d, "avatar", "faceUrl", "avatarUrl", "header")
+		avatar = a.readAvatar(si)
+	}
+	if nick == "" {
+		nick = a.readNick(d)
+	}
+	if avatar == "" {
+		avatar = a.readAvatar(d)
+	}
+	if nick == "" {
+		nick = a.readNick(r)
+	}
+	if avatar == "" {
+		avatar = a.readAvatar(r)
+	}
+	if nick == "" || avatar == "" {
+		a.dumpSelfJSON("readProfileSelf: empty-field result", r)
 	}
 	diagLog(fmt.Sprintf("readProfileSelf: done nick=%q avatar=%q", nick, avatar))
 	return
 }
 
-// dumpSelfJSON serializes a value via __bf_ser and logs the head, so field names
-// are visible without guessing.
+// readNick/readAvatar read the self nickname/avatar from any of the field names
+// QQ uses across Windows/Linux builds.
+func (a *selfAtom) readNick(o NapiValue) string {
+	return a.readAnyStr(o, "nick", "nickName", "nickname", "name")
+}
+
+func (a *selfAtom) readAvatar(o NapiValue) string {
+	return a.readAnyStr(o, "avatar", "faceUrl", "avatarUrl", "header", "headUrl", "face", "profilePhoto")
+}
+
+// dumpSelfJSON serializes a value and logs its head so the real field names are
+// visible in a BF_GOQ_DIAG run. Prefers the C shell's __bf_ser (cycle-safe), but
+// the Linux shell installs no __bf_ser, so fall back to plain JSON.stringify.
 func (a *selfAtom) dumpSelfJSON(label string, v NapiValue) {
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return
 	}
 	defer release(g)
-	ser, err := a.napi.GetNamedProperty(g, "__bf_ser")
-	if err != nil || ser == 0 {
+	if ser, serr := a.napi.GetNamedProperty(g, "__bf_ser"); serr == nil && ser != 0 {
+		if r, cerr := a.napi.CallFunction(ser, ser, []NapiValue{v}); cerr == nil && r != 0 {
+			if s, rerr := a.napi.ReadString(r); rerr == nil {
+				release(r)
+				release(ser)
+				diagLog(fmt.Sprintf("%s len=%d head=%s", label, len(s), truncateRunes(s, 300)))
+				return
+			} else {
+				release(r)
+			}
+		}
+		release(ser)
+	}
+	jsonObj, err := a.napi.GetNamedProperty(g, "JSON")
+	if err != nil || jsonObj == 0 {
 		return
 	}
-	defer release(ser)
-	r, err := a.napi.CallFunction(ser, ser, []NapiValue{v})
-	if err != nil {
+	defer release(jsonObj)
+	stringify, err := a.napi.GetNamedProperty(jsonObj, "stringify")
+	if err != nil || stringify == 0 {
+		return
+	}
+	defer release(stringify)
+	r, err := a.napi.CallFunction(jsonObj, stringify, []NapiValue{v})
+	if err != nil || r == 0 {
 		return
 	}
 	defer release(r)

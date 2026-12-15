@@ -1,8 +1,11 @@
+//go:build !linux
+
 package qq
 
-// external_session.go — acceptExternal: the Linux counterpart of the Windows
-// pipe accept. The LD_PRELOAD bridge dials this listener from inside QQ and
-// speaks wire/1; obrtd delivers goq over the same connection.
+// external_session.go — acceptExternal: the non-Linux counterpart of the
+// Windows pipe accept. A legacy external injector (the removed LD_PRELOAD
+// bridge.js) dials this TCP listener and speaks wire/1. On Linux the goq unix
+// socket replaces this path (see external_session_linux.go).
 
 import (
 	"context"

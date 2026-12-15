@@ -795,6 +795,17 @@ func (e *Engine) MoveGroupFile(ctx context.Context, groupID int64, fileID, targe
 	return h.MoveGroupFile(ctx, groupID, fileID, targetFolderID)
 }
 
+// GroupFileURL delegates group file download URL lookup to capable hosts.
+func (e *Engine) GroupFileURL(ctx context.Context, groupID int64, fileID string) (string, error) {
+	h, ok := e.host.(interface {
+		GroupFileURL(context.Context, int64, string) (string, error)
+	})
+	if !ok {
+		return "", fmt.Errorf("group file url unsupported by this source")
+	}
+	return h.GroupFileURL(ctx, groupID, fileID)
+}
+
 // GroupSystemMsg delegates group system-message queries to capable hosts.
 func (e *Engine) GroupSystemMsg(ctx context.Context, status string, count int32) ([]map[string]any, error) {
 	h, ok := e.host.(interface {

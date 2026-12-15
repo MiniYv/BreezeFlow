@@ -3,6 +3,7 @@ package qzone
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,7 +31,7 @@ func NewDynamic(source CredentialSource, httpClient *http.Client, baseURL string
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	if ttl <= 0 {
-		ttl = 5 * time.Minute
+		ttl = 10 * time.Minute
 	}
 	return &DynamicClient{source: source, httpClient: httpClient, baseURL: baseURL, ttl: ttl}
 }
@@ -57,6 +58,10 @@ func readSKey(resp *http.Response) string {
 	}
 	return ""
 }
+
+// errJumpKeyExpired marks a jump response that produced no skey because the
+// login client key has expired (ptlogin answers 404 in that case).
+var errJumpKeyExpired = errors.New("qzone: jump auth client key expired")
 
 func fetchJumpSKey(ctx context.Context, base *http.Client, uin, clientKey string) (string, error) {
 	u1 := "https://qzone.qq.com/" + uin + "/infocenter"
@@ -85,6 +90,9 @@ func fetchJumpSKey(ctx context.Context, base *http.Client, uin, clientKey string
 	}
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("%w (status=%s)", errJumpKeyExpired, resp.Status)
+	}
 	for _, cookie := range resp.Cookies() {
 		if cookie.Name == "skey" {
 			return cookie.Value, nil
@@ -156,6 +164,14 @@ func (d *DynamicClient) client(ctx context.Context) (*Client, error) {
 		return nil, err
 	}
 	skey, err := fetchJumpSKey(ctx, d.httpClient, d.source.UIN(), key)
+	if errors.Is(err, errJumpKeyExpired) {
+		// The cached client key is stale: force a fresh fetch and retry the
+		// jump once so a single expired key cannot wedge the send path.
+		fresh, ferr := d.source.ClientKeyForce(ctx)
+		if ferr == nil && fresh != "" {
+			skey, err = fetchJumpSKey(ctx, d.httpClient, d.source.UIN(), fresh)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

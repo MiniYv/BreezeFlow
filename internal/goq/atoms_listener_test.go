@@ -117,3 +117,44 @@ func TestMsgListenerNamesCount(t *testing.T) {
 		seen[n] = true
 	}
 }
+
+// TestListenerNameSetsPinned locks the exact registration lists so a name added
+// or removed in atoms_listener.go / atoms_av.go fails here, forcing the
+// developer to also update internal/eventpipeline's completeness table. Without
+// this pin, a newly registered name could silently lack a projection.
+func TestListenerNameSetsPinned(t *testing.T) {
+	wantMsg := []string{
+		"onRecvMsg", "onRecvSysMsg", "onMsgInfoListUpdate", "onMsgInfoListAdd",
+		"onAddSendMsg", "onMsgRecall", "onMsgDelete", "onMsgBoxChanged",
+		"onMsgAbstractUpdate", "onKickedOffLine", "onRecvOnlineFileMsg",
+		"onRichMediaDownloadComplete", "onGroupFileInfoUpdate", "onContactUnreadCntUpdate",
+		"onInputStatusPush", "onUserOnlineStatusChanged", "onLineDev",
+	}
+	if len(msgListenerNames) != len(wantMsg) {
+		t.Fatalf("msg listener count = %d, want %d", len(msgListenerNames), len(wantMsg))
+	}
+	for i, n := range wantMsg {
+		if msgListenerNames[i] != n {
+			t.Fatalf("msg listener[%d] = %q, want %q", i, msgListenerNames[i], n)
+		}
+	}
+
+	wantAv := []string{
+		"onActionToAVSDK", "OnInviteActionToAVSDK", "OnGroupVideoActionToAVSDK",
+		"onPushInviteMemberEvent", "onPushInvitedToSpeak", "onPushAVRoomOptChange",
+		"OnModifyInviteStatus", "onPushAudioChannelUserEnter", "onPushAudioChannelUserExit",
+		"onPushAudioChannelUserPlatSwitch", "onPushAVChannelAppMsg", "OnPushAVChannelConfigUpdate",
+		"onPushAVChannelPlayListChange", "OnPushAVHeartbeatRsp", "onPushAVUserStateChange",
+		"onPushKickOutAudioChannel", "OnPushLeaveChannel", "onUserAVStateResetNotifyForAll",
+		"onUserLeaveListNotifyForAll", "onGroupVideoInviteMemberUpdate",
+		"OnGroupVideoServerPushToAVSDK", "enterRoomReply",
+	}
+	if len(avsdkListenerNames) != len(wantAv) {
+		t.Fatalf("avsdk listener count = %d, want %d", len(avsdkListenerNames), len(wantAv))
+	}
+	for i, n := range wantAv {
+		if avsdkListenerNames[i] != n {
+			t.Fatalf("avsdk listener[%d] = %q, want %q", i, avsdkListenerNames[i], n)
+		}
+	}
+}

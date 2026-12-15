@@ -253,6 +253,22 @@ func TestCallDeadlineUnverified(t *testing.T) {
 	}
 }
 
+func TestCallStartUnverifiedOnContextDeadline(t *testing.T) {
+	m, br, _ := newTestManager(t)
+	br.avWindow = false
+	// A caller timeout must surface as an honest unverified state, not a raw
+	// "context canceled" error: the AVApi dispatch already left the host.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	state, err := m.Start(ctx, 10008, model.CallOptions{Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatalf("start must report unverified, not the context error: %v", err)
+	}
+	if state.State != model.CallStateUnverified || state.RawCode != model.RetCallUnverified || state.Verified {
+		t.Fatalf("state = %+v", state)
+	}
+}
+
 func TestCallApplyRemote(t *testing.T) {
 	m, br, events := newTestManager(t)
 	br.avWindow = true

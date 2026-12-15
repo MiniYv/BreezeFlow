@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 
 	"obrt/internal/host/qq"
@@ -40,27 +41,7 @@ func (l *qqLink) History(ctx context.Context, groupID int64, count int) ([]model
 	}
 	// A group's peer uid is its group number on this platform, which is also how
 	// the live path addresses a group.
-	raw, err := svc.RecentRaw(ctx, qq.ChatGroup, strconv.FormatInt(groupID, 10), count)
-	if err != nil {
-		return nil, err
-	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(raw, &arr); err != nil {
-		return nil, fmt.Errorf("qq link: history reply: %w", err)
-	}
-	msgs := collectMessages(arr, 0)
-	out := make([]model.Event, 0, len(msgs))
-	for _, m := range msgs {
-		if m.ChatType != qq.ChatGroup {
-			continue
-		}
-		ev, ok := l.msgEvent(m, svc, selfUIN)
-		if !ok {
-			continue
-		}
-		out = append(out, ev)
-	}
-	return out, nil
+	return l.recentEvents(ctx, svc, qq.ChatGroup, strconv.FormatInt(groupID, 10), selfUIN, count)
 }
 
 // HistoryPrivate addresses the native conversation by UID.
@@ -82,25 +63,97 @@ func (l *qqLink) HistoryPrivate(ctx context.Context, userID int64, count int) ([
 	if err != nil {
 		return nil, fmt.Errorf("resolve private history peer: %w", err)
 	}
-	raw, err := svc.RecentRaw(ctx, qq.ChatPrivate, peerUID, count)
+	return l.recentEvents(ctx, svc, qq.ChatPrivate, peerUID, selfUIN, count)
+}
+
+// historyOverfetch is how many raw DB rows to read per requested message. The
+// local DB stores gray tips and null records alongside real messages, and the
+// native read type-filters some of them away, so a 1:1 read returns a short
+// page. Over-reading and trimming to the newest `count` real messages covers it.
+const historyOverfetch = 4
+
+// recentEvents reads a widened window and keeps the newest count real messages.
+func (l *qqLink) recentEvents(ctx context.Context, svc *qq.Service, chatType int, peerUID string, selfUIN int64, count int) ([]model.Event, error) {
+	limit := count * historyOverfetch
+	if limit > historyMaxPages {
+		limit = historyMaxPages
+	}
+	if limit < count {
+		limit = count
+	}
+	raw, err := svc.RecentRaw(ctx, chatType, peerUID, limit)
 	if err != nil {
 		return nil, err
 	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(raw, &arr); err != nil {
+	var rows []json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, fmt.Errorf("qq link: history reply: %w", err)
 	}
-	msgs := collectMessages(arr, 0)
+	events := l.historyEvents(rows, chatType, svc, selfUIN)
+	// SQLite row order is not guaranteed; sort by sequence and time ascending.
+	sort.SliceStable(events, func(i, j int) bool {
+		if events[i].Seq != events[j].Seq && events[i].Seq != 0 && events[j].Seq != 0 {
+			return events[i].Seq < events[j].Seq
+		}
+		return events[i].Time.Before(events[j].Time)
+	})
+	events = dedupeHistory(events)
+	if len(events) > count {
+		events = events[len(events)-count:]
+	}
+	for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
+		events[i], events[j] = events[j], events[i]
+	}
+	return events, nil
+}
+
+// historyEvents keeps only real messages of the conversation. Gray tips (a
+// rename notice, a recall, a join) are events for the live feed, never
+// message-history entries. Seq-level dedupe happens after sorting.
+func (l *qqLink) historyEvents(rows []json.RawMessage, chatType int, svc *qq.Service, selfUIN int64) []model.Event {
+	msgs := collectMessages(rows, 0)
 	out := make([]model.Event, 0, len(msgs))
 	for _, m := range msgs {
-		if m.ChatType != qq.ChatPrivate {
+		if m.ChatType != chatType {
 			continue
 		}
 		ev, ok := l.msgEvent(m, svc, selfUIN)
-		if !ok {
+		if !ok || !isHistoryMessage(ev.Kind, chatType) {
 			continue
 		}
 		out = append(out, ev)
 	}
-	return out, nil
+	return out
+}
+
+// dedupeHistory drops rows repeating the same conversation seq: QQ may store
+// two rows with different server ids but the same OneBot message id. The newest
+// row wins; server id is the fallback key when no seq is present.
+func dedupeHistory(events []model.Event) []model.Event {
+	dedup := events[:0]
+	seen := make(map[string]int, len(events))
+	for _, ev := range events {
+		key := "seq:" + strconv.FormatInt(ev.Seq, 10)
+		if ev.Seq == 0 {
+			key = "msg:" + ev.ServerMsgID
+		}
+		if ev.Seq != 0 || ev.ServerMsgID != "" {
+			if idx, ok := seen[key]; ok {
+				if ev.Time.After(dedup[idx].Time) {
+					dedup[idx] = ev
+				}
+				continue
+			}
+			seen[key] = len(dedup)
+		}
+		dedup = append(dedup, ev)
+	}
+	return dedup
+}
+
+func isHistoryMessage(kind model.Kind, chatType int) bool {
+	if chatType == qq.ChatGroup {
+		return kind == model.KindGroupMessage
+	}
+	return kind == model.KindFriendMessage || kind == model.KindTempMessage
 }

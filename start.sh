@@ -64,7 +64,6 @@ QQ_BIN="${QQ_BIN:-/opt/QQ/qq}"
 SO="$ROOT/bin/breeze.so"
 [ -f "$SO" ] || SO="$ROOT/breeze.so"
 PROFILE="${BF_PROFILE:-$ROOT/.runtime}"
-RPCDIR="$PROFILE/rpc"
 
 kill_daemon() {
   local pid args
@@ -157,22 +156,22 @@ else
     kill_daemon; sleep 2
     start_daemon
   else
-    echo "[1/4] stopping leftovers"
+    echo "[1/3] stopping leftovers"
     pkill -x qq 2>/dev/null
     kill_daemon
     sleep 3
 
-    echo "[2/4] display"
+    echo "[2/3] display"
     ensure_display
     export HOME="$PROFILE"
     export LIBGL_ALWAYS_SOFTWARE=1
     export BF_LOG="$PROFILE/breeze.log"
-    export BF_SESSION_ADDR=127.0.0.1:6700
-    export BF_RPC_DIR="$RPCDIR"
+    # goq dials BF_GOQ_SOCK once at goq_boot; obrtd must listen before that, and
+    # must stay alive afterwards (no reconnect — see below).
+    export BF_GOQ_SOCK="${BF_GOQ_SOCK:-/tmp/breezeflow-goq.sock}"
     unset LD_PRELOAD
-    mkdir -p "$RPCDIR"
 
-    echo "[3/4] client + daemon"
+    echo "[3/3] client + daemon"
     start_daemon
     sleep 10
     setsid --fork "$QQ_BIN" --no-sandbox --disable-gpu --in-process-gpu \
@@ -180,12 +179,9 @@ else
       --user-data-dir="$PROFILE/.config/QQ" >"$PROFILE/qq.log" 2>&1 </dev/null
     wait_render || exit 1
     inject_bridge || exit 1
-
-    echo "[4/4] reconnecting the daemon to the injected session"
-    # A session opened inside the dlopen constructor is unusable: the first write
-    # dies with EPIPE. Reconnecting from the running client works.
-    kill_daemon; sleep 3
-    start_daemon
+    # No reconnect: goq dials the unix socket exactly once at goq_boot and cannot
+    # re-dial, so killing obrtd here would tear down the only channel and leave
+    # the runtime permanently disconnected until QQ is restarted.
   fi
 fi
 

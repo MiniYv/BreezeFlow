@@ -52,12 +52,66 @@ type Service struct {
 	bridgeOK bool
 	mu       sync.Mutex
 	uidCache map[string]string
+	// uidMiss caches recent failed uin->uid resolutions (unix expiry) so an
+	// account outside every group/friend list is not re-resolved on every event.
+	uidMiss map[string]int64
 	// log carries quality diagnostics; nil is valid.
 	log *obs.Logger
 	// cacheDirty guards the debounced write of uidCache.
 	cacheDirty bool
 	videoMu    sync.Mutex
 	forwardMu  sync.Mutex
+	// echoMu guards echoWaiters/echoSubbed; the echo waiter routes onAddSendMsg
+	// events to in-flight non-media sends.
+	echoMu      sync.Mutex
+	echoWaiters map[echoKey][]*echoWaiter
+	echoSubbed  bool
+	// fileMeta caches file_id -> {busid, parent folder} learned from listings.
+	fileMeta sync.Map
+	// sentFiles maps an uploaded file element back to its staged local path so
+	// the upload action can return an id the file-url action resolves.
+	sentFileMu sync.Mutex
+	sentFiles  map[string]sentFileRef
+}
+
+type sentFileRef struct {
+	path string
+	at   time.Time
+}
+
+func sentFileKey(chat int, peer, msgID, name string) string {
+	return strconv.Itoa(chat) + "\x00" + peer + "\x00" + msgID + "\x00" + name
+}
+
+// rememberSentFilePaths records staged paths for just-sent file elements. The
+// entries expire because they only bridge the upload confirmation window.
+func (s *Service) rememberSentFilePaths(chat int, peer, msgID string, elems []map[string]any) {
+	if msgID == "" {
+		return
+	}
+	now := time.Now()
+	s.sentFileMu.Lock()
+	defer s.sentFileMu.Unlock()
+	if s.sentFiles == nil {
+		s.sentFiles = map[string]sentFileRef{}
+	}
+	for k, v := range s.sentFiles {
+		if now.Sub(v.at) > 2*time.Minute {
+			delete(s.sentFiles, k)
+		}
+	}
+	for _, el := range elems {
+		fe, ok := el["fileElement"].(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := fe["fileName"].(string)
+		path, _ := fe["filePath"].(string)
+		if name == "" || path == "" {
+			continue
+		}
+		s.sentFiles[sentFileKey(chat, peer, msgID, name)] = sentFileRef{path: path, at: now}
+	}
 }
 
 // uidCachePath holds the uin/uid pairs learned so far; paths.go resolves it.
@@ -119,6 +173,7 @@ func NewService(rpc *RPC) *Service {
 		http:     &http.Client{Timeout: 120 * time.Second},
 		goq:      newServiceGoq(),
 		uidCache: make(map[string]string),
+		uidMiss:  make(map[string]int64),
 	}
 	s.loadUIDCache()
 	return s
@@ -162,6 +217,19 @@ func (s *Service) QzoneCookies(ctx context.Context) (map[string]string, error) {
 func (s *Service) QzoneClientKey(ctx context.Context) (string, error) {
 	var out string
 	if err := s.Call("qzoneClientKey").Do(ctx, &out); err != nil {
+		return "", err
+	}
+	if out == "" {
+		return "", fmt.Errorf("qq: empty qzone client key")
+	}
+	return out, nil
+}
+
+// QzoneClientKeyForce re-fetches the login client key, bypassing the goq cache,
+// for use when the jump endpoint rejects a stale key with 404.
+func (s *Service) QzoneClientKeyForce(ctx context.Context) (string, error) {
+	var out string
+	if err := s.Call("qzoneClientKeyForce").Do(ctx, &out); err != nil {
 		return "", err
 	}
 	if out == "" {
@@ -219,6 +287,7 @@ func (s *Service) cachedUID(uin string) (string, bool) {
 
 func (s *Service) storeUID(uin, uid string) {
 	s.mu.Lock()
+	delete(s.uidMiss, uin)
 	if _, exists := s.uidCache[uin]; exists {
 		s.mu.Unlock()
 		return
@@ -277,6 +346,41 @@ func (s *Service) SelfUIDCached(uin int64) string {
 	return uid
 }
 
+// uidMissTTL bounds how long a failed uin->uid resolution is remembered before
+// it is retried. It stops an account outside every group/friend list from being
+// re-resolved (four RPC routes, the group route pulls the full group list) on
+// every single event it sends.
+const uidMissTTL = 5 * time.Minute
+
+// uidRecentlyMissed reports whether this uin failed resolution recently.
+func (s *Service) uidRecentlyMissed(uin string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.uidMiss[uin]
+	if !ok {
+		return false
+	}
+	if time.Now().Unix() >= exp {
+		delete(s.uidMiss, uin)
+		return false
+	}
+	return true
+}
+
+// rememberUIDMiss records one failed resolution, bounding the map so a long
+// session never retains one entry per ever-seen unknown account.
+func (s *Service) rememberUIDMiss(uin string) {
+	s.mu.Lock()
+	if s.uidMiss == nil {
+		s.uidMiss = make(map[string]int64)
+	}
+	if len(s.uidMiss) >= 8192 {
+		s.uidMiss = make(map[string]int64)
+	}
+	s.uidMiss[uin] = time.Now().Add(uidMissTTL).Unix()
+	s.mu.Unlock()
+}
+
 // ResolveUin is the inverse of ResolveUID: it turns a conversation uid back into
 // the account number people know.
 func (s *Service) ResolveUin(uid string) (string, error) {
@@ -313,6 +417,9 @@ func (s *Service) ResolveUID(uin string) (string, error) {
 	if uid, ok := s.cachedUID(uin); ok {
 		return uid, nil
 	}
+	if s.uidRecentlyMissed(uin) {
+		return "", fmt.Errorf("no uid for account %s (recently unresolved)", uin)
+	}
 
 	// The order is the decision, and it is made here rather than inside a snippet
 	// so it can be read, tested and changed without touching QQ's context. The
@@ -340,6 +447,7 @@ func (s *Service) ResolveUID(uin string) (string, error) {
 		s.storeUID(uin, uid)
 		return uid, nil
 	}
+	s.rememberUIDMiss(uin)
 	return "", fmt.Errorf("no uid for account %s (not a friend, not in any group)", uin)
 }
 
@@ -449,21 +557,29 @@ func (s *Service) SendElements(ctx context.Context, chatType int, peer string, e
 	sent.PeerUID = peer
 
 	if containsMedia(elems) {
-		id, err := s.sendMediaConfirmed(ctx, chatType, peer, elems)
+		var id string
+		var err error
+		if isStickerElems(elems) {
+			id, err = s.sendStickerConfirmed(ctx, chatType, peer, elems)
+		} else {
+			id, err = s.sendMediaConfirmed(ctx, chatType, peer, elems)
+		}
 		if err != nil {
 			return nil, err
 		}
 		sent.ServerMsgID = id
+		s.rememberSentFilePaths(chatType, peer, id, elems)
 		sent.MessageID = time.Now().UnixNano() / 1000
 		return sent, nil
 	}
-	var reply sendReply
-	if err := s.Call("sendMsg", chatType, peer, elems).Do(ctx, &reply); err != nil {
+	// Non-media send: the goq atom is fire-and-forget now, so confirm delivery
+	// from the onAddSendMsg echo (with a bounded recentMsgs fallback) instead of
+	// awaiting QQ's promise. message_id stays a local timestamp either way.
+	id, err := s.sendTextConfirmed(ctx, chatType, peer, elems)
+	if err != nil {
 		return nil, err
 	}
-	if reply.Result != 0 {
-		return nil, fmt.Errorf("QQ rejected the message: result=%d %s", reply.Result, reply.ErrMsg)
-	}
+	sent.ServerMsgID = id
 	sent.MessageID = time.Now().UnixNano() / 1000
 	return sent, nil
 }

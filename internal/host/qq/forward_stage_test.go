@@ -90,6 +90,32 @@ func TestForwardMentionIdentityPreservesTargetAndType(t *testing.T) {
 	}
 }
 
+func TestAtEchoKeyIgnoresRewrittenContent(t *testing.T) {
+	sent := nativeElementKey([]map[string]any{
+		{"textElement": map[string]any{"content": "@1000000003", "atType": 2, "atUid": "1000000003", "atNtUid": "u_11111111111111111111111"}},
+		{"textElement": map[string]any{"content": " echo-at-test 154554"}},
+	})
+	if sent == "" {
+		t.Fatal("sent key missing")
+	}
+	echo := stagedMessage{}
+	echo.Elements = []stagedElement{
+		{Text: &stagedText{Content: "@Cimiro", AtType: 2, AtUID: "1000000003", AtNTUID: "u_11111111111111111111111"}},
+		{Text: &stagedText{Content: " echo-at-test 154554"}},
+	}
+	if got := stagedMessageKey(echo); got != sent {
+		t.Fatalf("echo key=%q want=%q", got, sent)
+	}
+	// Pure text must still rely on content.
+	plain := nativeElementKey([]map[string]any{{"textElement": map[string]any{"content": " echo-at-test 154554"}}})
+	if plain != "T: echo-at-test 154554\x00" {
+		t.Fatalf("plain key=%q", plain)
+	}
+	if plain == sent {
+		t.Fatal("plain text key collides with at key")
+	}
+}
+
 func TestValidateCustomForwardNodes(t *testing.T) {
 	const self = int64(10001)
 	node := func(types ...string) CustomForwardNode {

@@ -8,7 +8,11 @@ import (
 )
 
 const videoConfirmInterval = 300 * time.Millisecond
-const videoReadTimeout = 3 * time.Second
+
+// videoReadTimeout bounds one recentMsgs read. goq runs recentMsgs on a fast
+// lane so it normally answers in milliseconds; the margin covers a native DB
+// stall without aborting the media baseline read.
+const videoReadTimeout = 8 * time.Second
 
 func containsMedia(elems []map[string]any) bool {
 	for _, elem := range elems {

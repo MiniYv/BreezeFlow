@@ -10,6 +10,8 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
+	"time"
 )
 
 // Friend is one entry of the friend list.
@@ -22,24 +24,33 @@ type Friend struct {
 
 // Group is one entry of the group list.
 type Group struct {
-	Code int64
-	Name string
+	Code           int64
+	Name           string
+	MemberCount    int64
+	MaxMemberCount int64
+	Remark         string
 }
 
 // GroupMember is one member as the group service reports it.
 type GroupMember struct {
-	UID      string `json:"uid"`
-	Uin      string `json:"uin"`
-	Nick     string `json:"nick"`
-	CardName string `json:"cardName"`
-	Remark   string `json:"remark"`
-	Sex      string `json:"sex"`
-	Age      int32  `json:"age"`
-	Level    int32  `json:"memberLevel"`
-	JoinTime int64  `json:"joinTime"`
-	LastTime int64  `json:"lastSpeakTime"`
-	Role     int32  `json:"role"`
-	ShutUp   int64  `json:"shutUpTime"`
+	UID        string `json:"uid"`
+	Uin        string `json:"uin"`
+	Nick       string `json:"nick"`
+	CardName   string `json:"cardName"`
+	Remark     string `json:"remark"`
+	Sex        string `json:"sex"`
+	Age        int32  `json:"age"`
+	Level      int32  `json:"memberLevel"`
+	JoinTime   int64  `json:"joinTime"`
+	LastTime   int64  `json:"lastSpeakTime"`
+	Role       int32  `json:"role"`
+	ShutUp     int64  `json:"shutUpTime"`
+	Title      string `json:"specialTitle"`
+	TitleExp   int64  `json:"specialTitleExpireTime"`
+	Unfriendly bool   `json:"isSpecialShielded"`
+	Country    string `json:"country"`
+	Province   string `json:"province"`
+	City       string `json:"city"`
 }
 
 // Friends returns the friend list with account numbers resolved.
@@ -100,6 +111,35 @@ func (s *Service) SelfNick(ctx context.Context, uin int64) (string, error) {
 	return "", fmt.Errorf("self nick: profile has no nick for %s", uid)
 }
 
+// hostProfileCache memoizes coreInfo lookups so repeated friend-list reads do
+// not re-fetch 400+ profiles; mutations update/remove the affected entry.
+type hostProfileCacheEntry struct {
+	entry profileEntry
+	exp   int64
+}
+
+var hostProfileCache sync.Map
+
+func hostProfileGet(uid string) (profileEntry, bool) {
+	v, ok := hostProfileCache.Load(uid)
+	if !ok {
+		return profileEntry{}, false
+	}
+	cp, ok := v.(hostProfileCacheEntry)
+	if !ok || cp.entry.Nick == "" || time.Now().Unix() > cp.exp {
+		hostProfileCache.Delete(uid)
+		return profileEntry{}, false
+	}
+	return cp.entry, true
+}
+
+func hostProfileSet(uid string, e profileEntry) {
+	if uid == "" || e.Nick == "" {
+		return
+	}
+	hostProfileCache.Store(uid, hostProfileCacheEntry{entry: e, exp: time.Now().Add(5 * time.Minute).Unix()})
+}
+
 // profileNames resolves display names for a batch of uids in one call.
 //
 // The buddy service only reports uids; nicknames live in the profile store, and
@@ -109,43 +149,81 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 	if len(uids) == 0 {
 		return out
 	}
+	missing := make([]string, 0, len(uids))
+	seen := make(map[string]bool, len(uids))
+	for _, uid := range uids {
+		if uid == "" || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		if e, ok := hostProfileGet(uid); ok {
+			out[uid] = e
+			continue
+		}
+		missing = append(missing, uid)
+	}
+	uids = missing
 	// One oversized batch times out on QQ's side, so it is split. The goq
 	// bridge serializes each uid through individual napi calls, so keep the
 	// batch small enough that one coreInfo call stays well under the ack timeout.
 	const batch = 20
-	for start := 0; start < len(uids); start += batch {
-		end := start + batch
-		if end > len(uids) {
-			end = len(uids)
-		}
-		var entries []struct {
-			Key   string `json:"key"`
-			Value struct {
-				Uid      string `json:"uid"`
-				Uin      string `json:"uin"`
-				CoreInfo struct {
-					Nick   string `json:"nick"`
-					Remark string `json:"remark"`
-				} `json:"coreInfo"`
-				BaseInfo struct {
-					Nick   string `json:"nick"`
-					Remark string `json:"remark"`
-				} `json:"baseInfo"`
-			} `json:"value"`
-		}
-		if err := s.Call("coreInfo", uids[start:end]).Do(ctx, &entries); err != nil {
-			continue
-		}
-		for _, e := range entries {
-			nick := e.Value.CoreInfo.Nick
-			if nick == "" {
-				nick = e.Value.BaseInfo.Nick
+	type entryRow struct {
+		Key   string `json:"key"`
+		Value struct {
+			Uid      string `json:"uid"`
+			Uin      string `json:"uin"`
+			CoreInfo struct {
+				Nick   string `json:"nick"`
+				Remark string `json:"remark"`
+			} `json:"coreInfo"`
+			BaseInfo struct {
+				Nick   string `json:"nick"`
+				Remark string `json:"remark"`
+			} `json:"baseInfo"`
+		} `json:"value"`
+	}
+	nBatches := (len(uids) + batch - 1) / batch
+	results := make([]map[string]profileEntry, nBatches)
+	if nBatches > 0 {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 6)
+		for bi := 0; bi < nBatches; bi++ {
+			start := bi * batch
+			end := start + batch
+			if end > len(uids) {
+				end = len(uids)
 			}
-			remark := e.Value.CoreInfo.Remark
-			if remark == "" {
-				remark = e.Value.BaseInfo.Remark
-			}
-			out[e.Key] = profileEntry{Nick: nick, Remark: remark}
+			wg.Add(1)
+			go func(bi, start, end int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				var entries []entryRow
+				if err := s.Call("coreInfo", uids[start:end]).Do(ctx, &entries); err != nil {
+					return
+				}
+				local := make(map[string]profileEntry, len(entries))
+				for _, e := range entries {
+					nick := e.Value.CoreInfo.Nick
+					if nick == "" {
+						nick = e.Value.BaseInfo.Nick
+					}
+					remark := e.Value.CoreInfo.Remark
+					if remark == "" {
+						remark = e.Value.BaseInfo.Remark
+					}
+					pe := profileEntry{Nick: nick, Remark: remark}
+					local[e.Key] = pe
+					hostProfileSet(e.Key, pe)
+				}
+				results[bi] = local
+			}(bi, start, end)
+		}
+		wg.Wait()
+	}
+	for _, local := range results {
+		for k, v := range local {
+			out[k] = v
 		}
 	}
 	return out
@@ -155,8 +233,11 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 	var reply struct {
 		Groups []struct {
-			GroupCode string `json:"groupCode"`
-			GroupName string `json:"groupName"`
+			GroupCode   string `json:"groupCode"`
+			GroupName   string `json:"groupName"`
+			MemberCount int64  `json:"memberCount"`
+			MaxMember   int64  `json:"maxMember"`
+			RemarkName  string `json:"remarkName"`
 		} `json:"groups"`
 		Err string `json:"err"`
 	}
@@ -168,7 +249,13 @@ func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 	}
 	out := make([]Group, 0, len(reply.Groups))
 	for _, g := range reply.Groups {
-		out = append(out, Group{Code: parseNumericID(g.GroupCode), Name: g.GroupName})
+		out = append(out, Group{
+			Code:           parseNumericID(g.GroupCode),
+			Name:           g.GroupName,
+			MemberCount:    g.MemberCount,
+			MaxMemberCount: g.MaxMember,
+			Remark:         g.RemarkName,
+		})
 	}
 	return out, nil
 }

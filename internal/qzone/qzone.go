@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -261,10 +263,62 @@ func (c *Client) Detail(uin, tid string, num int) (Response, error) {
 	return c.do(http.MethodGet, pathDetail, nil, q)
 }
 
-// Profile fetches profile data using the Qzone profile CGI.
+// Profile fetches profile data using the Qzone profile CGI. vuin/hostuin mark
+// the visitor as self; without them the CGI leaves avatar/signature empty.
 func (c *Client) Profile(uin string) (Response, error) {
-	f := url.Values{"uin": {uin}, "format": {"json"}}
-	return c.do(http.MethodPost, "/proxy/domain/base.qzone.qq.com/cgi-bin/user/cgi_userinfo_get_all", f, nil)
+	vuin := c.Credential.UIN
+	if vuin == "" {
+		vuin = uin
+	}
+	f := url.Values{
+		"uin":     {uin},
+		"vuin":    {vuin},
+		"hostuin": {vuin},
+		"fupdate": {"1"},
+		"format":  {"json"},
+	}
+	r, err := c.do(http.MethodPost, "/proxy/domain/base.qzone.qq.com/cgi-bin/user/cgi_userinfo_get_all", f, nil)
+	if r.Raw != nil {
+		normalizeProfileFields(r.Raw, uin)
+	}
+	return r, err
+}
+
+func profileFieldString(raw map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := raw[k].(string); ok {
+			if t := strings.TrimSpace(s); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
+}
+
+// normalizeProfileFields fills avatar/signature from alternate field names and
+// logs only the raw field names (no values) for diagnosis.
+func normalizeProfileFields(raw map[string]any, uin string) {
+	avatar := profileFieldString(raw, "avatar", "avatarUrl", "avatar_url", "head", "head_url", "headUrl", "portrait", "portraitUrl", "portrait_url", "face", "faceUrl", "face_url", "qlogo")
+	if avatar == "" {
+		avatar = profileFieldString(raw, "avatar")
+	}
+	if avatar == "" && uin != "" {
+		// qlogo is the canonical avatar URL QQ clients use for any account.
+		avatar = "https://q.qlogo.cn/headimg_dl?dst_uin=" + url.QueryEscape(uin) + "&spec=640"
+	}
+	if avatar != "" {
+		raw["avatar"] = avatar
+	}
+	sig := profileFieldString(raw, "signature", "sign", "desc", "longNick", "long_nick", "personalized_signature")
+	if sig != "" {
+		raw["signature"] = sig
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	log.Printf("qzone profile uin=%s fields=%s avatar=%v signature=%v", uin, strings.Join(keys, ","), raw["avatar"] != "", raw["signature"] != "")
 }
 
 const privateQzoneRight = 64

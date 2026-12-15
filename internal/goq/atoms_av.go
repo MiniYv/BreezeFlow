@@ -713,24 +713,60 @@ func (a *avAtom) bfCallState(params json.RawMessage) (any, error) {
 // below with the primitives the engine does expose (GetNamedProperty /
 // CallFunction / index-keyed array reads / AwaitPromise).
 
-// electron requires the Electron module through __bf_rq.
-func (a *avAtom) electron() (NapiValue, error) {
+// requireModule resolves a node/electron module in the main process. goq's
+// __bf_rq require bridge is only injected by the n_js script runner, which this
+// napi-bridge build never drives, so a fresh realm has no __bf_rq; the
+// process.mainModule.require route is what actually resolves electron here.
+func (a *avAtom) requireModule(name string) (NapiValue, error) {
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return 0, err
 	}
 	defer release(g)
-	rq, err := a.napi.GetNamedProperty(g, "__bf_rq")
-	if err != nil {
-		return 0, fmt.Errorf("electron: __bf_rq not injected")
+	// Prefer the injected bridge when it really is a function; otherwise the
+	// bare CallFunction below would answer napi_call_function status 1.
+	if rq, rerr := a.napi.GetNamedProperty(g, "__bf_rq"); rerr == nil {
+		if a.ser.isFunction(rq) {
+			defer release(rq)
+			if mod, merr := a.napi.String(name); merr == nil {
+				defer release(mod)
+				if v, cerr := a.napi.CallFunction(g, rq, []NapiValue{mod}); cerr == nil && v != 0 {
+					return v, nil
+				}
+			}
+		} else {
+			release(rq)
+		}
 	}
-	defer release(rq)
-	mod, err := a.napi.String("electron")
+	proc, err := a.napi.GetNamedProperty(g, "process")
+	if err != nil {
+		return 0, fmt.Errorf("require %s: process missing", name)
+	}
+	defer release(proc)
+	mm, err := a.napi.GetNamedProperty(proc, "mainModule")
+	if err != nil {
+		return 0, fmt.Errorf("require %s: process.mainModule missing", name)
+	}
+	defer release(mm)
+	req, err := a.napi.GetNamedProperty(mm, "require")
+	if err != nil {
+		return 0, fmt.Errorf("require %s: mainModule.require missing", name)
+	}
+	defer release(req)
+	if !a.ser.isFunction(req) {
+		return 0, fmt.Errorf("require %s: mainModule.require not callable", name)
+	}
+	mod, err := a.napi.String(name)
 	if err != nil {
 		return 0, err
 	}
 	defer release(mod)
-	return a.napi.CallFunction(g, rq, []NapiValue{mod})
+	return a.napi.CallFunction(mm, req, []NapiValue{mod})
+}
+
+// electron requires the Electron module.
+func (a *avAtom) electron() (NapiValue, error) {
+	return a.requireModule("electron")
 }
 
 // arrayElems iterates a JS array by reading length then each index as a named
@@ -1045,12 +1081,18 @@ func (a *avAtom) buildIpcMeta(wcid int64, eventName string) (NapiValue, error) {
 // channel RM_IPCFROM_RENDERER+wc.id and call it with the synthetic event/meta/body.
 func (a *avAtom) avDispatch(win NapiValue, eventName string, body map[string]any) avDispatchResult {
 	out := avDispatchResult{}
+	fail := func(step string, err error) {
+		diagLog(fmt.Sprintf("avDispatch %s err=%v", step, err))
+		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
+	}
 	if win == 0 {
+		diagLog("avDispatch no window")
 		out.Errs = append(out.Errs, "no window")
 		return out
 	}
 	wc := a.windowWebContents(win)
 	if wc == 0 {
+		diagLog("avDispatch windowWebContents=0")
 		out.Errs = append(out.Errs, "no webContents")
 		return out
 	}
@@ -1058,19 +1100,19 @@ func (a *avAtom) avDispatch(win NapiValue, eventName string, body map[string]any
 	out.Channel = fmt.Sprintf("RM_IPCFROM_RENDERER%d", wcid)
 	E, err := a.electron()
 	if err != nil {
-		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
+		fail("electron", err)
 		return out
 	}
 	defer release(E)
 	ipcMain, err := a.napi.GetNamedProperty(E, "ipcMain")
 	if err != nil {
-		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
+		fail("ipcMain", err)
 		return out
 	}
 	defer release(ipcMain)
 	events, err := a.napi.GetNamedProperty(ipcMain, "_events")
 	if err != nil {
-		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
+		fail("_events", err)
 		return out
 	}
 	defer release(events)
@@ -1084,26 +1126,27 @@ func (a *avAtom) avDispatch(win NapiValue, eventName string, body map[string]any
 			entry, _ = a.arrayElems(ev)
 		}
 	}
+	diagLog(fmt.Sprintf("avDispatch channel=%s listeners=%d", out.Channel, len(entry)))
 	out.Listeners = len(entry)
 	evObj, err := a.buildIpcEvent(wc)
 	if err != nil {
-		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
+		fail("buildIpcEvent", err)
 		return out
 	}
 	meta, err := a.buildIpcMeta(wcid, eventName)
 	if err != nil {
-		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
+		fail("buildIpcMeta", err)
 		return out
 	}
 	bodyV, err := a.ser.goToJS(body)
 	if err != nil {
-		out.Errs = append(out.Errs, truncateRunes(err.Error(), 160))
+		fail("goToJS", err)
 		return out
 	}
 	undef, _ := a.napi.Undefined()
 	for _, fn := range entry {
 		if _, cerr := a.napi.CallFunction(undef, fn, []NapiValue{evObj, meta, bodyV}); cerr != nil {
-			out.Errs = append(out.Errs, truncateRunes(cerr.Error(), 160))
+			fail("CallFunction", cerr)
 		} else {
 			out.Called++
 		}
@@ -1361,16 +1404,19 @@ func (a *avAtom) avCallStartSync(p map[string]any, callID string) any {
 	}
 	chat, err := a.avChatWin()
 	if err != nil {
+		diagLog(fmt.Sprintf("avCallStartSync avChatWin err=%v", err))
 		errs = append(errs, truncateRunes(err.Error(), 200))
 		out["errs"] = errs
 		return out
 	}
 	if chat == 0 {
+		diagLog("avCallStartSync no chat window")
 		errs = append(errs, "no chat window")
 		out["errs"] = errs
 		return out
 	}
 	d := a.avDispatch(chat, "AVApi", body)
+	diagLog(fmt.Sprintf("avCallStartSync dispatch channel=%s listeners=%d called=%d errs=%d", d.Channel, d.Listeners, d.Called, len(d.Errs)))
 	out["dispatched"] = d.Called > 0
 	out["channel"] = d.Channel
 	out["listeners"] = d.Listeners

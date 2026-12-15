@@ -90,6 +90,8 @@ obrt.json.bak.*
 
 # Local native build scripts stay outside the public repository.
 /scripts/build-linux-native.sh
+/scripts/build-linux-goq.sh
+/scripts/build-linux-goq.ps1
 /scripts/build-winmm.ps1
 /scripts/build-native.ps1
 

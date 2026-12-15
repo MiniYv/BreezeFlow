@@ -230,6 +230,25 @@ func (s *Service) BuildElements(elems []OutElement, reply ReplySource) ([]map[st
 			}
 			out = append(out, el)
 		case "mface":
+			// A favorite sticker is a picElement with picSubType=1 (same shape
+			// QQ sends/receives). marketFaceElement only works for market faces
+			// with a cached package image; with a local/URL source send the pic.
+			if e.File != "" {
+				path, err := s.resolveFile(e.File)
+				if err != nil {
+					return nil, fmt.Errorf("mface: %w", err)
+				}
+				summary := e.Summary
+				if summary == "" || summary == "0" {
+					summary = "[动画表情]"
+				}
+				el, err := s.picElement(path, summary, 1)
+				if err != nil {
+					return nil, fmt.Errorf("mface: %w", err)
+				}
+				out = append(out, el)
+				continue
+			}
 			el := baseEl(ntMarketFace)
 			el["marketFaceElement"] = map[string]any{
 				"emojiPackageId": 0,
@@ -499,6 +518,11 @@ func (s *Service) videoElement(path string, meta *VideoMeta) (map[string]any, er
 // fileElement builds a file element. QQ's sendMsg accepts it like any other
 // element; the md5 is exposed under both spellings observed in NT records.
 func (s *Service) fileElement(path, name string) (map[string]any, error) {
+	return s.fileElementInFolder(path, name, "")
+}
+
+// fileElementInFolder adds the target group folder id when one is given.
+func (s *Service) fileElementInFolder(path, name, folderID string) (map[string]any, error) {
 	hexSum, _, mediaPath, size, err := s.stageMedia(path, "", ntFile)
 	if err != nil {
 		return nil, err
@@ -506,8 +530,7 @@ func (s *Service) fileElement(path, name string) (map[string]any, error) {
 	if name == "" {
 		name = filepath.Base(path)
 	}
-	el := baseEl(ntFile)
-	el["fileElement"] = map[string]any{
+	fe := map[string]any{
 		"fileName":  name,
 		"filePath":  mediaPath,
 		"md5HexStr": hexSum,
@@ -516,6 +539,11 @@ func (s *Service) fileElement(path, name string) (map[string]any, error) {
 		"fileUuid":  "",
 		"fileSubId": "",
 	}
+	if folderID != "" && folderID != "/" {
+		fe["folderId"] = folderID
+	}
+	el := baseEl(ntFile)
+	el["fileElement"] = fe
 	return el, nil
 }
 

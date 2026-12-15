@@ -18,8 +18,29 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// gListenerAtom holds the singleton listenerAtom so the group listener can be
+// started lazily (on the first get_group_list) instead of at boot, which would
+// touch getGroupService while QQ's C++ kernel is still initialising.
+var gListenerAtom *listenerAtom
+var gGroupListenerOnce sync.Once
+
+// ensureGroupListener starts the group-notify listener (onGroupNotifiesUpdated)
+// once login is observed. It is not started at boot: tryGroupListener calls getGroupService,
+// and touching it at boot drains it through the bridge while the kernel is still
+// initialising, creating the IKernelGroupService prematurely as a NULL shell.
+func ensureGroupListener() {
+	if gListenerAtom == nil {
+		return
+	}
+	gGroupListenerOnce.Do(func() {
+		go gListenerAtom.retry(gListenerAtom.tryGroupListener)
+	})
+}
 
 // msgListenerNames are the 17 message-service callbacks goq registered.
 // onMsgInfoListUpdate / onMsgInfoListAdd replay the whole history, so __bf_push
@@ -73,6 +94,34 @@ type listenerAtom struct {
 	loginID uint32
 	// buddyListID handles onBuddyListChange(/V2): invalidate the friend caches.
 	buddyListID uint32
+	// Registered flags make each try idempotent: a successful registration ends
+	// the retry, and a later call cannot add a duplicate listener.
+	msgDone   atomic.Bool
+	groupDone atomic.Bool
+	buddyDone atomic.Bool
+	loginDone atomic.Bool
+}
+
+// acceptedRet decodes addKernel*Listener's return value. Builds differ: the
+// message/buddy APIs answer an int32, the group API answers a JS String id,
+// and login may answer undefined/object. A non-nullish value other than -1 is
+// accepted so a listener is never re-registered just because the type differs.
+func (l *listenerAtom) acceptedRet(ret NapiValue, tag string) bool {
+	if ret == 0 {
+		diagLog(fmt.Sprintf("%s ret zero", tag))
+		return false
+	}
+	if n, err := l.napi.ReadInt32(ret); err == nil {
+		diagLog(fmt.Sprintf("%s ret=%d", tag, n))
+		return n != -1
+	}
+	if s, err := l.napi.ReadString(ret); err == nil && s != "" {
+		diagLog(fmt.Sprintf("%s ret=%q", tag, s))
+		return s != "-1"
+	}
+	jt := l.ser.jsTag(ret)
+	diagLog(fmt.Sprintf("%s ret tag=%s", tag, jt))
+	return jt != "[object Undefined]" && jt != "[object Null]"
 }
 
 // installListeners registers the three kernel listeners (msg + group + buddy).
@@ -98,22 +147,39 @@ func installListeners(eng *Engine, hub *callbackHub, events chan<- []byte) error
 	l.buddyID = hub.registerHandler(l.buddyHandler())
 	l.buddyListID = hub.registerHandler(l.buddyListHandler())
 	l.loginID = hub.registerHandler(l.loginHandler())
+	gListenerAtom = l
 
 	go l.retry(l.tryMsgListener)
-	go l.retry(l.tryGroupListener)
 	go l.retry(l.tryBuddyListener)
 	go l.retry(l.tryLoginListener)
+	// The group listener touches getGroupService, which throws before login, so
+	// it must not be registered at boot. Wait for the login identity (the same
+	// gate the session grab uses) and only then start it, so a cold call never
+	// builds a NULL shell or contends with a group-list lookup.
+	go func() {
+		for i := 0; i < listenerMaxTries; i++ {
+			if loggedInGlobal(l.napi) {
+				ensureGroupListener()
+				return
+			}
+			time.Sleep(listenerRetry)
+		}
+	}()
 	return nil
 }
 
 // retry runs one registration attempt per second until it succeeds or the
 // window closes, the same bound goq's setInterval used.
 func (l *listenerAtom) retry(try func() bool) {
+	wait := listenerRetry
 	for tries := 0; tries < listenerMaxTries; tries++ {
 		if try() {
 			return
 		}
-		time.Sleep(listenerRetry)
+		time.Sleep(wait)
+		if wait < 5*time.Second {
+			wait += time.Second
+		}
 	}
 }
 
@@ -170,7 +236,7 @@ func (l *listenerAtom) loginService() (NapiValue, error) {
 		return 0, fmt.Errorf("login service: wrapper path: %v", err)
 	}
 	diagLog(fmt.Sprintf("loginService wrapperPath=%q", base))
-	w, err := requireWrapper(l.napi, fn, recv, base)
+	w, err := requireWrapperCandidate(l.napi, fn, recv, base)
 	if err != nil {
 		return 0, fmt.Errorf("login service: require(wrapper) failed: %v", err)
 	}
@@ -202,6 +268,9 @@ func (l *listenerAtom) loginHandler() func(*CallbackEvent) {
 // --- registration attempts (goq tryListener / tryGroup / tryBuddy) -----
 
 func (l *listenerAtom) tryMsgListener() bool {
+	if l.msgDone.Load() {
+		return true
+	}
 	svc, err := l.msgService()
 	if err != nil {
 		return false
@@ -230,49 +299,60 @@ func (l *listenerAtom) tryMsgListener() bool {
 		return false
 	}
 	defer release(ret)
-	n, err := l.napi.ReadInt32(ret)
-	if err != nil {
+	if !l.acceptedRet(ret, "tryMsgListener") {
 		return false
 	}
-	diagLog(fmt.Sprintf("tryMsgListener ret=%d", n))
-	return n != -1
+	l.msgDone.Store(true)
+	return true
 }
 
 func (l *listenerAtom) tryGroupListener() bool {
+	if l.groupDone.Load() {
+		return true
+	}
 	svc, err := l.groupService()
 	if err != nil {
+		diagLog(fmt.Sprintf("tryGroupListener groupService err=%v", err))
 		return false
 	}
 	if l.ser.hasMethod(svc, "addKernelGroupListener") != nil {
+		diagLog(fmt.Sprintf("tryGroupListener svc=%d tag=%q hasMethod addKernelGroupListener failed", uintptr(svc), l.ser.jsTag(svc)))
 		return false
 	}
 	listener, err := l.napi.Object()
 	if err != nil {
+		diagLog(fmt.Sprintf("tryGroupListener Object err=%v", err))
 		return false
 	}
 	defer release(listener)
 	cb, err := l.napi.CreateFunction("onGroupNotifiesUpdated", int32(l.groupID))
 	if err != nil {
+		diagLog(fmt.Sprintf("tryGroupListener CreateFunction err=%v", err))
 		return false
 	}
 	if err := l.napi.SetNamedProperty(listener, "onGroupNotifiesUpdated", cb); err != nil {
 		release(cb)
+		diagLog(fmt.Sprintf("tryGroupListener SetNamedProperty err=%v", err))
 		return false
 	}
 	release(cb)
 	ret, err := l.napi.CallMethod(svc, "addKernelGroupListener", listener)
 	if err != nil {
+		diagLog(fmt.Sprintf("tryGroupListener addKernelGroupListener err=%v", err))
 		return false
 	}
 	defer release(ret)
-	n, err := l.napi.ReadInt32(ret)
-	if err != nil {
+	if !l.acceptedRet(ret, "tryGroupListener") {
 		return false
 	}
-	return n != -1
+	l.groupDone.Store(true)
+	return true
 }
 
 func (l *listenerAtom) tryBuddyListener() bool {
+	if l.buddyDone.Load() {
+		return true
+	}
 	svc, err := l.buddyService()
 	if err != nil {
 		return false
@@ -312,14 +392,17 @@ func (l *listenerAtom) tryBuddyListener() bool {
 		return false
 	}
 	defer release(ret)
-	n, err := l.napi.ReadInt32(ret)
-	if err != nil {
+	if !l.acceptedRet(ret, "tryBuddyListener") {
 		return false
 	}
-	return n != -1
+	l.buddyDone.Store(true)
+	return true
 }
 
 func (l *listenerAtom) tryLoginListener() bool {
+	if l.loginDone.Load() {
+		return true
+	}
 	diagLog("tryLoginListener enter")
 	svc, err := l.loginService()
 	if err != nil {
@@ -355,23 +438,12 @@ func (l *listenerAtom) tryLoginListener() bool {
 		return false
 	}
 	defer release(ret)
-	// Registration already succeeded; this build's addKernelLoginListener answers
-	// a non-numeric value (undefined/object), so the listener-id read is
-	// best-effort only — a failed read must not abort the login probe.
-	if n, rerr := l.napi.ReadInt32(ret); rerr != nil {
-		diagLog(fmt.Sprintf("tryLoginListener addKernelLoginListener ret not int32 err=%v (registered anyway)", rerr))
-	} else {
-		diagLog(fmt.Sprintf("tryLoginListener addKernelLoginListener ret=%d", n))
-	}
-	// onLoginFinish only fires on a fresh login; an auto-logged-in client never
-	// fires it again. Probe the current login state; already logged in means the
-	// kernel services (incl. IKernelGroupService) have wired, so re-grab now.
-	if l.isLoggedIn() {
-		diagLog("tryLoginListener already logged in, re-grab")
-		if _, rerr := reGrabSession(l.napi); rerr != nil {
-			diagLog(fmt.Sprintf("tryLoginListener re-grab err=%v", rerr))
-		}
-	}
+	// The call itself succeeding means the listener was accepted. This build
+	// answers undefined for addKernelLoginListener; logging the shape is enough,
+	// and login re-grab is handled by the session monitor, not this retry loop.
+	_ = l.acceptedRet(ret, "tryLoginListener")
+	diagLog(fmt.Sprintf("tryLoginListener registered ret tag=%s", l.ser.jsTag(ret)))
+	l.loginDone.Store(true)
 	return true
 }
 
@@ -411,8 +483,55 @@ func (l *listenerAtom) isLoggedIn() bool {
 // --- handlers (run on the pump goroutine; every napi call goes through the
 // thread-safe bridge, so this never races the JS thread) ---------------------
 
+// groupFileEvtSubs fans the persistent msg listener's onGroupFileInfoUpdate
+// payload out to in-flight groupFileSync waiters. QQ only dispatches this
+// callback to the persistent native listener, so a temporary listener never
+// receives it.
+var (
+	groupFileEvtMu   sync.Mutex
+	groupFileEvtSubs = map[int]chan json.RawMessage{}
+	groupFileEvtSeq  int
+)
+
+func subscribeGroupFileEvent() (int, chan json.RawMessage) {
+	ch := make(chan json.RawMessage, 4)
+	groupFileEvtMu.Lock()
+	groupFileEvtSeq++
+	id := groupFileEvtSeq
+	groupFileEvtSubs[id] = ch
+	groupFileEvtMu.Unlock()
+	return id, ch
+}
+
+func unsubscribeGroupFileEvent(id int) {
+	groupFileEvtMu.Lock()
+	delete(groupFileEvtSubs, id)
+	groupFileEvtMu.Unlock()
+}
+
+func publishGroupFileEvent(payload json.RawMessage) {
+	groupFileEvtMu.Lock()
+	for _, ch := range groupFileEvtSubs {
+		select {
+		case ch <- payload:
+		default:
+		}
+	}
+	groupFileEvtMu.Unlock()
+}
+
 func (l *listenerAtom) msgHandler(name string) func(*CallbackEvent) {
 	return func(ev *CallbackEvent) {
+		if name == "onGroupFileInfoUpdate" {
+			payload, err := l.serializeArgs(ev.Args)
+			if err == nil {
+				diagLog(fmt.Sprintf("groupFile event persistent args=%d payloadLen=%d", len(ev.Args), len(payload)))
+				l.push(name, payload)
+				publishGroupFileEvent(payload)
+				return
+			}
+			diagLog(fmt.Sprintf("groupFile event serialize err=%v", err))
+		}
 		l.routeMsg(name, ev.Args)
 	}
 }
@@ -437,12 +556,51 @@ func (l *listenerAtom) groupHandler() func(*CallbackEvent) {
 		if err != nil {
 			return
 		}
+		// A notify may be a join/leave/roster change: drop the cached group list
+		// and the affected group's member cache so the next list call is fresh.
+		l.invalidateGroupCaches(raw)
 		payload, err := json.Marshal([]json.RawMessage{raw})
 		if err != nil {
 			return
 		}
 		l.push("groupNotify", payload)
 	}
+}
+
+// invalidateGroupCaches drops the group-list cache on any notify and the member
+// cache of each group named in the notify list, so a join/leave/notify shows up
+// in the next get_group_list / get_group_member_list without a restart.
+func (l *listenerAtom) invalidateGroupCaches(raw json.RawMessage) {
+	if groupListCacheInvalidate != nil {
+		groupListCacheInvalidate()
+	}
+	if groupMemberCacheInvalidate == nil {
+		return
+	}
+	var items []map[string]any
+	if json.Unmarshal(raw, &items) != nil {
+		return
+	}
+	seen := map[string]bool{}
+	for _, it := range items {
+		code := notifyGroupCode(it)
+		if code != "" && !seen[code] {
+			seen[code] = true
+			groupMemberCacheInvalidate(code)
+		}
+	}
+}
+
+// notifyGroupCode extracts the group code from one serialized notify entry; QQ
+// puts it at groupCode or inside group.groupCode.
+func notifyGroupCode(t map[string]any) string {
+	if c := strOf(t["groupCode"]); c != "" {
+		return c
+	}
+	if g, ok := t["group"].(map[string]any); ok {
+		return strOf(g["groupCode"])
+	}
+	return ""
 }
 
 func (l *listenerAtom) buddyHandler() func(*CallbackEvent) {

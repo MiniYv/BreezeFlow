@@ -43,6 +43,12 @@ func (l *qqLink) learnConv(chatType int, peerUID string) {
 	if l.convs == nil {
 		l.convs = map[qq.Peer]bool{}
 	}
+	// Clear-and-refill: once the set outgrows its cap, drop the whole sweep and
+	// let the next event rebuild it. The poller only samples a dozen anyway, so
+	// losing old conversations costs nothing.
+	if len(l.convs) > convCap {
+		l.convs = map[qq.Peer]bool{}
+	}
 	l.convs[qq.Peer{ChatType: chatType, PeerUID: peerUID}] = true
 	l.mu.Unlock()
 }
@@ -51,13 +57,19 @@ func (l *qqLink) learnConv(chatType int, peerUID string) {
 // own goroutine: each call waits on the bridge and must not block the event
 // loop.
 func (l *qqLink) pollConvs(ctx context.Context) {
-	tick := time.NewTicker(5 * time.Second)
+	// Listener events are the primary source; this is only a disconnect/
+	// delayed-dispatch fallback. Sweep at a slow beat and skip while events
+	// are flowing (polling every 5s starved the serial goq bridge).
+	tick := time.NewTicker(120 * time.Second)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		}
+		if last := l.lastEvtUnix.Load(); last != 0 && time.Now().Unix()-last < 120 {
+			continue
 		}
 		l.mu.Lock()
 		convs := make([]qq.Peer, 0, len(l.convs))
@@ -70,7 +82,13 @@ func (l *qqLink) pollConvs(ctx context.Context) {
 		if svc == nil || emitFn == nil {
 			continue
 		}
+		if len(convs) > 12 {
+			convs = convs[:12]
+		}
 		for _, p := range convs {
+			if ctx.Err() != nil {
+				return
+			}
 			msgs, err := svc.MessagesSince(p, 3)
 			if err != nil {
 				continue

@@ -98,12 +98,40 @@ func (e *Engine) GetGlobal() (NapiValue, error) {
 	return 0, ErrNoBridge
 }
 
+// protectedRefs holds long-lived ref words that must never be deleted by
+// release(): deleting one twice or freeing a shared session ref hangs inside
+// napi_delete_reference on QQ's JS thread (submitC timeout fn=17).
+var (
+	protectedMu   sync.Mutex
+	protectedRefs = map[NapiValue]struct{}{}
+)
+
+func protectRef(v NapiValue) {
+	if v == 0 {
+		return
+	}
+	protectedMu.Lock()
+	protectedRefs[v] = struct{}{}
+	protectedMu.Unlock()
+}
+
+func isProtectedRef(v NapiValue) bool {
+	protectedMu.Lock()
+	_, ok := protectedRefs[v]
+	protectedMu.Unlock()
+	return ok
+}
+
 // GetSession returns the C-held napi_ref to QQ's session object. Atoms use this
 // instead of reading globalThis.__bf_sess, whose value is a raw handle that dies
 // when the detour's handle scope closes.
 func (e *Engine) GetSession() (NapiValue, error) {
 	if br := currentBridge(); br != nil {
-		return br.getSession()
+		v, err := br.getSession()
+		if err == nil {
+			protectRef(v)
+		}
+		return v, err
 	}
 	return 0, ErrNoBridge
 }
@@ -111,7 +139,11 @@ func (e *Engine) GetSession() (NapiValue, error) {
 // GetMsgs returns the C-held napi_ref to QQ's message service.
 func (e *Engine) GetMsgs() (NapiValue, error) {
 	if br := currentBridge(); br != nil {
-		return br.getMsgs()
+		v, err := br.getMsgs()
+		if err == nil {
+			protectRef(v)
+		}
+		return v, err
 	}
 	return 0, ErrNoBridge
 }
@@ -126,19 +158,19 @@ func (e *Engine) GetWrapperPath() (string, error) {
 }
 
 // sessionSel caches the first usable session found, so LiveSession does not
-// re-run the four-service validation on every atom call (which cost ~36 bridge
-// round-trips each). The cached word is a long-lived pinned ref owned elsewhere
-// (g_session_ref is C-held, the grabbed session lives in grabState); this cache
-// only remembers the chosen word and never releases it.
+// re-run the service validation on every atom call. The cached word is a
+// long-lived pinned ref owned elsewhere (g_session_ref is C-held, the grabbed
+// session lives in grabState); this cache only remembers the chosen word and
+// never releases it.
 var sessionSel struct {
 	mu   sync.Mutex
 	sess NapiValue
 	done bool
 }
 
-// LiveSession returns the first usable session: the C-held g_session_ref when
-// it passes the four-service check, else the already-validated grabbed session.
-// The choice is cached; only the first call pays the validation cost.
+// LiveSession returns the first ready session: the validated grabbed session,
+// else the C-held g_session_ref only when it passes the same group-ready check.
+// The choice is cached; a re-grab clears the cache.
 func (e *Engine) LiveSession() (NapiValue, error) {
 	sessionSel.mu.Lock()
 	defer sessionSel.mu.Unlock()
@@ -148,12 +180,27 @@ func (e *Engine) LiveSession() (NapiValue, error) {
 		}
 		return 0, ErrNoBridge
 	}
-	if sess, err := e.GetSession(); err == nil && sessionUsable(e, sess) {
+	// Prefer the actively grabbed session.
+	if sess, _, err := grabbedSession(); err == nil && sess != 0 {
+		protectRef(sess)
 		sessionSel.sess = sess
 		sessionSel.done = true
 		return sess, nil
 	}
+	// The C-held ref is captured on the first getNTWrapperSession call, which
+	// can be a starter shell; accept it only when its services resolve.
+	if sess, err := e.GetSession(); err == nil {
+		if ok, reason := sessionReady(e, sess); ok {
+			protectRef(sess)
+			sessionSel.sess = sess
+			sessionSel.done = true
+			return sess, nil
+		} else {
+			diagLog(fmt.Sprintf("LiveSession C-held rejected: %s", reason))
+		}
+	}
 	if sess, ok := e.waitGrabbed(); ok {
+		protectRef(sess)
 		sessionSel.sess = sess
 		sessionSel.done = true
 		return sess, nil
@@ -447,6 +494,9 @@ var releaseCount atomic.Int64
 
 func release(v NapiValue) {
 	if v == 0 {
+		return
+	}
+	if isProtectedRef(v) {
 		return
 	}
 	if br := currentBridge(); br != nil {

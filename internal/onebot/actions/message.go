@@ -99,8 +99,8 @@ func messageActions(deps Deps) []def {
 				},
 				Returns: "{\"url\": http 地址}",
 			},
-			run: func(_ context.Context, p map[string]json.RawMessage) model.ActionResult {
-				return runFileURL(deps, p)
+			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
+				return runGroupFileURL(ctx, deps, p)
 			},
 		},
 		{
@@ -351,6 +351,36 @@ func runGetMsg(deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	}
 	payload["real_id"] = rec.MessageID
 	return model.OK(payload)
+}
+
+// runGroupFileURL resolves a group file id through the media cache first and
+// otherwise falls back to the host's native group-file URL lookup.
+func runGroupFileURL(ctx context.Context, deps Deps, p map[string]json.RawMessage) model.ActionResult {
+	b := actionkit.New(p)
+	groupID, _ := b.Int("group_id", actionkit.Positive())
+	if !b.Has("group_id") {
+		b.Required("group_id")
+	}
+	fileID, _ := b.Str("file_id")
+	if b.Failed() || fileID == "" {
+		if b.Failed() {
+			return model.Fail(model.RetBadRequest, "%s", b.Error())
+		}
+		return model.Fail(model.RetBadRequest, "file_id is required")
+	}
+	if url, ok := deps.MediaURL(fileID); ok && url != "" {
+		return model.OK(map[string]any{"url": url, "file_id": fileID})
+	}
+	if h, ok := deps.(interface {
+		GroupFileURL(context.Context, int64, string) (string, error)
+	}); ok {
+		url, err := h.GroupFileURL(ctx, groupID, fileID)
+		if err != nil {
+			return hostFailure(err)
+		}
+		return model.OK(map[string]any{"url": url, "file_id": fileID})
+	}
+	return model.Fail(model.RetFailed, "file not available: id=%s", fileID)
 }
 
 // runFileURL answers the two file-url actions from the media cache. A consumer

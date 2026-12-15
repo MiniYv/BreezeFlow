@@ -137,7 +137,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 		cfg.MessageFormat = "array"
 	}
 	if cfg.Source.Kind == "" {
-		cfg.Source.Kind = "tcp"
+		cfg.Source.Kind = defaultSourceKind()
 	}
 	inst := &instance{cfg: cfg, log: log.Scope("instance").With("id", cfg.ID)}
 	lnk := newLink(inst.log)

@@ -103,7 +103,7 @@
 
 | 接口名 | 参数 | 返回 | 说明 |
 | --- | --- | --- | --- |
-| _get_group_notice | group_id(integer, 必填) 群号 | array of { sender_id, publish_time, message } | 获取群公告 |
+| _get_group_notice | group_id(integer, 必填) 群号 | array of { sender_id, publish_time, message: { images, text } } | 获取群公告（message 为对象，含 images 与 text） |
 | _send_group_notice | group_id(integer, 必填) 群号<br>content(string, 必填) 公告内容<br>image(string, 可选) 公告图片（本地路径或 URL），可选 | null | 发送群公告 |
 
 ## 群文件
@@ -157,7 +157,7 @@
 | 接口名 | 参数 | 返回 | 说明 |
 | --- | --- | --- | --- |
 | get_friend_list | - | [{ user_id, nickname, remark }] | 好友列表 |
-| get_group_list | - | [{ group_id, group_name }] | 群列表 |
+| get_group_list | - | [{ group_id, group_name, member_count, max_member_count, group_remark }] | 群列表 |
 | get_group_member_info | group_id(integer, 必填) 群号<br>user_id(integer, 必填) QQ 号<br>no_cache(boolean, 可选) 不使用缓存 | { group_id, user_id, nickname, card, sex, age, area, join_time, last_sent_time, level, role, unfriendly, title, title_expire_time, card_changeable } | 群成员信息 |
 | get_group_member_list | group_id(integer, 必填) 群号 | [{ group_id, user_id, nickname, card, sex, age, join_time, last_sent_time, level, role }] | 群成员列表 |
 | get_online_clients | - | {"clients": [{"app_id": int, "device_name": string, "device_kind": string}]} | 获取当前账号的在线客户端列表 |

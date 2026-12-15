@@ -21,8 +21,7 @@ import (
 // msgAtom carries the deps every message atom needs.
 type msgAtom struct {
 	napi *Engine
-	// mcache holds recentMsgs replies keyed by peer+n, filled in the background
-	// so the slow getter walk never blocks the caller.
+	// mcache tracks dedupe keys (media downloads; recentMsgs is never cached).
 	mcache sync.Map
 	// fillInFlight dedups concurrent background fills for the same key.
 	fillInFlight sync.Map
@@ -409,6 +408,134 @@ func (a *msgAtom) isPromise(v NapiValue) bool {
 	return ok
 }
 
+// stringMethodFns caches String.prototype.slice/charCodeAt (long-lived refs).
+var stringMethodFns sync.Map
+
+// stringChunkUnits is the UTF-16 slice size. At 3 UTF-8 bytes per unit a
+// chunk stays below the 64KB bridge string buffer.
+const stringChunkUnits = 16000
+
+// bridgeStringCap matches the C side's GOQ_BRIDGE_STR - 1 (NUL byte).
+const bridgeStringCap = 65535
+
+func (a *msgAtom) stringMethod(name string) (NapiValue, bool) {
+	if fn, ok := stringMethodFns.Load(name); ok && fn != nil {
+		return fn.(NapiValue), true
+	}
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return 0, false
+	}
+	defer release(g)
+	ctor, err := a.napi.GetNamedProperty(g, "String")
+	if err != nil || ctor == 0 {
+		return 0, false
+	}
+	defer release(ctor)
+	proto, err := a.napi.GetNamedProperty(ctor, "prototype")
+	if err != nil || proto == 0 {
+		return 0, false
+	}
+	defer release(proto)
+	fn, err := a.napi.GetNamedProperty(proto, name)
+	if err != nil || fn == 0 {
+		return 0, false
+	}
+	stringMethodFns.Store(name, fn)
+	return fn, true
+}
+
+// readJSString reads a JS string, slicing it in JS when it is longer than the
+// bridge buffer. A single oversized read returns truncated UTF-8, which makes
+// JSON parsing fail and falls back to a per-field bridge walk.
+func (a *msgAtom) readJSString(v NapiValue) (string, error) {
+	s, err := a.napi.ReadString(v)
+	if err != nil {
+		return "", err
+	}
+	if len(s) < bridgeStringCap {
+		return s, nil
+	}
+	// At the cap the result may be truncated; re-read through JS slices.
+	lv, lerr := a.napi.GetNamedProperty(v, "length")
+	if lerr == nil && lv != 0 {
+		n, rerr := a.napi.ReadInt32(lv)
+		release(lv)
+		if rerr == nil && int(n) > stringChunkUnits {
+			if full, ferr := a.readJSStringChunks(v, int(n)); ferr == nil {
+				return full, nil
+			}
+		}
+	}
+	return s, nil
+}
+
+func (a *msgAtom) readJSStringChunks(v NapiValue, n int) (string, error) {
+	sliceFn, ok := a.stringMethod("slice")
+	if !ok {
+		return a.napi.ReadString(v)
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for start := 0; start < n; {
+		end := start + stringChunkUnits
+		if end > n {
+			end = n
+		}
+		// Avoid splitting a surrogate pair at the chunk edge.
+		if end < n && end-1 > start {
+			if code, ok := a.charCodeAt(v, end-1); ok && code >= 0xD800 && code <= 0xDBFF {
+				end--
+			}
+		}
+		sv, err := a.napi.Int32(int32(start))
+		if err != nil {
+			return "", err
+		}
+		ev, err := a.napi.Int32(int32(end))
+		if err != nil {
+			release(sv)
+			return "", err
+		}
+		part, err := a.napi.CallFunction(v, sliceFn, []NapiValue{sv, ev})
+		release(sv)
+		release(ev)
+		if err != nil {
+			return "", err
+		}
+		s, err := a.napi.ReadString(part)
+		release(part)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(s)
+		start = end
+	}
+	return b.String(), nil
+}
+
+func (a *msgAtom) charCodeAt(v NapiValue, idx int) (int32, bool) {
+	fn, ok := a.stringMethod("charCodeAt")
+	if !ok {
+		return 0, false
+	}
+	iv, err := a.napi.Int32(int32(idx))
+	if err != nil {
+		return 0, false
+	}
+	r, err := a.napi.CallFunction(v, fn, []NapiValue{iv})
+	release(iv)
+	if err != nil || r == 0 {
+		return 0, false
+	}
+	code, cerr := a.napi.ReadInt32(r)
+	release(r)
+	if cerr != nil {
+		return 0, false
+	}
+	return code, true
+}
+
 // jsStringify runs JSON.stringify through the bridge. It is only safe for values
 // without cycles (numbers, booleans, string-key arrays); cyclic message records
 // go through serValue instead.
@@ -422,7 +549,7 @@ func (a *msgAtom) jsStringify(v NapiValue) (string, error) {
 	// round trip serializes the whole graph, instead of one bridge call per field.
 	if ser, err := a.napi.GetNamedProperty(g, "__bf_ser"); err == nil && ser != 0 {
 		if r, cerr := a.napi.CallFunction(ser, ser, []NapiValue{v}); cerr == nil && r != 0 {
-			s, rerr := a.napi.ReadString(r)
+			s, rerr := a.readJSString(r)
 			release(r)
 			release(ser)
 			if rerr == nil {
@@ -447,7 +574,7 @@ func (a *msgAtom) jsStringify(v NapiValue) (string, error) {
 		return "", err
 	}
 	defer release(r)
-	return a.napi.ReadString(r)
+	return a.readJSString(r)
 }
 
 // serValue reproduces goq's ser(): a walk capped at depth 6, 200 array
@@ -661,16 +788,23 @@ const asyncCacheWait = 15 * time.Second
 
 func asyncCache(cache, inflight *sync.Map, key string, fill func() any) any {
 	if v, ok := cache.Load(key); ok {
+		diagLog(fmt.Sprintf("asyncCache hit key=%s", key))
 		return v
 	}
+	diagLog(fmt.Sprintf("asyncCache miss key=%s, starting fill", key))
 	if _, loaded := inflight.LoadOrStore(key, true); !loaded {
 		go func() {
+			diagLog(fmt.Sprintf("asyncCache fill waiting sem key=%s", key))
+			t0 := time.Now()
 			fillSem <- struct{}{}
+			diagLog(fmt.Sprintf("asyncCache fill got sem key=%s waited=%v", key, time.Since(t0)))
 			defer func() { <-fillSem }()
 			defer inflight.Delete(key)
+			diagLog(fmt.Sprintf("asyncCache fill running key=%s", key))
 			if v := fill(); v != nil {
 				cache.Store(key, v)
 			}
+			diagLog(fmt.Sprintf("asyncCache fill done key=%s", key))
 		}()
 	}
 	// Wait for the fill instead of answering a placeholder: poll the cache until
@@ -816,41 +950,10 @@ func digitsOnly(s string) string {
 	return string(b)
 }
 
-// bufferFrom builds a Node Buffer from raw bytes: a JS number array wrapped by
-// Buffer.from(). sendSsoCmdReqByContend needs a Buffer, not a plain array.
+// bufferFrom builds a Node Buffer from raw bytes via base64; sendSsoCmdReqByContend
+// needs a Buffer, not a plain array.
 func (a *msgAtom) bufferFrom(bytes []byte) (NapiValue, error) {
-	arr, err := a.napi.Array(len(bytes))
-	if err != nil {
-		return 0, err
-	}
-	defer release(arr)
-	for i, b := range bytes {
-		iv, err := a.napi.Int32(int32(b))
-		if err != nil {
-			return 0, err
-		}
-		if err := a.napi.SetElement(arr, uint32(i), iv); err != nil {
-			release(iv)
-			return 0, err
-		}
-		release(iv)
-	}
-	g, err := a.napi.GetGlobal()
-	if err != nil {
-		return 0, err
-	}
-	defer release(g)
-	bufCtor, err := a.napi.GetNamedProperty(g, "Buffer")
-	if err != nil {
-		return 0, err
-	}
-	defer release(bufCtor)
-	fromFn, err := a.napi.GetNamedProperty(bufCtor, "from")
-	if err != nil {
-		return 0, err
-	}
-	defer release(fromFn)
-	return a.napi.CallFunction(bufCtor, fromFn, []NapiValue{arr})
+	return bufferFromBytes(a.napi, bytes)
 }
 
 // bufferBytes reads a native Buffer/Uint8Array/byte-array back into Go bytes by
@@ -1087,6 +1190,67 @@ func (a *msgAtom) readStringField(obj NapiValue, name string) string {
 
 // --- the atoms --------------------------------------------------------------
 
+// mapSentinelKey marks a Go map that must become a real JS Map on the QQ side
+// (JSON has no Map type). __goqSendMsg restores any object carrying this key to
+// `new Map(entries)`.
+const mapSentinelKey = "__bfMap"
+
+// wrapSendElements builds a JSON-safe copy of the element array with any
+// Map-shaped field (video thumbPath) wrapped in a {__bfMap:[[k,v],...]}
+// sentinel the JS helper restores. Video is normally routed through the media
+// fire-and-forget path, so this wrap is defensive for the non-media fast path.
+func wrapSendElements(elements []any) []any {
+	wrapped := make([]any, len(elements))
+	for i, el := range elements {
+		wrapped[i] = wrapMapSentinels(el)
+	}
+	return wrapped
+}
+
+// wrapMapSentinels replaces the video element's thumbPath map with the sentinel
+// object the JS helper turns back into a native Map.
+func wrapMapSentinels(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	ve, ok := m["videoElement"].(map[string]any)
+	if !ok {
+		return v
+	}
+	tp, ok := ve["thumbPath"].(map[string]any)
+	if !ok {
+		return v
+	}
+	ve2 := make(map[string]any, len(ve))
+	for k, val := range ve {
+		if k == "thumbPath" {
+			ve2[k] = mapSentinel(tp)
+		} else {
+			ve2[k] = val
+		}
+	}
+	m2 := make(map[string]any, len(m))
+	for k, val := range m {
+		if k == "videoElement" {
+			m2[k] = ve2
+		} else {
+			m2[k] = val
+		}
+	}
+	return m2
+}
+
+// mapSentinel builds the {__bfMap:[[k,v],...]} wrapper the JS helper converts
+// into new Map(entries).
+func mapSentinel(m map[string]any) map[string]any {
+	entries := make([][]any, 0, len(m))
+	for k, v := range m {
+		entries = append(entries, []any{k, v})
+	}
+	return map[string]any{mapSentinelKey: entries}
+}
+
 // sendMsg sends one message. "0" is required on cold-started clients: an empty
 // msgId answers result=5, while "0" lets QQ assign the id normally.
 func (a *msgAtom) sendMsg(params json.RawMessage) (any, error) {
@@ -1097,19 +1261,28 @@ func (a *msgAtom) sendMsg(params json.RawMessage) (any, error) {
 	chatType := argInt(args, 0)
 	peerUID := argString(args, 1)
 	elements := argArray(args, 2)
-	tm := time.Now()
 	m, err := a.msgs()
-	diagLog(fmt.Sprintf("sendMsg msgs() cost=%dms m=%d err=%v", time.Since(tm).Milliseconds(), uintptr(m), err))
 	if err != nil {
 		return nil, err
 	}
-	t0 := time.Now()
+	// A media send uploads the payload inside QQ before its promise settles
+	// (tens of seconds); fire-and-forget it so the request path is not blocked.
+	// The host polls recentMsgs for completion. A text send resolves fast and
+	// must keep its synchronous message id.
+	if hasMedia(elements) {
+		return a.sendMsgMedia(m, chatType, peerUID, elements)
+	}
+	return a.sendMsgFast(m, chatType, peerUID, elements)
+}
+
+// sendMsgMedia keeps the original primitive-by-primitive build for media
+// elements and fire-and-forgets the call: the upload blocks inside QQ for tens
+// of seconds, so the request path must not wait on it.
+func (a *msgAtom) sendMsgMedia(m NapiValue, chatType int, peerUID string, elements []any) (any, error) {
 	native, err := a.napi.Array(len(elements))
-	diagLog(fmt.Sprintf("sendMsg Array cost=%dms", time.Since(t0).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
-	tel := time.Now()
 	for i, raw := range elements {
 		var jv NapiValue
 		if el, ok := raw.(map[string]any); ok {
@@ -1124,37 +1297,69 @@ func (a *msgAtom) sendMsg(params json.RawMessage) (any, error) {
 			return nil, err
 		}
 	}
-	diagLog(fmt.Sprintf("sendMsg elements cost=%dms n=%d", time.Since(tel).Milliseconds(), len(elements)))
-	tp := time.Now()
 	peer, err := a.peer(chatType, peerUID)
-	diagLog(fmt.Sprintf("sendMsg peer cost=%dms", time.Since(tp).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
-	tz := time.Now()
 	zero, err := a.napi.String("0")
 	if err != nil {
 		return nil, err
 	}
 	empty, err := a.napi.MakeMap(nil)
-	diagLog(fmt.Sprintf("sendMsg zero+map cost=%dms", time.Since(tz).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
-	diagLog(fmt.Sprintf("sendMsg build cost=%dms", time.Since(t0).Milliseconds()))
-	// A media send uploads the payload inside QQ before its promise settles
-	// (tens of seconds); fire-and-forget it so the request path is not blocked.
-	// The host polls recentMsgs for completion. A text send resolves fast and
-	// must keep its synchronous message id.
-	if hasMedia(elements) {
-		out, err := a.callFireForget(m, "sendMsg", zero, peer, native, empty)
-		diagLog(fmt.Sprintf("sendMsg fireForget media err=%v", err))
-		return out, err
-	}
-	t1 := time.Now()
-	out, err := a.callAndSer(m, "sendMsg", zero, peer, native, empty)
-	diagLog(fmt.Sprintf("sendMsg callAndSer cost=%dms err=%v", time.Since(t1).Milliseconds(), err))
+	out, err := a.callFireForget(m, "sendMsg", zero, peer, native, empty)
+	diagLog(fmt.Sprintf("sendMsg fireForget media err=%v", err))
 	return out, err
+}
+
+// sendMsgFast sends a non-media message through one cached evalJS helper call
+// instead of a primitive per field. Every bridge primitive is a synchronous
+// submitC that waits for the C side's 16ms uv_timer heartbeat, so the naive
+// build (array + one object walk per element + peer + map) stacked to ~1.5s.
+// Everything Go already decided is packed into one JSON string; the helper
+// JSON-parses it, restores any Map sentinel, builds the peer and calls sendMsg
+// in one JS turn. The send is issued synchronously inside that one call, so it
+// is fire-and-forget: the returned Promise only carries the acceptance code and
+// a server-assigned id, neither of which the host reads. Awaiting it adds the
+// fixed promise-await chain (heartbeat flush + event ring) that roughly doubles
+// text latency; delivery is confirmed by the onAddSendMsg echo on the host side.
+func (a *msgAtom) sendMsgFast(m NapiValue, chatType int, peerUID string, elements []any) (any, error) {
+	if err := ensureJSQueue(a.napi); err != nil {
+		return nil, err
+	}
+	if jsSendMsgFn == 0 {
+		return nil, fmt.Errorf("__goqSendMsg unavailable")
+	}
+	argsJSON, err := json.Marshal(map[string]any{
+		"chatType": chatType,
+		"peerUid":  peerUID,
+		"msgId":    "0",
+		"elements": wrapSendElements(elements),
+	})
+	if err != nil {
+		return nil, err
+	}
+	argStr, err := a.napi.String(string(argsJSON))
+	if err != nil {
+		return nil, err
+	}
+	r, err := a.napi.CallFunction(jsGlobalRef, jsSendMsgFn, []NapiValue{m, argStr})
+	release(argStr)
+	if err != nil || r == 0 {
+		release(r)
+		if err == nil {
+			err = fmt.Errorf("__goqSendMsg returned null")
+		}
+		return nil, err
+	}
+	// The helper issued msgs.sendMsg synchronously, so the send is already in
+	// flight. Drop the promise without awaiting: the host confirms delivery from
+	// the onAddSendMsg echo and reads its message_id from the clock, not from the
+	// promise result.
+	release(r)
+	return map[string]any{"result": 0, "accepted": true}, nil
 }
 
 // hasMedia reports whether any element carries a rich-media payload (image,
@@ -1549,8 +1754,9 @@ func (a *msgAtom) recentMsgs(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := fmt.Sprintf("recent:%d:%s:%d", argInt(args, 0), argString(args, 1), argInt(args, 2))
-	if v := asyncCache(&a.mcache, &a.fillInFlight, key, func() any { return a.recentMsgsSync(args) }); v != nil {
+	// Never cache: callers poll this to confirm a just-sent upload and to serve
+	// history, so a snapshot would hide every new message.
+	if v := a.recentMsgsSync(args); v != nil {
 		return v, nil
 	}
 	// The host unmarshals this into {result, errMsg, msgList}; an array here
@@ -1580,6 +1786,12 @@ func (a *msgAtom) recentMsgsSync(args []any) any {
 		out, err := a.callAndSer(m, "getLatestDbMsgs", p, count)
 		if err != nil {
 			return nil
+		}
+		if reply, ok := out.(map[string]any); ok {
+			if list, ok := reply["msgList"].([]any); ok {
+				diagLog(fmt.Sprintf("recentMsgs getLatestDbMsgs chat=%d peer=%s count=%d rows=%d",
+					argInt(args, 0), argString(args, 1), n, len(list)))
+			}
 		}
 		return out
 	}

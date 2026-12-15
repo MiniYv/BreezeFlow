@@ -140,7 +140,52 @@ func (s *Service) RecentRaw(ctx context.Context, chatType int, peerUID string, c
 	if len(reply.MsgList) == 0 {
 		return []byte("[]"), nil
 	}
-	return reply.MsgList, nil
+	return s.resolveSentFileIDs(chatType, peerUID, reply.MsgList), nil
+}
+
+// resolveSentFileIDs swaps the server file uuid for the staged local path on
+// uploads this process just sent, so upload_private_file returns an id the
+// file-url resolver already understands.
+func (s *Service) resolveSentFileIDs(chat int, peer string, raw json.RawMessage) json.RawMessage {
+	var rows []map[string]any
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return raw
+	}
+	changed := false
+	s.sentFileMu.Lock()
+	for _, row := range rows {
+		msgID, _ := row["msgId"].(string)
+		elems, _ := row["elements"].([]any)
+		for _, e := range elems {
+			em, ok := e.(map[string]any)
+			if !ok {
+				continue
+			}
+			fe, ok := em["fileElement"].(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := fe["fileName"].(string)
+			ref, ok := s.sentFiles[sentFileKey(chat, peer, msgID, name)]
+			if !ok || ref.path == "" {
+				continue
+			}
+			fe["fileUuid"] = ref.path
+			if p, _ := fe["filePath"].(string); p == "" {
+				fe["filePath"] = ref.path
+			}
+			changed = true
+		}
+	}
+	s.sentFileMu.Unlock()
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(rows)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // FetchMultiMsg reads one merged-forward level by root and parent message id.

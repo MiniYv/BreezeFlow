@@ -575,40 +575,43 @@ func (a *notifyAtom) getDoubtBuddyReq(params json.RawMessage) (any, error) {
 func (a *notifyAtom) doubtSync(count int) any {
 	svc, err := a.buddyService()
 	if err != nil {
-		return nil
+		return doubtResult{DoubtList: json.RawMessage("[]"), Err: err.Error()}
 	}
+	defer release(svc)
 	reqID := fmt.Sprintf("%d-%d", time.Now().UnixMilli(), time.Now().UnixNano()%1e6)
 
-	br := currentBridge()
-	if br == nil || br.submit == nil || br.readEvent == nil || br.hub == nil {
-		return nil
-	}
-	cbID, ch := br.hub.register()
-	defer br.hub.unregister(cbID)
-
-	cb, err := a.napi.CreateFunction("onDoubtBuddyReqChange", int32(cbID))
-	if err != nil {
-		return nil
-	}
-	defer release(cb)
-	listener, err := a.napi.Object()
-	if err != nil {
-		return nil
+	// JS-realm listener: native callback objects don't survive QQ's synchronous
+	// listener dispatch, and addKernelBuddyListener returns a String lid on this
+	// build. The handler stores its arguments as live JS objects in __goqObjQueue.
+	listener, err := makeJSListenerObj(a.napi, "onDoubtBuddyReqChange")
+	if err != nil || listener == 0 {
+		release(listener)
+		return doubtResult{DoubtList: json.RawMessage("[]"), Err: fmt.Sprintf("listener: %v", err)}
 	}
 	defer release(listener)
-	if err := a.napi.SetNamedProperty(listener, "onDoubtBuddyReqChange", cb); err != nil {
-		return nil
-	}
 	lidV, err := a.napi.CallMethod(svc, "addKernelBuddyListener", listener)
-	if err != nil {
-		return nil
+	if err != nil || lidV == 0 {
+		release(lidV)
+		return doubtResult{DoubtList: json.RawMessage("[]"), Err: fmt.Sprintf("addKernelBuddyListener: %v", err)}
 	}
-	defer release(lidV)
-	lid, _ := a.napi.ReadInt32(lidV)
+	lidStr := ""
+	if s, serr := a.napi.ReadString(lidV); serr == nil {
+		lidStr = s
+	}
+	lidNum, _ := a.napi.ReadInt32(lidV)
+	release(lidV)
 	defer func() {
-		if lidArg, e := a.num(int(lid)); e == nil {
-			defer release(lidArg)
-			_, _ = a.napi.CallMethod(svc, "removeKernelBuddyListener", lidArg)
+		var arg NapiValue
+		var e error
+		if lidStr != "" {
+			arg, e = a.napi.String(lidStr)
+		} else {
+			arg, e = a.napi.Int32(lidNum)
+		}
+		if e == nil {
+			r, _ := a.napi.CallMethod(svc, "removeKernelBuddyListener", arg)
+			release(arg)
+			release(r)
 		}
 	}()
 
@@ -618,19 +621,93 @@ func (a *notifyAtom) doubtSync(count int) any {
 	defer release(countV)
 	emptyV, _ := a.str("")
 	defer release(emptyV)
-	if rr, err := a.napi.CallMethod(svc, "getDoubtBuddyReq", reqIDV, countV, emptyV); err != nil {
-		return nil
+	clearJSObjectQueue(a.napi)
+	rr, cerr := a.napi.CallMethod(svc, "getDoubtBuddyReq", reqIDV, countV, emptyV)
+	if cerr != nil {
+		release(rr)
+		diagLog(fmt.Sprintf("doubtSync getDoubtBuddyReq err=%v", cerr))
+		return doubtResult{DoubtList: json.RawMessage("[]"), Err: cerr.Error()}
+	}
+	diagLog(fmt.Sprintf("doubtSync getDoubtBuddyReq lid=%q tag=%s", lidStr, objectTag(a.napi, rr)))
+	tryDirect := func(v NapiValue) (doubtResult, bool) {
+		if v == 0 {
+			return doubtResult{}, false
+		}
+		raw, jerr := a.jsonOf(v)
+		if jerr != nil || len(raw) == 0 {
+			return doubtResult{}, false
+		}
+		diagLog(fmt.Sprintf("doubtSync getDoubtBuddyReq return json=%s", truncateRunes(string(raw), 240)))
+		return parseDoubtReply(raw)
+	}
+	// The native getDoubtBuddyReq Promise never settles when the list is empty
+	// (or on this build at all); awaiting it blocks the bridge for the full
+	// timeout. Like the old bridge.js, ignore the Promise and rely on the
+	// onDoubtBuddyReqChange listener with reqId matching.
+	if isPromiseValue(a.napi, rr) {
+		diagLog("doubtSync getDoubtBuddyReq returned Promise; waiting for listener")
+		release(rr)
 	} else {
+		if res, ok := tryDirect(rr); ok {
+			release(rr)
+			return res
+		}
 		release(rr)
 	}
-
-	select {
-	case ev := <-ch:
-		r, _ := a.doubtReply(ev)
-		return r
-	case <-time.After(4 * time.Second):
-		return nil
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		method, args, releaseArgs, ok := popJSObjectEvent(a.napi)
+		if ok {
+			diagLog(fmt.Sprintf("doubtSync event method=%q args=%d", method, len(args)))
+			if method == "onDoubtBuddyReqChange" && len(args) > 0 {
+				raw, jerr := a.jsonOf(args[0])
+				releaseArgs()
+				if jerr != nil || len(raw) == 0 {
+					diagLog(fmt.Sprintf("doubtSync event json err=%v", jerr))
+					continue
+				}
+				var m map[string]json.RawMessage
+				if uerr := json.Unmarshal(raw, &m); uerr != nil {
+					diagLog(fmt.Sprintf("doubtSync event unmarshal err=%v", uerr))
+					continue
+				}
+				rid := strings.Trim(string(m["reqId"]), `"`)
+				dl := m["doubtList"]
+				diagLog(fmt.Sprintf("doubtSync event reqId=%q want=%q doubtLen=%d", rid, reqID, len(dl)))
+				if rid != "" && rid != reqID {
+					continue
+				}
+				if len(dl) == 0 || string(dl) == "null" {
+					dl = json.RawMessage("[]")
+				}
+				return doubtResult{DoubtList: dl}
+			}
+			releaseArgs()
+		}
+		time.Sleep(80 * time.Millisecond)
 	}
+	// An empty friend-request list on this build does not dispatch the listener
+	// callback; a registered listener that stays silent means no requests.
+	diagLog(fmt.Sprintf("doubtSync timeout no event reqId=%s lid=%q -> empty list", reqID, lidStr))
+	return doubtResult{DoubtList: json.RawMessage("[]")}
+}
+
+// parseDoubtReply extracts {doubtList} from a direct getDoubtBuddyReq promise
+// result; ok is false when the payload is not a doubt-list shape.
+func parseDoubtReply(raw []byte) (doubtResult, bool) {
+	var payload struct {
+		DoubtList json.RawMessage `json:"doubtList"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return doubtResult{}, false
+	}
+	if payload.DoubtList == nil {
+		return doubtResult{}, false
+	}
+	if len(payload.DoubtList) == 0 || string(payload.DoubtList) == "null" {
+		payload.DoubtList = json.RawMessage("[]")
+	}
+	return doubtResult{DoubtList: payload.DoubtList}, true
 }
 
 // doubtReply decodes the doubt-friend callback payload into the {doubtList, err}

@@ -3,7 +3,35 @@ package model
 import (
 	"crypto/sha1"
 	"encoding/binary"
+	"sync/atomic"
+	"time"
 )
+
+// msgIDCounter issues unique OneBot message ids for this process. A timestamp
+// alone (even microseconds >> 20) collides when two sends land in the same
+// second, which breaks get_msg and reply resolution. The counter starts at the
+// low 31 bits of the current microsecond clock (so a restart does not restart
+// at 0 and collide with ids handed out moments ago) and increments per call,
+// which is unique within the int32 range (~2^31 sends).
+var msgIDCounter atomic.Int32
+
+func init() {
+	seed := int32(time.Now().UnixNano() / 1000 & 0x7FFFFFFF)
+	if seed == 0 {
+		seed = 1
+	}
+	msgIDCounter.Store(seed)
+}
+
+// NextMessageID returns the next unique OneBot message id for a locally
+// originated message. It never returns 0 (0 is the "no id" sentinel).
+func NextMessageID() int32 {
+	id := msgIDCounter.Add(1)
+	if id == 0 {
+		id = msgIDCounter.Add(1)
+	}
+	return id
+}
 
 const (
 	NSGroup         = "group_message"

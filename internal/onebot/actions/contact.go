@@ -36,7 +36,7 @@ func contactActions(deps Deps) []def {
 			doc: Doc{
 				Name: "get_group_list", Category: "账号",
 				Summary: "群列表",
-				Returns: "[{ group_id, group_name }]",
+				Returns: "[{ group_id, group_name, member_count, max_member_count, group_remark }]",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
@@ -48,7 +48,11 @@ func contactActions(deps Deps) []def {
 				out := make([]map[string]any, 0, len(list))
 				for _, g := range list {
 					out = append(out, map[string]any{
-						"group_id": g.Code, "group_name": g.Name,
+						"group_id":         g.Code,
+						"group_name":       g.Name,
+						"member_count":     g.MemberCount,
+						"max_member_count": g.MaxMemberCount,
+						"group_remark":     g.Remark,
 					})
 				}
 				return model.OK(out)
