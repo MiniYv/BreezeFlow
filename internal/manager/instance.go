@@ -39,10 +39,11 @@ type SourceConfig struct {
 	// AutoInject enables automatic QQ discovery/launch/injection on startup.
 	// False leaves the source dormant for explicit panel actions.
 	AutoInject bool
-	// InjectMode is auto (reuse/attach/spawn), explicit spawn/attach, or
-	// external (Linux LD_PRELOAD bridge).
+	// InjectMode is native (lower-layer MSF packet bridge), auto (reuse/attach/spawn),
+	// explicit spawn/attach, or external (legacy Linux LD_PRELOAD bridge).
 	InjectMode  string
 	SessionAddr string
+	RuntimeDir  string
 	PID         uint32
 }
 
@@ -65,6 +66,16 @@ type WSConfig struct {
 	MaxPayload  int64
 }
 
+type MilkyConfig struct {
+	Enabled     bool
+	Host        string
+	Port        int
+	Prefix      string
+	AccessToken string
+	MaxBody     int64
+	WebhookURLs []string
+}
+
 type QzoneConfig struct {
 	Enabled        bool
 	RequestTimeout time.Duration
@@ -84,6 +95,7 @@ type Config struct {
 	Nickname            string
 	HTTP                HTTPConfig
 	WS                  WSConfig
+	Milky               MilkyConfig
 	MessageFormat       string
 	ReportSelf          bool
 	RouteStatusCommands bool
@@ -108,11 +120,13 @@ type instance struct {
 	st  store.Store
 	eng *onebot.Engine
 	lnk *link
-	// qqlnk is the capture-pipe bridge. For a qq-kind source it is also the send
-	// path, because the message service is reachable over that same pipe.
+	// qqlnk is the legacy N-API capture-pipe bridge.
 	qqlnk *qqLink
-	http  *transport.HTTPServer
-	ws    *transport.WSServer
+	// nativelnk is the lower-layer native MSF packet bridge (QHP1).
+	nativelnk *nativeLink
+	http      *transport.HTTPServer
+	ws        *transport.WSServer
+	milky     *transport.MilkyServer
 	// servers is the adapter collection; http and ws above are the two entries
 	// created from configuration, kept for compatibility.
 	servers []*serverEntry
@@ -154,7 +168,11 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 	// with ErrOffline -- and the UIA sender is only a fallback for installs that
 	// explicitly configure one.
 	var host onebot.Host = lnk
-	if cfg.Source.Kind == "qq" {
+	if isNativeMSFSource(cfg.Source) {
+		nl := newNativeLink(cfg.Source, inst.log)
+		inst.nativelnk = nl
+		host = nl
+	} else if cfg.Source.Kind == "qq" {
 		q := newQQLink(nil, inst.log, inst.cfg.DataDir)
 		inst.qqlnk = q
 		host = q
@@ -181,7 +199,9 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 		sharedCache = inst.qqlnk.cache
 	}
 	inst.eng.SetMediaURL(newMediaURLResolver(sharedCache))
-	if cfg.Qzone.Enabled && inst.qqlnk != nil {
+	if cfg.Qzone.Enabled && inst.nativelnk != nil {
+		inst.eng.SetQzoneProvider(qzone.NewDynamic(&qzoneNativeSource{link: inst.nativelnk, uin: cfg.UIN}, nil, "", cfg.Qzone.CredentialTTL))
+	} else if cfg.Qzone.Enabled && inst.qqlnk != nil {
 		inst.eng.SetQzoneProvider(qzone.NewDynamic(&qzoneQQSource{link: inst.qqlnk, uin: cfg.UIN}, nil, "", cfg.Qzone.CredentialTTL))
 	}
 
@@ -215,13 +235,26 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 			status: "stopped", ws: inst.ws,
 		})
 	}
+	if cfg.Milky.Enabled {
+		inst.milky = transport.NewMilky(transport.MilkyConfig{
+			Host: cfg.Milky.Host, Port: cfg.Milky.Port, Prefix: cfg.Milky.Prefix,
+			AccessToken: cfg.Milky.AccessToken, MaxBody: cfg.Milky.MaxBody,
+			WebhookURLs: cfg.Milky.WebhookURLs,
+		}, inst.eng, inst.log)
+		inst.servers = append(inst.servers, &serverEntry{
+			spec: ui.ServerSpec{
+				ID: "milky", Kind: "milky", Enabled: true,
+				Host: cfg.Milky.Host, Port: cfg.Milky.Port, Path: cfg.Milky.Prefix,
+				Token: cfg.Milky.AccessToken, MaxBody: cfg.Milky.MaxBody, Name: "milky-1.0",
+			},
+			status: "stopped", milky: inst.milky,
+		})
+	}
 	for _, extra := range cfg.Servers {
-		// The two primary slots were built above from onebot.http/onebot.ws and
-		// carry the well-known ids "http" and "ws"; loading them again here would
-		// register a duplicate listener. Every other entry -- including further
-		// http/ws listeners -- is its own adapter and must be loaded, which is
-		// what makes several consumers possible at once.
-		if extra.ID == "http" || extra.ID == "ws" {
+		// The primary slots were built above from onebot.http/onebot.ws/milky and
+		// carry the well-known ids "http", "ws", "milky"; loading them again here would
+		// register a duplicate listener.
+		if extra.ID == "http" || extra.ID == "ws" || extra.ID == "milky" {
 			continue
 		}
 		inst.servers = append(inst.servers, &serverEntry{
@@ -261,6 +294,12 @@ func (i *instance) Start(parent context.Context) error {
 			i.log.Warnf("ws adapter down: %v", err)
 		}
 	}
+	if i.milky != nil {
+		if err := i.milky.Start(); err != nil {
+			i.recordError(err)
+			i.log.Warnf("milky adapter down: %v", err)
+		}
+	}
 	// Keep the primary entries' status in step with their live servers: the
 	// dedicated Start calls above own the lifecycle, the entries only mirror it.
 	i.mu.Lock()
@@ -271,14 +310,17 @@ func (i *instance) Start(parent context.Context) error {
 		} else if entry.ws != nil {
 			s := entry.ws.Status()
 			entry.status, entry.detail = s.Status, s.Detail
+		} else if entry.milky != nil {
+			s := entry.milky.Status()
+			entry.status, entry.detail = s.Status, s.Detail
 		}
 	}
 	i.mu.Unlock()
 	// Extra user adapters from the config start here; AddServer/UpdateServer
-	// handle their own start for runtime changes. Primary http/ws entries carry
+	// handle their own start for runtime changes. Primary http/ws/milky entries carry
 	// their live server in the entry itself and are started above — skip them.
 	for _, entry := range i.servers {
-		if entry.spec.Enabled && entry.status == "stopped" && entry.http == nil && entry.ws == nil && entry.wsClient == nil {
+		if entry.spec.Enabled && entry.status == "stopped" && entry.http == nil && entry.ws == nil && entry.milky == nil && entry.wsClient == nil {
 			if err := startServer(i, entry); err != nil {
 				i.recordError(err)
 				i.log.Warnf("adapter %s down: %v", entry.spec.ID, err)
@@ -293,6 +335,26 @@ func (i *instance) Start(parent context.Context) error {
 
 	// autoInject=false keeps the control plane available without touching QQ.
 	// The panel inject action temporarily enables the capture path for this run.
+	if isNativeMSFSource(i.cfg.Source) {
+		ctx, cancel := context.WithCancel(context.Background())
+		i.mu.Lock()
+		i.cancel = cancel
+		i.runtimeCtx = ctx
+		i.mu.Unlock()
+		if i.cfg.Source.AutoInject {
+			if err := i.startQQCapture(ctx); err != nil {
+				return err
+			}
+		} else {
+			i.log.Infof("instance started source=qq-native autoInject=false; capture dormant")
+		}
+		i.wg.Add(1)
+		go func() {
+			defer i.wg.Done()
+			i.healthLoop(ctx)
+		}()
+		return nil
+	}
 	if i.cfg.Source.Kind == "qq" && !i.cfg.Source.AutoInject && i.cfg.Source.InjectMode != "external" {
 		i.mu.Lock()
 		ctx, cancel := context.WithCancel(context.Background())
@@ -360,6 +422,55 @@ func (i *instance) startQQCapture(ctx context.Context) error {
 	}
 	if i.runtimeCtx != nil {
 		ctx = i.runtimeCtx
+	}
+	if i.nativelnk != nil {
+		nl := i.nativelnk
+		nl.cfg = i.cfg.Source
+		nl.SetSelfIdentity(i.cfg.UIN, i.cfg.Nickname)
+		nl.SetIdentitySink(func(uin int64, nick string) {
+			if uin <= 0 {
+				return
+			}
+			if nick == "" {
+				if cur, curNick := i.eng.Identity(); cur == uin {
+					nick = curNick
+				}
+			}
+			if cur, curNick := i.eng.Identity(); cur == uin && curNick == nick {
+				return
+			}
+			i.eng.SetLogin(uin, nick)
+			if err := persistAccountAt(i.cfg.ConfigPath, i.cfg.ID, uin, nick); err != nil && i.log != nil {
+				i.log.Warnf("persist identity: %v", err)
+			}
+			if i.log != nil {
+				i.log.Infof("native MSF identity uin=%d nick=%q", uin, nick)
+			}
+		})
+		captureCtx, cancel := context.WithCancel(ctx)
+		i.captureCancel = cancel
+		i.mu.Unlock()
+
+		i.captureWG.Add(1)
+		go func() {
+			defer i.captureWG.Done()
+			defer func() {
+				i.mu.Lock()
+				i.captureCancel = nil
+				i.cfg.Source.PID = 0
+				i.mu.Unlock()
+				i.eng.SetOnline(false)
+			}()
+			i.eng.SetOnline(true)
+			emit := func(ev model.Event) {
+				i.eng.Event(ev)
+			}
+			if rerr := nl.Run(captureCtx, emit); rerr != nil && captureCtx.Err() == nil {
+				i.recordError(rerr)
+				i.log.Warnf("native MSF bridge stopped: %v", rerr)
+			}
+		}()
+		return nil
 	}
 	if i.ep == nil {
 		ep, err := openEndpoint(i.cfg.Source, i.log)
@@ -493,6 +604,9 @@ func (i *instance) Stop(ctx context.Context) error {
 	if i.ws != nil {
 		_ = i.ws.Stop(ctx)
 	}
+	if i.milky != nil {
+		_ = i.milky.Stop(ctx)
+	}
 	if i.ep != nil {
 		_ = i.ep.Close()
 	}
@@ -572,7 +686,7 @@ func (i *instance) healthLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if i.cfg.Source.Kind != "qq" && !i.lnk.healthyNow() && i.eng.Status().Online {
+			if i.cfg.Source.Kind != "qq" && !isNativeMSFSource(i.cfg.Source) && !i.lnk.healthyNow() && i.eng.Status().Online {
 				i.log.Warnf("session unhealthy, marking offline")
 				i.eng.SetOnline(false)
 			}
@@ -636,6 +750,9 @@ func (i *instance) view() ui.InstanceView {
 	}
 	if i.ws != nil {
 		addStatus(i.ws.Status())
+	}
+	if i.milky != nil {
+		addStatus(i.milky.Status())
 	}
 	i.mu.RLock()
 	for _, entry := range i.servers {

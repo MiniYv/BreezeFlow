@@ -48,7 +48,10 @@ type SourceConfig struct {
 	InjectMode string `json:"injectMode,omitempty"`
 	// SessionAddr is the TCP listener an external injector (Linux LD_PRELOAD
 	// bridge) connects to; used with injectMode "external".
-	SessionAddr  string `json:"sessionAddr,omitempty"`
+	SessionAddr string `json:"sessionAddr,omitempty"`
+	// RuntimeDir overrides the Unix socket directory used by the native MSF
+	// hook on Linux (default: target process XDG_RUNTIME_DIR or /tmp/snowluma-<uid>).
+	RuntimeDir   string `json:"runtimeDir,omitempty"`
 	UISendScript string `json:"uiSendScript,omitempty"`
 }
 
@@ -119,6 +122,18 @@ type OneBotConfig struct {
 	RouteStatusCommands bool           `json:"routeStatusCommands"`
 }
 
+// MilkyConfig configures the Milky 1.0 protocol server (HTTP API, WebSocket/SSE
+// event stream, and optional Webhook push) for one instance.
+type MilkyConfig struct {
+	Enabled     bool     `json:"enabled"`
+	Host        string   `json:"host"`
+	Port        int      `json:"port"`
+	Prefix      string   `json:"prefix,omitempty"`
+	AccessToken string   `json:"accessToken,omitempty"`
+	MaxBody     int64    `json:"maxBodyBytes,omitempty"`
+	WebhookURLs []string `json:"webhookUrls,omitempty"`
+}
+
 type InstanceConfig struct {
 	ID       string         `json:"id"`
 	Enabled  bool           `json:"enabled"`
@@ -129,6 +144,7 @@ type InstanceConfig struct {
 		Path string `json:"path"`
 	} `json:"store"`
 	OneBot OneBotConfig `json:"onebot"`
+	Milky  MilkyConfig  `json:"milky"`
 }
 
 type FileConfig struct {
@@ -186,6 +202,7 @@ func defaultInstance() InstanceConfig {
 	// is the operator's decision, so both start disabled and are added by hand.
 	inst.OneBot.HTTP = OneBotHTTP{Enabled: false, Host: "127.0.0.1", Port: 3000, Path: "/", MaxBody: 4 << 20}
 	inst.OneBot.WS = OneBotWS{Enabled: false, Host: "127.0.0.1", Port: 3001, Path: "/", Role: "Universal"}
+	inst.Milky = MilkyConfig{Enabled: false, Host: "127.0.0.1", Port: 3002, MaxBody: 16 << 20}
 	inst.OneBot.MessageFormat = "array"
 	inst.OneBot.CommandTimeoutMs = 90000
 	return inst
@@ -244,6 +261,15 @@ func normalizeInstance(inst *InstanceConfig, index int) {
 	}
 	if inst.OneBot.CommandTimeoutMs == 0 {
 		inst.OneBot.CommandTimeoutMs = 90000
+	}
+	if inst.Milky.Host == "" {
+		inst.Milky.Host = "127.0.0.1"
+	}
+	if inst.Milky.Port == 0 && inst.Milky.Enabled {
+		inst.Milky.Port = 3002
+	}
+	if inst.Milky.MaxBody == 0 {
+		inst.Milky.MaxBody = 16 << 20
 	}
 }
 
@@ -331,7 +357,7 @@ func (c *FileConfig) Validate() error {
 		for _, p := range []struct {
 			port int
 			name string
-		}{{inst.OneBot.HTTP.Port, "http"}, {inst.OneBot.WS.Port, "ws"}} {
+		}{{inst.OneBot.HTTP.Port, "http"}, {inst.OneBot.WS.Port, "ws"}, {inst.Milky.Port, "milky"}} {
 			if p.port == 0 {
 				continue
 			}
@@ -412,6 +438,11 @@ func applyEnv(c *FileConfig) {
 		if v := os.Getenv("OBRT_WS_PORT"); v != "" {
 			if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 65535 {
 				c.Instances[0].OneBot.WS.Port = n
+			}
+		}
+		if v := os.Getenv("OBRT_MILKY_PORT"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 65535 {
+				c.Instances[0].Milky.Port = n
 			}
 		}
 	}

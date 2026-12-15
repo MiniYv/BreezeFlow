@@ -2,7 +2,7 @@
 <img src="assets/duo_cut.png" alt="BreezeFlow character artwork" width="360" />
 <h1>BreezeFlow</h1>
 
-[![版本](https://img.shields.io/badge/版本-0.3.25-2563eb.svg)](VERSION) [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/) [![平台](https://img.shields.io/badge/平台-Windows%20x64%20%7C%20Linux%20amd64%20%7C%20Linux%20arm64-16a34a.svg)](#平台状态) [![OneBot](https://img.shields.io/badge/OneBot-v11-0ea5e9.svg)](docs/contract/onebot-api.md) [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial%201.0.0-f59e0b.svg)](LICENSE)
+[![版本](https://img.shields.io/badge/版本-0.3.25-2563eb.svg)](VERSION) [![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](https://go.dev/) [![平台](https://img.shields.io/badge/平台-Windows%20x64%20%7C%20Linux%20amd64%20%7C%20Linux%20arm64-16a34a.svg)](#平台状态) [![OneBot](https://img.shields.io/badge/OneBot-v11-0ea5e9.svg)](docs/contract/onebot-api.md) [![Milky](https://img.shields.io/badge/Milky-1.0-8b5cf6.svg)](docs/contract/milky-api.md) [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial%201.0.0-f59e0b.svg)](LICENSE)
 
 QQ NT 协议端运行时
 
@@ -10,21 +10,23 @@ QQ NT 协议端运行时
 
 ## 项目简介
 
-BreezeFlow 使用 QQ NT 客户端提供的本地能力收发消息和调用功能，再通过 OneBot v11 对外提供 HTTP、WebSocket 和管理面板接口。它还可以把当前注册的 OneBot 动作动态暴露为 MCP 工具，接入 DSH、Claude Desktop、Cursor 等 MCP 客户端。BreezeFlow 不实现 QQ 网络协议；Go daemon 负责 BreezeFlow 的业务处理，包括事件归一化、OneBot 动作分发以及运行数据和索引的持久化，native bridge 与进程内 JS bridge 负责连接 QQ 客户端和 Go daemon。
+BreezeFlow 接入 QQ NT 客户端的本地能力，对外同时提供 **OneBot v11** 与 **Milky 1.0**（HTTP、WebSocket、SSE、Webhook）以及 WebUI 管理面板和 MCP 工具接口。Go daemon 负责原生协议编解码、事件归一化、动作分发与数据持久化。
+
+当前版本新增了**底层原生 MSF 封包桥接通路（`injectMode: "native"`）**：不再依赖上层 N-API / `bridge.js` 脚本注入、Windows `winmm.dll` 代理侧载或 Linux `gdb` 延迟注入，直接通过 QHP1 双通道二进制管道（Windows 命名管道带属主 SID 校验 / Linux `LD_PRELOAD` + Unix Domain Socket）在 Go 层完成原生 SSO/OIDB 封包收发；原有的上层 N-API 通路仍作为兼容回退保留。
 
 ```text
 QQ NT 客户端
-  └─ 平台 native bridge（C）→ JS bridge → 本地事件/RPC 通道
+  └─ 底层原生 MSF 桥接（QHP1 双通道命名管道 / Unix Socket，无需上层 N-API JS 注入）
                                       │
-obrtd（Go）→ 事件归一化、动作、OneBot v11、HTTP、WebSocket、WebUI
+obrtd（Go）→ 原生 Protobuf/OIDB 编解码、事件归一化、OneBot v11、Milky 1.0、WebUI、MCP
 ```
 
 ## 技术栈
 
-- Go 1.26：daemon、业务层、事件归一化和 OneBot 适配
-- C native bridge：Windows/Linux 的预编译运行组件随发布包提供
-- Node/V8/N-API：QQ 进程内 JS bridge
+- Go 1.26：daemon、原生 QQ NT Protobuf/OIDB 编解码、事件归一化、OneBot v11 与 Milky 1.0 适配
+- 预编译原生桥接组件：Windows/Linux 的预编译运行组件随发布包提供（不公开原生组件内部构建细节）
 - OneBot v11：HTTP 与 WebSocket API、事件和动作
+- Milky 1.0：HTTP `/api/{endpoint}`、WebSocket `/event`、SSE `GET /event` 与 Webhook 推送
 - React/Vite：内嵌管理 WebUI
 - bbolt：运行数据、身份和消息索引
 - Xvfb、x11vnc、noVNC：无头 Linux 图形环境
@@ -67,6 +69,7 @@ ARM64 的部署包和 daemon 支持不等于 Android PRoot 下 QQ 注入支持�
 - WebUI：`http://127.0.0.1:9420`（示例配置启用时）
 - OneBot HTTP：`http://127.0.0.1:3000`（示例配置启用时）
 - OneBot WebSocket：`ws://127.0.0.1:3001`（示例配置启用时）
+- Milky 1.0：`http://127.0.0.1:3002/api/{endpoint}` · `ws://127.0.0.1:3002/event` · SSE `GET /event`（示例配置启用时）
 
 普通用户使用对应平台的 release 包和上述运行入口。构建/发布脚本不代表所有 native 组合已经完成运行验证。
 
@@ -96,6 +99,7 @@ QQ 空间能力已在 Linux amd64 上通过 OneBot API 实测：资料读取、�
 
 - [OneBot 动作](docs/contract/onebot-api.md)
 - [OneBot 事件](docs/contract/onebot-events.md)
+- [Milky 1.0 协议](docs/contract/milky-api.md)
 - [配置](docs/配置指南.md)
 - [WebUI](docs/contract/webui.md)
 - [MCP](docs/mcp.md)

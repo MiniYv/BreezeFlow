@@ -10,7 +10,7 @@ import { useLocale } from "@/i18n";
 import { usePolling } from "@/hooks/usePolling";
 import type { InstanceView, ServerSpec, ServerView } from "@/api/types";
 
-const KINDS = ["http", "ws-server", "ws-client", "http-client"] as const;
+const KINDS = ["http", "ws-server", "milky", "ws-client", "http-client"] as const;
 type Kind = (typeof KINDS)[number];
 
 const blank = (): ServerSpec => ({

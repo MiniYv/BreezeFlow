@@ -67,11 +67,28 @@ func (m *Manager) hooked(pid uint32) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, inst := range m.insts {
+		if inst.nativelnk != nil && inst.nativelnk.HookedPID() == pid {
+			return true
+		}
 		if inst.qqlnk != nil && inst.qqlnk.HookedPID() == pid {
 			return true
 		}
 	}
 	return false
+}
+
+func (i *instance) hookedPID() uint32 {
+	if i.nativelnk != nil {
+		return i.nativelnk.HookedPID()
+	}
+	if i.qqlnk != nil {
+		return i.qqlnk.HookedPID()
+	}
+	return 0
+}
+
+func isQQInstance(inst *instance) bool {
+	return inst.cfg.Source.Kind == "qq" || isNativeMSFSource(inst.cfg.Source)
 }
 
 // Inject starts the runtime for the named client, launching QQ when allowed.
@@ -82,7 +99,7 @@ func (m *Manager) Inject(req ui.InjectRequest) (ui.InjectResult, error) {
 	m.mu.RLock()
 	var target *instance
 	for _, inst := range m.insts {
-		if inst.cfg.Source.Kind == "qq" {
+		if isQQInstance(inst) {
 			target = inst
 			break
 		}
@@ -107,7 +124,7 @@ func (m *Manager) Inject(req ui.InjectRequest) (ui.InjectResult, error) {
 		if !found {
 			return ui.InjectResult{}, fmt.Errorf("selected QQ pid %d is not running", req.PID)
 		}
-		if target.qqlnk != nil && target.qqlnk.HookedPID() != 0 && target.qqlnk.HookedPID() != req.PID {
+		if curPID := target.hookedPID(); curPID != 0 && curPID != req.PID {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			if err := target.StopQQCapture(ctx); err != nil {
 				cancel()
@@ -125,7 +142,7 @@ func (m *Manager) Inject(req ui.InjectRequest) (ui.InjectResult, error) {
 			return ui.InjectResult{}, err
 		}
 	}
-	if target.cfg.Source.Kind == "qq" {
+	if isQQInstance(target) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		if err := target.startQQCapture(ctx); err != nil {
@@ -136,12 +153,12 @@ func (m *Manager) Inject(req ui.InjectRequest) (ui.InjectResult, error) {
 	// The bridge connects asynchronously: Start returns once the runtime is up, not
 	// once the module has dialled in. Waiting here is what makes inject work on the
 	// first press after a detach, instead of requiring a restart.
-	pid := target.qqlnk.HookedPID()
+	pid := target.hookedPID()
 	if pid == 0 {
 		deadline := time.Now().Add(20 * time.Second)
 		for pid == 0 && time.Now().Before(deadline) {
 			time.Sleep(500 * time.Millisecond)
-			pid = target.qqlnk.HookedPID()
+			pid = target.hookedPID()
 		}
 	}
 	if pid == 0 {
@@ -164,7 +181,7 @@ func (m *Manager) Detach() error {
 	m.mu.RLock()
 	var target *instance
 	for _, inst := range m.insts {
-		if inst.cfg.Source.Kind == "qq" {
+		if isQQInstance(inst) {
 			target = inst
 			break
 		}
@@ -175,7 +192,7 @@ func (m *Manager) Detach() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if target.cfg.Source.Kind == "qq" {
+	if isQQInstance(target) {
 		return target.StopQQCapture(ctx)
 	}
 	return target.Stop(ctx)

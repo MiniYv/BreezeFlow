@@ -55,6 +55,13 @@ $dll = Join-Path $root "native\prebuilt\windows-amd64\winmm.dll"
 if (-not (Test-Path $dll -PathType Leaf)) { throw "missing Windows x64 bridge: $dll" }
 Copy-Item $dll (Join-Path $out "bin\winmm.dll") -Force
 Write-Host "  bin\winmm.dll from native\prebuilt\windows-amd64"
+$msfDll = Join-Path $root "native\prebuilt\windows-amd64\qqhook-win32-x64.dll"
+$resDll = Join-Path $root "native\prebuilt\windows-amd64\resident-next.dll"
+if ((Test-Path $msfDll -PathType Leaf) -and (Test-Path $resDll -PathType Leaf)) {
+    Copy-Item $msfDll (Join-Path $out "bin\qqhook-win32-x64.dll") -Force
+    Copy-Item $resDll (Join-Path $out "bin\resident-next.dll") -Force
+    Write-Host "  bin\qqhook-win32-x64.dll + resident-next.dll from native\prebuilt\windows-amd64"
+}
 Copy-Item (Join-Path $root "start.bat") (Join-Path $out "start.bat")
 
 # Media conversion and video probing require both tools. Fail the package if either
@@ -109,9 +116,9 @@ $cfg = @'
       "source": {
         "kind": "qq",
         "autoInject": false,
-        "injectMode": "auto",
+        "injectMode": "native",
         "processName": "QQ.exe",
-        "dllPath": "bin\\winmm.dll",
+        "dllPath": "bin\\qqhook-win32-x64.dll",
         "pipeName": "breezeflow24",
         "maxFrameBytes": 1048576
       },
@@ -133,6 +140,14 @@ $cfg = @'
           "role": "Universal"
         },
         "servers": []
+      },
+      "milky": {
+        "enabled": true,
+        "host": "127.0.0.1",
+        "port": 3002,
+        "prefix": "",
+        "accessToken": "",
+        "webhookUrls": []
       }
     }
   ]

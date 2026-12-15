@@ -23,6 +23,7 @@ type serverEntry struct {
 	detail   string
 	http     *transport.HTTPServer
 	ws       *transport.WSServer
+	milky    *transport.MilkyServer
 	wsClient *transport.WSClient
 }
 
@@ -235,6 +236,24 @@ func startServer(inst *instance, entry *serverEntry) error {
 		entry.ws = srv
 		entry.status = "ok"
 		entry.detail = "listening " + srv.Addr()
+	case "milky":
+		var webhooks []string
+		if entry.spec.Report && entry.spec.ReportURL != "" {
+			webhooks = append(webhooks, entry.spec.ReportURL)
+		}
+		srv := transport.NewMilky(transport.MilkyConfig{
+			Host: entry.spec.Host, Port: entry.spec.Port, Prefix: entry.spec.Path,
+			AccessToken: entry.spec.Token, MaxBody: entry.spec.MaxBody,
+			WebhookURLs: webhooks,
+		}, inst.eng, inst.log)
+		if err := srv.Start(); err != nil {
+			entry.status = "down"
+			entry.detail = err.Error()
+			return err
+		}
+		entry.milky = srv
+		entry.status = "ok"
+		entry.detail = "listening " + srv.Addr()
 	case "ws-client":
 		cl := transport.NewWSClient(transport.WSClientConfig{
 			Target: entry.spec.Target, AccessToken: entry.spec.Token,
@@ -271,6 +290,10 @@ func stopServer(inst *instance, entry *serverEntry) {
 	if entry.ws != nil {
 		_ = entry.ws.Stop(ctx)
 		entry.ws = nil
+	}
+	if entry.milky != nil {
+		_ = entry.milky.Stop(ctx)
+		entry.milky = nil
 	}
 	if entry.wsClient != nil {
 		_ = entry.wsClient.Stop(ctx)

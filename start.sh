@@ -1,16 +1,12 @@
 #!/bin/bash
 # The single entry point. One command brings the whole runtime up:
 #
-#   ./start.sh                 normal run; starts the client stack when needed
-#   ./start.sh -qr              publish the login page (closes itself after login)
-#   ./start.sh -uin 12345       bind an account
-#   ./start.sh -logs            follow the running daemon's log (starts nothing)
+#   ./start.sh                 normal run; prefers lower-layer native MSF hook (LD_PRELOAD)
+#   ./start.sh -qr             publish the login page (legacy N-API mode only)
+#   ./start.sh -uin 12345      bind an account
+#   ./start.sh -logs           follow the running daemon's log (starts nothing)
 #
-# Why it is not a thin wrapper around the binary: on a headless Linux box the
-# client must be started, given a virtual display, allowed to render, and only
-# then injected. Doing that by hand is where every earlier failure came from.
-# On a desktop Linux the display step is skipped; on Windows this script is not
-# used at all.
+# Set BF_LEGACY_NAPI=1 to force the legacy upper-layer N-API / gdb path.
 set -u
 cd "$(dirname "$0")" || exit 1
 ROOT="$PWD"
@@ -42,8 +38,6 @@ for arg in "$@"; do
   PASS="$PASS $arg"
 done
 
-# -logs is a read-only convenience: it attaches to the daemon that is already
-# running and must not start, stop or reconfigure anything.
 if [ -n "$LOGS_FLAG" ]; then
   LOGFILE="$PWD/data/obrtd.log"
   if [ ! -f "$LOGFILE" ]; then
@@ -61,10 +55,16 @@ if [ -n "$LOGS_FLAG" ]; then
 fi
 
 QQ_BIN="${QQ_BIN:-/opt/QQ/qq}"
-SO="$ROOT/bin/breeze.so"
-[ -f "$SO" ] || SO="$ROOT/breeze.so"
 PROFILE="${BF_PROFILE:-$ROOT/.runtime}"
-RPCDIR="$PROFILE/rpc"
+NATIVE_HOOK=""
+for cand in "$ROOT/bin/qqhook-linux-x64.so" "$ROOT/native/prebuilt/linux-amd64/qqhook-linux-x64.so"; do
+  if [ -f "$cand" ] && [ -f "$(dirname "$cand")/resident-next.so" ]; then
+    NATIVE_HOOK="$cand"
+    break
+  fi
+done
+LEGACY_SO="$ROOT/bin/breeze.so"
+[ -f "$LEGACY_SO" ] || LEGACY_SO="$ROOT/breeze.so"
 
 kill_daemon() {
   local pid args
@@ -86,7 +86,6 @@ client_running() {
   pgrep -f "^$QQ_BIN" >/dev/null 2>&1
 }
 
-# A display that answers is a real desktop; no virtual screen is needed there.
 desktop_ready() {
   [ -n "${DISPLAY:-}" ] || return 1
   command -v xdpyinfo >/dev/null 2>&1 || return 1
@@ -101,12 +100,87 @@ ensure_display() {
   echo "  display: no usable desktop, starting Xvfb :99"
   mkdir -p "$PROFILE"
   pgrep -x Xvfb >/dev/null || {
-    setsid --fork Xvfb :99 -screen 0 1280x900x24 >"$PROFILE/xvfb.log" 2>&1 </dev/null
+    setsid --fork Xvfb :99 -screen 0 1280x900x24 -nolisten tcp >"$PROFILE/xvfb.log" 2>&1 </dev/null
     sleep 2
   }
   export DISPLAY=:99
 }
 
+find_live_mojo_sock() {
+  local dir
+  for dir in "${SNOWLUMA_HOOK_RUNTIME_DIR:-}" "${XDG_RUNTIME_DIR:-}" "/tmp/snowluma-$(id -u)"; do
+    [ -n "$dir" ] && [ -d "$dir" ] || continue
+    for s in "$dir"/mojo.*.control.sock; do
+      [ -S "$s" ] && { echo "$s"; return 0; }
+    done
+  done
+  return 1
+}
+
+# ---- main --------------------------------------------------------------
+echo "============================================"
+echo " BreezeFlow - protocol interop runtime"
+echo "============================================"
+
+if [ "${BF_LEGACY_NAPI:-0}" != "1" ] && [ -n "$NATIVE_HOOK" ]; then
+  echo "  bridge: lower-layer native MSF hook (LD_PRELOAD, no gdb / no N-API JS)"
+  case "$NATIVE_HOOK" in
+    *" "*|*":"*)
+      echo "error: install directory must not contain spaces or colons for LD_PRELOAD: $NATIVE_HOOK" >&2
+      exit 1
+      ;;
+  esac
+
+  RUNTIME_DIR="${SNOWLUMA_HOOK_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp/snowluma-$(id -u)}}"
+  mkdir -p "$RUNTIME_DIR" "$PROFILE"
+  chmod 700 "$RUNTIME_DIR"
+  export SNOWLUMA_HOOK_RUNTIME_DIR="$RUNTIME_DIR"
+
+  if find_live_mojo_sock >/dev/null 2>&1; then
+    echo "  client: reusing live native MSF hook socket"
+    kill_daemon; sleep 1
+    start_daemon
+  elif [ ! -x "$QQ_BIN" ]; then
+    echo "  client: no client at $QQ_BIN, running the protocol side only"
+    kill_daemon; sleep 1
+    start_daemon
+  else
+    echo "[1/3] preparing display"
+    ensure_display
+    kill_daemon; sleep 1
+
+    echo "[2/3] launching QQ with LD_PRELOAD native MSF hook"
+    if ! client_running; then
+      LD_PRELOAD="$NATIVE_HOOK${LD_PRELOAD:+:$LD_PRELOAD}" \
+        SNOWLUMA_HOOK_RUNTIME_DIR="$RUNTIME_DIR" \
+        setsid --fork "$QQ_BIN" --no-sandbox --disable-gpu --disable-dev-shm-usage \
+        >"$PROFILE/qq.log" 2>&1 </dev/null
+    fi
+
+    echo "[3/3] starting BreezeFlow daemon"
+    start_daemon
+  fi
+
+  echo
+  for _ in $(seq 1 30); do
+    sleep 1
+    if sock=$(find_live_mojo_sock); then
+      echo "READY (native MSF socket: $sock)"
+      echo "  WebUI       http://127.0.0.1:9420"
+      echo "  OneBot HTTP http://127.0.0.1:3000"
+      echo "  OneBot WS   ws://127.0.0.1:3001"
+      echo "  Milky 1.0   http://127.0.0.1:3002/api/*  |  ws://127.0.0.1:3002/event"
+      exit 0
+    fi
+  done
+  echo "WARN: daemon started; waiting for QQ login / native MSF socket in $RUNTIME_DIR"
+  echo "  WebUI       http://127.0.0.1:9420"
+  echo "  Logs        ./start.sh -logs"
+  exit 0
+fi
+
+# ---- legacy upper-layer N-API / gdb path -------------------------------
+RPCDIR="$PROFILE/rpc"
 wait_render() {
   for _ in $(seq 1 30); do
     sleep 2
@@ -124,15 +198,13 @@ wait_render() {
 }
 
 inject_bridge() {
-  [ -f "$SO" ] || { echo "  skip inject: $SO missing" >&2; return 1; }
+  [ -f "$LEGACY_SO" ] || { echo "  skip inject: $LEGACY_SO missing" >&2; return 1; }
   command -v gdb >/dev/null 2>&1 || { echo "  skip inject: gdb missing" >&2; return 1; }
   QPID=$(pgrep -f "^$QQ_BIN" | head -1)
   [ -n "${QPID:-}" ] || { echo "  skip inject: client pid unknown" >&2; return 1; }
-  # dlopen after the client has rendered: loading earlier leaves the realm without
-  # a napi environment, and loading via LD_PRELOAD blanks the window outright.
   timeout 90 gdb -p "$QPID" -batch \
     -ex "set confirm off" \
-    -ex "call (void*)dlopen(\"$SO\", 258)" \
+    -ex "call (void*)dlopen(\"$LEGACY_SO\", 258)" \
     -ex "detach" -ex quit >"$PROFILE/gdb.log" 2>&1
   if grep -q detached "$PROFILE/gdb.log"; then
     echo "  injected into pid $QPID"
@@ -142,56 +214,46 @@ inject_bridge() {
   return 1
 }
 
-# ---- main --------------------------------------------------------------
-echo "============================================"
-echo " BreezeFlow - protocol interop runtime"
-echo "============================================"
-
 if client_running; then
   echo "  client: already running, reusing it"
   kill_daemon; sleep 2
   start_daemon
+elif [ ! -x "$QQ_BIN" ]; then
+  echo "  client: no client at $QQ_BIN, running the protocol side only"
+  kill_daemon; sleep 2
+  start_daemon
 else
-  if [ ! -x "$QQ_BIN" ]; then
-    echo "  client: no client at $QQ_BIN, running the protocol side only"
-    kill_daemon; sleep 2
-    start_daemon
-  else
-    echo "[1/4] stopping leftovers"
-    pkill -x qq 2>/dev/null
-    kill_daemon
-    sleep 3
+  echo "[1/4] stopping leftovers"
+  pkill -x qq 2>/dev/null
+  kill_daemon
+  sleep 3
 
-    echo "[2/4] display"
-    ensure_display
-    export HOME="$PROFILE"
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export BF_LOG="$PROFILE/breeze.log"
-    export BF_SESSION_ADDR=127.0.0.1:6700
-    export BF_RPC_DIR="$RPCDIR"
-    unset LD_PRELOAD
-    mkdir -p "$RPCDIR"
+  echo "[2/4] display"
+  ensure_display
+  export HOME="$PROFILE"
+  export LIBGL_ALWAYS_SOFTWARE=1
+  export BF_LOG="$PROFILE/breeze.log"
+  export BF_SESSION_ADDR=127.0.0.1:6700
+  export BF_RPC_DIR="$RPCDIR"
+  unset LD_PRELOAD
+  mkdir -p "$RPCDIR"
 
-    echo "[3/4] client + daemon"
-    start_daemon
-    sleep 10
-    setsid --fork "$QQ_BIN" --no-sandbox --disable-gpu --in-process-gpu \
-      --disable-gpu-compositing --disable-dev-shm-usage \
-      --user-data-dir="$PROFILE/.config/QQ" >"$PROFILE/qq.log" 2>&1 </dev/null
-    wait_render || exit 1
-    inject_bridge || exit 1
+  echo "[3/4] client + daemon"
+  start_daemon
+  sleep 10
+  setsid --fork "$QQ_BIN" --no-sandbox --disable-gpu --in-process-gpu \
+    --disable-gpu-compositing --disable-dev-shm-usage \
+    --user-data-dir="$PROFILE/.config/QQ" >"$PROFILE/qq.log" 2>&1 </dev/null
+  wait_render || exit 1
+  inject_bridge || exit 1
 
-    echo "[4/4] reconnecting the daemon to the injected session"
-    # A session opened inside the dlopen constructor is unusable: the first write
-    # dies with EPIPE. Reconnecting from the running client works.
-    kill_daemon; sleep 3
-    start_daemon
-  fi
+  echo "[4/4] reconnecting the daemon to the injected session"
+  kill_daemon; sleep 3
+  start_daemon
 fi
 
-# ---- report ------------------------------------------------------------
 echo
-for i in $(seq 1 40); do
+for _ in $(seq 1 40); do
   sleep 2
   if curl -s -m 3 -X POST http://127.0.0.1:30011/call \
       -H 'content-type: application/json' -d '{"name":"status","args":[]}' | grep -q hasSession; then

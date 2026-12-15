@@ -32,9 +32,9 @@
       "source": {
         "kind": "qq",
         "autoInject": false,
-        "injectMode": "auto",
+        "injectMode": "native",
         "processName": "QQ.exe",
-        "dllPath": "bin\\winmm.dll",
+        "dllPath": "bin\\qqhook-win32-x64.dll",
         "pipeName": "breezeflow24",
         "maxFrameBytes": 1048576
       },
@@ -56,6 +56,14 @@
           "role": "Universal"
         },
         "servers": []
+      },
+      "milky": {
+        "enabled": true,
+        "host": "127.0.0.1",
+        "port": 3002,
+        "prefix": "",
+        "accessToken": "",
+        "webhookUrls": []
       }
     }
   ]

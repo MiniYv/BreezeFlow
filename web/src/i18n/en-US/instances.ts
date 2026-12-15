@@ -26,6 +26,7 @@ export default {
     kinds: {
       http: "HTTP server",
       "ws-server": "WebSocket server",
+      milky: "Milky 1.0 server (HTTP / WS / SSE)",
       "ws-client": "WebSocket client",
       "http-client": "HTTP report client",
     },

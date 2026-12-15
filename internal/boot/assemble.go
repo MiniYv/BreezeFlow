@@ -111,7 +111,7 @@ func Assemble(opts Options) (*App, error) {
 	// it, so stamp it onto the loaded config here rather than after startup.
 	if opts.UIN > 0 {
 		for i := range cfg.Instances {
-			if cfg.Instances[i].Source.Kind == "qq" {
+			if cfg.Instances[i].Source.Kind == "qq" || cfg.Instances[i].Source.Kind == "qq-native" {
 				cfg.Instances[i].Identity.UIN = opts.UIN
 			}
 		}
@@ -196,7 +196,8 @@ func (a *App) Start(ctx context.Context) error {
 				Kind: inst.Source.Kind, Addr: inst.Source.Addr, MaxFrameBytes: inst.Source.MaxFrameBytes,
 				ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
 				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
-				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
+				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode,
+				SessionAddr: inst.Source.SessionAddr, RuntimeDir: inst.Source.RuntimeDir,
 			},
 			UIN:      inst.Identity.UIN,
 			QRPage:   a.QRPage,
@@ -218,6 +219,11 @@ func (a *App) Start(ctx context.Context) error {
 				Port: inst.OneBot.WS.Port, Path: inst.OneBot.WS.Path,
 				AccessToken: inst.OneBot.WS.AccessToken, Role: inst.OneBot.WS.Role,
 				MaxPayload: inst.OneBot.WS.MaxPayload,
+			},
+			Milky: manager.MilkyConfig{
+				Enabled: inst.Milky.Enabled, Host: inst.Milky.Host, Port: inst.Milky.Port,
+				Prefix: inst.Milky.Prefix, AccessToken: inst.Milky.AccessToken,
+				MaxBody: inst.Milky.MaxBody, WebhookURLs: inst.Milky.WebhookURLs,
 			},
 			Servers:             serversFromBoot(inst.OneBot.Servers),
 			MessageFormat:       inst.OneBot.MessageFormat,

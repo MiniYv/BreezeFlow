@@ -84,6 +84,11 @@ if [ "$OS" = "linux" ]; then
   esac
   cp "$bridge" "$OUT/bin/breeze.so"
   echo "  native bridge ok: $bridge_info"
+  if [ -f "$ROOT/native/prebuilt/linux-$ARCH/qqhook-linux-x64.so" ] && [ -f "$ROOT/native/prebuilt/linux-$ARCH/resident-next.so" ]; then
+    cp "$ROOT/native/prebuilt/linux-$ARCH/qqhook-linux-x64.so" "$OUT/bin/qqhook-linux-x64.so"
+    cp "$ROOT/native/prebuilt/linux-$ARCH/resident-next.so" "$OUT/bin/resident-next.so"
+    echo "  native MSF hook ok: qqhook-linux-x64.so + resident-next.so"
+  fi
 elif [ -f "$ROOT/bin/breeze.so" ]; then
   cp "$ROOT/bin/breeze.so" "$OUT/bin/breeze.so"
 elif [ -f "$ROOT/breeze.so" ]; then
@@ -122,9 +127,9 @@ chmod +x "$OUT/start.sh" "$OUT/bin/obrtd"
       "source": {
         "kind": "qq",
         "autoInject": true,
-        "injectMode": "external",
+        "injectMode": "native",
         "processName": "QQ",
-        "dllPath": "bin/breeze.so",
+        "dllPath": "bin/qqhook-linux-x64.so",
         "pipeName": "breezeflow24",
         "maxFrameBytes": 1048576
       },
@@ -146,6 +151,14 @@ chmod +x "$OUT/start.sh" "$OUT/bin/obrtd"
           "role": "Universal"
         },
         "servers": []
+      },
+      "milky": {
+        "enabled": true,
+        "host": "127.0.0.1",
+        "port": 3002,
+        "prefix": "",
+        "accessToken": "",
+        "webhookUrls": []
       }
     }
   ]

@@ -72,7 +72,7 @@ export type QQScan = {
 
 export type ServerSpec = {
   id: string;
-  kind: "http" | "ws-server" | "ws-client" | "http-client";
+  kind: "http" | "ws-server" | "milky" | "ws-client" | "http-client";
   role: "Api" | "Event" | "Universal" | "";
   name: string;
   host: string;

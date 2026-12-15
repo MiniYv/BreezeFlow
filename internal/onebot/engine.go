@@ -94,6 +94,12 @@ type subscriber struct {
 	format string
 }
 
+type rawSubscriber struct {
+	ch     chan model.Event
+	closed bool
+	drops  int
+}
+
 type Engine struct {
 	cfg  Config
 	host Host
@@ -105,6 +111,7 @@ type Engine struct {
 	online   atomic.Bool
 	started  time.Time
 	subs     map[int64]*subscriber
+	rawSubs  map[int64]*rawSubscriber
 	subNext  int64
 	registry *actions.Registry
 
@@ -146,6 +153,7 @@ func New(cfg Config, host Host, st store.Store, log *obs.Logger) *Engine {
 		log:            log,
 		started:        time.Now(),
 		subs:           make(map[int64]*subscriber),
+		rawSubs:        make(map[int64]*rawSubscriber),
 		syntheticSends: make(map[int32]sentMemo),
 		pendingEcho:    make(map[convKey][]int64),
 	}
@@ -203,6 +211,13 @@ func (e *Engine) Stop() {
 			close(s.ch)
 		}
 		delete(e.subs, id)
+	}
+	for id, rs := range e.rawSubs {
+		if !rs.closed {
+			rs.closed = true
+			close(rs.ch)
+		}
+		delete(e.rawSubs, id)
 	}
 	e.mu.Unlock()
 	if e.log != nil {
@@ -470,10 +485,65 @@ func (e *Engine) BroadcastHeartbeat(interval time.Duration) {
 	e.broadcastAll(f)
 }
 
+// SubscribeRaw subscribes to raw domain events before protocol-specific
+// projection (used by multi-protocol adapters such as Milky).
+func (e *Engine) SubscribeRaw(buf int) (<-chan model.Event, func()) {
+	if buf <= 0 {
+		buf = 128
+	}
+	e.mu.Lock()
+	id := e.subNext
+	e.subNext++
+	rs := &rawSubscriber{ch: make(chan model.Event, buf)}
+	e.rawSubs[id] = rs
+	e.mu.Unlock()
+	return rs.ch, func() {
+		e.mu.Lock()
+		if cur, ok := e.rawSubs[id]; ok {
+			if !cur.closed {
+				cur.closed = true
+				close(cur.ch)
+			}
+			delete(e.rawSubs, id)
+		}
+		e.mu.Unlock()
+	}
+}
+
+func (e *Engine) broadcastRaw(ev model.Event) {
+	e.mu.Lock()
+	if len(e.rawSubs) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	var dead []int64
+	for id, rs := range e.rawSubs {
+		if rs.closed {
+			continue
+		}
+		select {
+		case rs.ch <- ev.Clone():
+			rs.drops = 0
+		default:
+			rs.drops++
+			if rs.drops > 8 {
+				rs.closed = true
+				close(rs.ch)
+				dead = append(dead, id)
+			}
+		}
+	}
+	for _, id := range dead {
+		delete(e.rawSubs, id)
+	}
+	e.mu.Unlock()
+}
+
 // Event projects a runtime event into the OneBot v11 event form and
 // broadcasts it. MessageFormat selects array or CQ string form.
 func (e *Engine) Event(ev model.Event) {
 	e.eventsIn.Add(1)
+	e.broadcastRaw(ev)
 	statusCommand := e.handleStatusCommand(ev)
 	// One debug line per emitted event, so an operator can confirm what the
 	// runtime reported without attaching a client to the websocket.

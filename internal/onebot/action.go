@@ -388,3 +388,32 @@ func (e *Engine) sentSegments(els []model.Element) []map[string]any {
 	}
 	return out
 }
+
+// HistoryEvents returns raw model.Event records for group history (used by multi-protocol adapters).
+func (e *Engine) HistoryEvents(ctx context.Context, groupID int64, count int) ([]model.Event, error) {
+	if !e.online.Load() {
+		return nil, fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	return e.host.History(ctx, groupID, count)
+}
+
+// PrivateHistoryEvents returns raw model.Event records for private history.
+func (e *Engine) PrivateHistoryEvents(ctx context.Context, userID int64, count int) ([]model.Event, error) {
+	if !e.online.Load() {
+		return nil, fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	return e.host.HistoryPrivate(ctx, userID, count)
+}
+
+// PSKey queries a domain p_skey from hosts that implement native cookie retrieval.
+func (e *Engine) PSKey(ctx context.Context, domain string) (string, error) {
+	if !e.online.Load() {
+		return "", fmt.Errorf("%w: no active session", model.ErrOffline)
+	}
+	if kp, ok := e.host.(interface {
+		PSKey(context.Context, string) (string, error)
+	}); ok {
+		return kp.PSKey(ctx, domain)
+	}
+	return "", fmt.Errorf("cookies unsupported by current host")
+}
