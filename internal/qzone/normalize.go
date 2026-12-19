@@ -450,3 +450,227 @@ func FindCommentID(res Response, self, content string, since int64) string {
 	}
 	return bestID
 }
+
+// NormalizeVisitors maps the friendshow visitor CGI to a stable OneBot shape.
+// The second return value is qzone_vip (0 = no yellow diamond), which the caller
+// uses to reject a blocked-visitor request from a non-vip account: the CGI does
+// not itself refuse a mod=8 (blocked) query, it just returns an empty items list,
+// so qzone_vip is the only reliable signal that the list was hidden by privilege.
+func NormalizeVisitors(res Response, blocked bool) (map[string]any, int64) {
+	raw := res.Raw
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	data := rawMap(raw["data"])
+	if data == nil {
+		data = raw
+	}
+	visitors := []map[string]any{}
+	if items, ok := data["items"].([]any); ok {
+		for _, item := range items {
+			im := rawMap(item)
+			if im == nil {
+				continue
+			}
+			visitors = append(visitors, map[string]any{
+				"uin":      valueString(im["uin"]),
+				"nickname": valueString(im["name"]),
+				"time":     rawIntOr(im["time"], 0),
+				"online":   rawIntOr(im["online"], 0),
+				"yellow":   rawIntOr(im["yellow"], 0),
+				"supervip": rawIntOr(im["supervip"], 0),
+				"mod":      rawIntOr(im["mod"], 0),
+				"src":      rawIntOr(im["src"], 0),
+				"flag":     rawIntOr(im["flag"], 0),
+			})
+		}
+	}
+	todayCount := int64(0)
+	mods := []map[string]any{}
+	for _, m := range rawSlice(data["modvisitcount"]) {
+		mm := rawMap(m)
+		if mm == nil {
+			continue
+		}
+		todayCount += rawIntOr(mm["todaycount"], 0)
+		mods = append(mods, map[string]any{
+			"mod":        rawIntOr(mm["mod"], 0),
+			"todaycount": rawIntOr(mm["todaycount"], 0),
+			"totalcount": rawIntOr(mm["totalcount"], 0),
+		})
+	}
+	total := rawIntOr(data["totalcount"], 0)
+	if total == 0 && len(mods) > 0 {
+		total = rawIntOr(mods[0]["totalcount"], 0)
+	}
+	cal := []int64{}
+	for _, v := range rawSlice(data["calvisitcount"]) {
+		if n, ok := rawInt(v); ok {
+			cal = append(cal, n)
+		}
+	}
+	out := map[string]any{
+		"total":         total,
+		"today_count":   todayCount,
+		"visitors":      visitors,
+		"has_more":      false,
+		"next_cursor":   valueString(data["next_cursor"]),
+		"modvisitcount": mods,
+		"calvisitcount": cal,
+		"qzone_vip":     rawIntOr(data["qzone_vip"], 0),
+	}
+	return out, rawIntOr(data["qzone_vip"], 0)
+}
+
+// NormalizeFriendFeeds maps a feeds3_html_more reply (parsed by parseJsLiteral
+// into res.Raw) to the get_qzone_feeds contract: feeds[] of flat friend-feed
+// objects, has_more and next_cursor.
+//
+// Feed item fields (aligned to the SnowLuma get_qzone_feeds schema):
+//
+//	uin, nickname, time, appid, key, html are always present;
+//	tid, content, content_complete, images, like_count, comment_count may be null.
+func NormalizeFriendFeeds(res Response) map[string]any {
+	raw := res.Raw
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	data := rawMap(raw["data"])
+	if data == nil {
+		data = raw
+	}
+	main := rawMap(data["main"])
+
+	feeds := []map[string]any{}
+	for _, item := range rawSlice(data["data"]) {
+		im := rawMap(item)
+		if im == nil {
+			continue
+		}
+		uin := rawIntOr(im["uin"], 0)
+		appid := rawIntOr(im["appid"], 0)
+		key := valueString(im["key"])
+		if key == "" {
+			key = valueString(im["feedskey"])
+		}
+		html := valueString(im["html"])
+		parsed := parseFeedHTML(html)
+
+		feed := map[string]any{
+			"uin":      uin,
+			"nickname": valueString(im["nickname"]),
+			"time":     rawIntOr(im["abstime"], 0),
+			"appid":    appid,
+			"key":      key,
+			"html":     html,
+			"tid":      nullableString(parsed.tid),
+			"content":  nullableString(parsed.content),
+			// content_complete is true unless the HTML carries a fold marker.
+			"content_complete": parsed.complete,
+			"images":           nullableStringSlice(parsed.images),
+			"like_count":       nullableCount(firstNonEmpty(valueString(im["likecnt"]), parsed.likeCnt)),
+			"comment_count":    nullableCount(valueString(im["commentcnt"])),
+		}
+		feeds = append(feeds, feed)
+	}
+
+	hasMore := false
+	if main != nil {
+		if v, ok := main["hasMoreFeeds"]; ok {
+			hasMore = truthy(v)
+		}
+	}
+	nextCursor := ""
+	if main != nil {
+		nextCursor = valueString(main["externparam"])
+	}
+	return map[string]any{
+		"feeds":       feeds,
+		"has_more":    hasMore,
+		"next_cursor": nullableString(nextCursor),
+	}
+}
+
+// NormalizeCellFeeds maps a gotrpc FeedsReader reply (GetMainPageFeeds or
+// GetPublicRecomFeeds) to the {feeds, has_more, next_cursor} contract. Each feed
+// entry keeps the full cell object (entry.feed) verbatim so callers can pass it
+// to share/detail/like/comment actions unchanged.
+func NormalizeCellFeeds(res Response) map[string]any {
+	raw := res.Raw
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	data := rawMap(raw["data"])
+	if data == nil {
+		data = raw
+	}
+	feeds := []any{}
+	for _, entry := range rawSlice(data["feeds"]) {
+		em := rawMap(entry)
+		if em == nil {
+			continue
+		}
+		if feed := em["feed"]; feed != nil {
+			feeds = append(feeds, feed)
+		}
+	}
+	hasMore := false
+	if v, ok := data["has_more"].(bool); ok {
+		hasMore = v
+	}
+	nextCursor := valueString(data["attach_info"])
+	return map[string]any{
+		"feeds":       feeds,
+		"has_more":    hasMore,
+		"next_cursor": nullableString(nextCursor),
+	}
+}
+
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func nullableStringSlice(s []string) any {
+	if s == nil {
+		return nil
+	}
+	out := make([]string, 0, len(s))
+	out = append(out, s...)
+	return out
+}
+
+// nullableCount converts a numeric-ish string to an int64, or nil when absent.
+func nullableCount(s string) any {
+	if s == "" {
+		return nil
+	}
+	if n, ok := rawInt(s); ok {
+		return n
+	}
+	return nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func truthy(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case int64:
+		return x != 0
+	case string:
+		return x == "1" || x == "true"
+	default:
+		return false
+	}
+}

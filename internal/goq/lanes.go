@@ -95,6 +95,8 @@ var mutationActions = map[string]bool{
 	"groupFileInvalidate":        true,
 	"groupFileUploadInit":        true,
 	"privateFileUploadInit":      true,
+	"uploadRMFile":               true,
+	"uploadFileViaSend":          true,
 	"avsdkListen":                true,
 	"avsdkUnlisten":              true,
 	"bfAvCallStart":              true,
@@ -134,6 +136,8 @@ var groupActions = map[string]bool{
 	"groupFileInvalidate":   true,
 	"groupFileUploadInit":   true,
 	"privateFileUploadInit": true,
+	"uploadRMFile":          true,
+	"uploadFileViaSend":     true,
 }
 
 var friendActions = map[string]bool{

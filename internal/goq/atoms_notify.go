@@ -429,7 +429,19 @@ func (a *notifyAtom) operateSysNotifyCall(doubt bool, operateType int, seq, typ 
 	if err != nil {
 		return nil, err
 	}
+	a.invalidateNotifies()
 	return a.setReply(v)
+}
+
+// invalidateNotifies drops cached get_group_system_msg replies so an
+// approve/reject is reflected on the next read.
+func (a *notifyAtom) invalidateNotifies() {
+	a.mcache.Range(func(k, _ any) bool {
+		if s, ok := k.(string); ok && strings.HasPrefix(s, "notifies:") {
+			a.mcache.Delete(k)
+		}
+		return true
+	})
 }
 
 // operateSysNotify answers one group system notice. An empty postscript defaults
@@ -469,26 +481,9 @@ func (a *notifyAtom) handleGroupRequest(params json.RawMessage) (any, error) {
 	approve := a.argBool(args, 1)
 	reason := a.argString(args, 2)
 
-	g, err := a.groupService()
-	if err != nil {
-		return nil, err
-	}
-	falseV, _ := a.boolVal(false)
-	zeroV, _ := a.str("0")
-	hundredV, _ := a.num(100)
-	v, err := a.napi.CallMethod(g, "getSingleScreenNotifies", falseV, zeroV, hundredV)
-	if err != nil {
-		return nil, err
-	}
-	r, err := a.awaitReply(v)
-	if err != nil {
-		release(v)
-		return nil, err
-	}
-	defer release(r)
-	raw, err := a.jsonOf(r)
-	if err != nil {
-		return nil, err
+	raw, ok := a.singleNotifiesSync(false, "0", 100).(json.RawMessage)
+	if !ok {
+		return nil, fmt.Errorf("no pending request for seq %s", seq)
 	}
 	list, err := a.notifyListJSON(raw)
 	if err != nil {
@@ -511,8 +506,8 @@ func (a *notifyAtom) handleGroupRequest(params json.RawMessage) (any, error) {
 	return a.operateSysNotifyCall(false, operateType, found["seq"], found["type"], a.groupCodeOf(found), reason)
 }
 
-// getSingleScreenNotifies pulls the pending system notices. The reply is the raw
-// native list (bare array or a wrapped object); the OneBot layer unwraps it.
+// getSingleScreenNotifies pulls the pending system notices. The reply is a bare
+// notify array (the callback payload is unwrapped to its notifies list).
 func (a *notifyAtom) getSingleScreenNotifies(params json.RawMessage) (any, error) {
 	args, err := a.parseArgs(params)
 	if err != nil {
@@ -528,29 +523,114 @@ func (a *notifyAtom) getSingleScreenNotifies(params json.RawMessage) (any, error
 	return map[string]any{"notifies": []any{}, "err": "pending"}, nil
 }
 
+// singleNotifiesSync fetches pending group notices through a temporary group
+// listener: the Promise only answers {result,errMsg}, the data arrives async.
 func (a *notifyAtom) singleNotifiesSync(doubt bool, startSeq string, count int) any {
-	g, err := a.groupService()
+	svc, err := a.groupService()
 	if err != nil {
 		return nil
 	}
+	defer release(svc)
+	if startSeq == "0" {
+		startSeq = ""
+	}
+
+	// JS-realm listener (same machinery getDoubtBuddyReq uses): native callback
+	// objects don't survive QQ's synchronous dispatch, so the handler stores its
+	// arguments as live JS objects in __goqObjQueue.
+	listener, err := makeJSListenerObj(a.napi, "onGroupSingleScreenNotifies")
+	if err != nil || listener == 0 {
+		release(listener)
+		return nil
+	}
+	defer release(listener)
+	lidV, err := a.napi.CallMethod(svc, "addKernelGroupListener", listener)
+	if err != nil || lidV == 0 {
+		release(lidV)
+		return nil
+	}
+	lidStr := ""
+	if s, serr := a.napi.ReadString(lidV); serr == nil {
+		lidStr = s
+	}
+	lidNum, _ := a.napi.ReadInt32(lidV)
+	release(lidV)
+	defer func() {
+		var arg NapiValue
+		var e error
+		if lidStr != "" {
+			arg, e = a.napi.String(lidStr)
+		} else {
+			arg, e = a.napi.Int32(lidNum)
+		}
+		if e == nil {
+			r, _ := a.napi.CallMethod(svc, "removeKernelGroupListener", arg)
+			release(arg)
+			release(r)
+		}
+	}()
+
 	dv, _ := a.boolVal(doubt)
+	defer release(dv)
 	sv, _ := a.str(startSeq)
-	cv, _ := a.num(count)
-	v, err := a.napi.CallMethod(g, "getSingleScreenNotifies", dv, sv, cv)
-	if err != nil {
+	defer release(sv)
+	nv, _ := a.num(count)
+	defer release(nv)
+	// Native signature is (force, startSeq, num); the data arrives async on
+	// onGroupSingleScreenNotifies, so the Promise return is ignored below.
+
+	clearJSObjectQueue(a.napi)
+	rr, cerr := a.napi.CallMethod(svc, "getSingleScreenNotifies", dv, sv, nv)
+	if cerr != nil {
+		release(rr)
+		diagLog(fmt.Sprintf("singleNotifies getSingleScreenNotifies err=%v", cerr))
 		return nil
 	}
-	r, err := a.awaitReply(v)
-	if err != nil {
-		release(v)
-		return nil
+	diagLog(fmt.Sprintf("singleNotifies getSingleScreenNotifies tag=%s", objectTag(a.napi, rr)))
+	// The Promise resolves to {result,errMsg} with no data; ignore it and wait
+	// for the listener (the same pattern getDoubtBuddyReq uses).
+	if isPromiseValue(a.napi, rr) {
+		diagLog("singleNotifies getSingleScreenNotifies returned Promise; waiting for listener")
+		release(rr)
+	} else {
+		raw, jerr := a.jsonOf(rr)
+		release(rr)
+		if jerr == nil {
+			if out, ok := a.notifyListRaw(raw); ok {
+				diagLog("singleNotifies direct return")
+				return out
+			}
+		}
 	}
-	defer release(r)
-	out, err := a.jsonOf(r)
-	if err != nil {
-		return nil
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		method, args, releaseArgs, ok := popJSObjectEvent(a.napi)
+		if ok {
+			diagLog(fmt.Sprintf("singleNotifies event method=%q args=%d", method, len(args)))
+			if method == "onGroupSingleScreenNotifies" && len(args) > 2 {
+				b1, _ := a.jsonOf(args[1])
+				b2, _ := a.jsonOf(args[2])
+				diagLog(fmt.Sprintf("singleNotifies args1=%s args2=%s", string(b1), string(b2)))
+				raw, jerr := a.jsonOf(args[2])
+				releaseArgs()
+				if jerr != nil || len(raw) == 0 {
+					diagLog(fmt.Sprintf("singleNotifies event json err=%v", jerr))
+					continue
+				}
+				diagLog(fmt.Sprintf("singleNotifies raw=%s", string(raw)))
+				out, ok := a.notifyListRaw(raw)
+				if !ok {
+					diagLog("singleNotifies event unwrap failed")
+					continue
+				}
+				return out
+			}
+			releaseArgs()
+		}
+		time.Sleep(80 * time.Millisecond)
 	}
-	return out
+	diagLog("singleNotifies timeout no event -> empty list")
+	return json.RawMessage("[]")
 }
 
 // getDoubtBuddyReq collects doubt-friend requests through a temporary buddy
@@ -797,6 +877,39 @@ func (a *notifyAtom) notifyListJSON(raw json.RawMessage) ([]map[string]any, erro
 		}
 	}
 	return nil, nil
+}
+
+// notifyListRaw unwraps a notify reply into the bare notify array (raw JSON),
+// accepting a bare array or a wrapped object carrying the list under a known key.
+func (a *notifyAtom) notifyListRaw(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		if arr == nil {
+			return json.RawMessage("[]"), true
+		}
+		return raw, true
+	}
+	var wrapped map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &wrapped); err != nil {
+		return nil, false
+	}
+	for _, k := range []string{"notifies", "notifyList", "list", "infos", "data"} {
+		sub, ok := wrapped[k]
+		if !ok || len(sub) == 0 {
+			continue
+		}
+		if string(sub) == "null" {
+			return json.RawMessage("[]"), true
+		}
+		var subArr []json.RawMessage
+		if err := json.Unmarshal(sub, &subArr); err == nil {
+			return sub, true
+		}
+	}
+	return nil, false
 }
 
 // groupCodeOf reads a notify row's groupCode, preferring the nested group object.

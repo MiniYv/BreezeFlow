@@ -219,7 +219,7 @@ func (g *goqClient) logCmd(action string) {
 	}
 	g.logMu.Unlock()
 	if l != nil && emit {
-		l.Infof("goq ipc: send command action=%s", action)
+		l.Debugf("goq ipc: send command action=%s", action)
 	}
 }
 
@@ -234,7 +234,7 @@ func (g *goqClient) logAck(id string, ok bool) {
 	}
 	g.logMu.Unlock()
 	if l != nil && emit {
-		l.Infof("goq ipc: ack id=%s ok=%v", id, ok)
+		l.Debugf("goq ipc: ack id=%s ok=%v", id, ok)
 	}
 }
 
@@ -315,18 +315,29 @@ func (g *goqClient) serve(conn session.Conn) {
 			g.mu.Unlock()
 			if current {
 				g.infof("goq ipc: hello received, ready")
-				// TEMP probe: verify getSelfUin round-trips end to end. Remove
-				// after the stage-2 watchEvents fix makes Call("status") reach
-				// goq. Only runs when a logger is attached (production), so the
-				// framing unit tests that drive a bare goqClient are unaffected.
+				// Liveness probe: round-trip the fast in-process status atom
+				// instead of getSelfUin, which walks readProfileSelf and blocks
+				// ~2.4s. A slow probe keeps the channel wedged while goq is still
+				// executing the previous probe, which is what drives the
+				// reconnect/EOF loop. status answers immediately.
 				if g.hasLogger() {
 					go func() {
-						data, err := g.Call(context.Background(), "getSelfUin", nil)
+						data, err := g.Call(context.Background(), "status", nil)
 						if err != nil {
-							g.infof("goq ipc: probe getSelfUin err=%v", err)
+							g.infof("goq ipc: probe status err=%v", err)
 							return
 						}
-						g.infof("goq ipc: probe getSelfUin data=%s", string(data))
+						g.infof("goq ipc: probe status data=%s", string(data))
+						// NOTE: do NOT probe getSelfUin here. It reads
+						// readAuthData, which returns an empty nick/avatar on
+						// this build, so getSelfUin falls through to the slow
+						// readProfileSelf walk (getUserDetailInfoByUin await
+						// ~100s). That exceeds goqCallTimeout (90s), the ack
+						// write then hits "file already closed", obrtd retires
+						// the connection, and goq re-dials — the reconnect/EOF
+						// loop seen in the field. The status probe alone is the
+						// fast liveness check; self-identity is available on
+						// demand via get_friend_list/getSelfUin actions.
 					}()
 				}
 			}

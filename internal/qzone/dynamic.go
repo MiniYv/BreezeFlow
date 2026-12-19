@@ -325,6 +325,34 @@ func (d *DynamicClient) Rights(ctx context.Context, t string, r int, a []string)
 	return d.call(ctx, func(c *Client) (Response, error) { return c.Rights(t, r, a) })
 }
 
+func (d *DynamicClient) Visitors(ctx context.Context, blocked bool, mask, mod, clear, fupdate, pos, num int, cursor string) (Response, error) {
+	return d.call(ctx, func(c *Client) (Response, error) {
+		return c.Visitors(blocked, mask, mod, clear, fupdate, pos, num, cursor)
+	})
+}
+
+// FriendFeeds reads the friends timeline and retries once on a transport or CGI
+// failure, matching the read-path resilience the other qzone reads rely on.
+func (d *DynamicClient) FriendFeeds(ctx context.Context, pageNum, count int, cursor string) (Response, error) {
+	res, err := d.call(ctx, func(c *Client) (Response, error) {
+		return c.FriendFeeds(pageNum, count, cursor)
+	})
+	if err == nil {
+		return res, nil
+	}
+	return d.call(ctx, func(c *Client) (Response, error) {
+		return c.FriendFeeds(pageNum, count, cursor)
+	})
+}
+
+func (d *DynamicClient) HomeFeeds(ctx context.Context, targetUin, cursor string) (Response, error) {
+	return d.call(ctx, func(c *Client) (Response, error) { return c.HomeFeeds(targetUin, cursor) })
+}
+
+func (d *DynamicClient) PublicFeeds(ctx context.Context, cursor string) (Response, error) {
+	return d.call(ctx, func(c *Client) (Response, error) { return c.PublicFeeds(cursor) })
+}
+
 // CookieString returns the login cookie line and its CSRF token, resolving the
 // credential through the same path the CGI client uses (including jump fallback).
 func (d *DynamicClient) CookieString(ctx context.Context) (string, string, error) {

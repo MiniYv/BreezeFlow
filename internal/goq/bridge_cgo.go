@@ -50,6 +50,7 @@ typedef struct goq_bridge_req {
     uint32_t  fn;      // GOQ_FN_* index
     uint32_t  argc;    // call_function argv count
     int32_t   i32;     // create_int32 value
+    uint32_t  seq;     // caller generation, echoed into res.seq
     uintptr_t v0;      // obj | recv | value
     uintptr_t v1;      // val | fn
     uintptr_t argv[GOQ_BRIDGE_ARGC]; // call_function argv words (contiguous)
@@ -62,6 +63,7 @@ typedef struct goq_bridge_res {
     uintptr_t value;   // napi_value result (0 = none)
     int32_t   i32;     // get_value_int32 result
     uint32_t  str_len; // get_value_string_utf8 byte length
+    uint32_t  seq;     // req.seq this result answers
     char      str[GOQ_BRIDGE_STR];   // get_value_string_utf8 bytes, NUL-terminated
 } goq_bridge_res;
 
@@ -193,15 +195,16 @@ func newBridge(b *C.goq_bridge) *Bridge {
 func submitC(state *int32, req *C.goq_bridge_req, res *C.goq_bridge_res, timeout time.Duration, fn BridgeFn, a bridgeArgs) (bridgeRes, error) {
 	deadline := time.Now().Add(timeout)
 
-	// Acquire the single slot. A previous submit that timed out leaves its call
-	// in flight (pending or running); it must be left alone until the JS thread
-	// finishes it (done), then the stale result is dropped here. Resetting the
-	// slot while the JS thread may still write its result clobbers that write
-	// and crashes V8, so an in-flight slot is only ever waited on, never reset.
+	// Acquire the single slot. A previous submit that timed out may have left
+	// its call in flight; the JS thread finishes it later and writes done.
+	// Results are tagged with req.seq: a done state whose res.seq does not
+	// match this caller is a stale answer and is dropped before reuse.
+acquire:
 	for {
-		switch atomic.LoadInt32(state) {
+		st := atomic.LoadInt32(state)
+		switch st {
 		case bridgeIdle:
-			goto acquired
+			// fall through to acquire
 		case bridgeDone:
 			// A previous call finished after its caller gave up. Drop the stale
 			// result without reading it: it is not this caller's answer.
@@ -210,15 +213,27 @@ func submitC(state *int32, req *C.goq_bridge_req, res *C.goq_bridge_res, timeout
 			continue
 		case bridgePending, bridgeRunning:
 			// A previous call is still queued or executing on the JS thread.
-			// Never reset it; wait for it to reach done.
 			if time.Now().After(deadline) {
+				// Pending means the JS thread has not claimed it yet (claim is a
+				// CAS 1->2). Releasing it is safe: a racing claim will see 0 and
+				// skip the request, so a pending slot can never stay stuck.
+				// Running (2) is never reset here: C owns req/res until done;
+				// the next acquire will wait for done and drop the stale seq.
+				if atomic.CompareAndSwapInt32(state, bridgePending, bridgeIdle) {
+					diagLog(fmt.Sprintf("submitC timeout reclaimed pending fn=%d", int(fn)))
+				} else {
+					diagLog(fmt.Sprintf("submitC timeout state=%d fn=%d", atomic.LoadInt32(state), int(fn)))
+				}
 				return bridgeRes{}, errBridgeTimeout
 			}
 			time.Sleep(bridgeSubmitPoll)
+			continue
 		}
+		break
 	}
 
-acquired:
+	mySeq := atomic.AddUint32(&bridgeSeq, 1)
+	req.seq = C.uint32_t(mySeq)
 	if !fillReq(req, fn, a) {
 		atomic.StoreInt32(state, bridgeIdle)
 		return bridgeRes{}, errBridgeArgTooBig
@@ -229,6 +244,14 @@ acquired:
 
 	for {
 		if atomic.LoadInt32(state) == bridgeDone {
+			if uint32(res.seq) != mySeq {
+				// Stale result from an abandoned request: discard and go back
+				// to acquiring the slot for this request.
+				clearRes(res)
+				atomic.StoreInt32(state, bridgeIdle)
+				diagLog(fmt.Sprintf("submitC dropped stale result fn=%d", int(fn)))
+				goto acquire
+			}
 			if dt := time.Since(waitStart); dt > 50*time.Millisecond {
 				diagLog(fmt.Sprintf("submitC wait=%dms fn=%d", dt.Milliseconds(), int(fn)))
 			}
@@ -242,15 +265,21 @@ acquired:
 			return out, nil
 		}
 		if time.Now().After(deadline) {
-			// Do not reclaim the slot: the request may already be running on the
-			// JS thread (or about to start). Resetting it would race its result
-			// write; the next acquire waits for done and drops the stale result.
-			diagLog(fmt.Sprintf("submitC timeout state=%d fn=%d", atomic.LoadInt32(state), int(fn)))
+			// Same reclaim rule as above: only a still-pending request is safe
+			// to release; a running one is left for the next caller to wait out.
+			if atomic.CompareAndSwapInt32(state, bridgePending, bridgeIdle) {
+				diagLog(fmt.Sprintf("submitC timeout reclaimed pending fn=%d", int(fn)))
+			} else {
+				diagLog(fmt.Sprintf("submitC timeout state=%d fn=%d", atomic.LoadInt32(state), int(fn)))
+			}
 			return bridgeRes{}, errBridgeTimeout
 		}
 		time.Sleep(bridgeSubmitPoll)
 	}
 }
+
+// bridgeSeq is the generation tag carried by each request/result pair.
+var bridgeSeq uint32
 
 // clearRes zeroes one result struct so a stale result word is never observable
 // between a completed call and the C side's next claim.
@@ -259,6 +288,7 @@ func clearRes(r *C.goq_bridge_res) {
 	r.status = 0
 	r.i32 = 0
 	r.str_len = 0
+	r.seq = 0
 	r.str[0] = 0
 }
 

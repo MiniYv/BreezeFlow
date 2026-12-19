@@ -3,6 +3,7 @@ package actions
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"obrt/internal/model"
 	"obrt/internal/onebot/actionkit"
@@ -12,12 +13,16 @@ func infoActions(deps Deps) []def {
 	return []def{
 		{
 			doc: Doc{
-				Name: "get_login_info", Category: "信息", Summary: "当前登录账号的 uin 与昵称",
-				Returns: "{ user_id, nickname }",
+				Name: "get_login_info", Category: "信息", Summary: "当前登录账号的 uin、昵称与头像",
+				Returns: "{ user_id, nickname, avatar }",
 			},
 			run: func(_ context.Context, _ map[string]json.RawMessage) model.ActionResult {
 				uin, nick := deps.Identity()
-				return model.OK(map[string]any{"user_id": uin, "nickname": nick})
+				return model.OK(map[string]any{
+					"user_id":  uin,
+					"nickname": nick,
+					"avatar":   avatarURL(uin),
+				})
 			},
 		},
 		{
@@ -108,4 +113,14 @@ type statusPayload struct {
 	Online bool  `json:"online"`
 	Good   bool  `json:"good"`
 	Time   int64 `json:"time"`
+}
+
+// avatarURL is QQ's public avatar CDN, the same endpoint the panel's avatar
+// route uses. It is derivable from the uin alone, so get_login_info always has
+// a valid picture URL without depending on any slow profile walk.
+func avatarURL(uin int64) string {
+	if uin <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%d&s=100", uin)
 }

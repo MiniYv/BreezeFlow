@@ -243,7 +243,7 @@ func TestGroupListDecodesNativeExtras(t *testing.T) {
 func TestStrangerProfileDecodesNativeExtras(t *testing.T) {
 	svc, _, _ := afBridge(t, map[string]any{
 		"strangerProfile": map[string]any{
-			"uid": "u_***********_1000000003", "uin": "10003", "nick": "alice", "sex": 2, "age": 23,
+			"uid": "u_***********_10003", "uin": "10003", "nick": "alice", "sex": 2, "age": 23,
 			"qid": "q", "remark": "r", "long_nick": "ln", "qq_level": 0,
 			"reg_time": 1500000000, "birthday_year": 2000, "birthday_month": 2,
 			"birthday_day": 3, "is_qq_vip": false, "is_vip": false, "is_years_vip": false,

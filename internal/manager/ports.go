@@ -1452,6 +1452,7 @@ func (l *qqLink) StrangerInfo(ctx context.Context, uin int64) (model.StrangerInf
 		QQLevel:      p.QQLevel,
 		RegTime:      p.RegTime,
 		BirthdayYear: p.BirthdayYear, BirthdayMonth: p.BirthdayMonth, BirthdayDay: p.BirthdayDay,
+		Country: p.Country, Province: p.Province, City: p.City,
 		IsQQVip: p.IsQQVip, IsVip: p.IsVip, IsYearsVip: p.IsYearsVip, VipLevel: p.VipLevel,
 	}, nil
 }

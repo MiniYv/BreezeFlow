@@ -45,10 +45,10 @@ func TestPrivateFileUploadInitRequestShape(t *testing.T) {
 	md5Raw := []byte{3, 3}
 	body := buildPrivateFileUploadInitBody("u_self", "u_peer", "b.bin", 8192, head, sha1Raw, md5Raw)
 	m := pbDecode(body)
-	if m[1] != uint64(1700) || m[101] != uint64(3) || m[102] != uint64(1) || m[200] != uint64(1) {
+	if m[1] != uint64(1700) || m[2] != uint64(2) || m[101] != uint64(3) || m[102] != uint64(1) || m[200] != uint64(1) {
 		t.Fatalf("private upload header fields = %#v", m)
 	}
-	upBytes, ok := m[19].([]byte)
+	upBytes, ok := m[14].([]byte)
 	if !ok {
 		t.Fatalf("private upload nested body missing")
 	}
@@ -181,7 +181,7 @@ func TestParsePrivateFileUploadInitResponse(t *testing.T) {
 	up = append(up, pbUint(80, 9000)...)
 	up = append(up, pbStr(90, "uuid-1")...)
 	up = append(up, pbStr(200, "addon-1")...)
-	body := pbBytes(19, up)
+	body := pbBytes(14, up)
 	raw := wrapOidbResponse(0xe37, 1700, body)
 	out, err := parsePrivateFileUploadInitResponse(raw)
 	if err != nil {
@@ -194,6 +194,6 @@ func TestParsePrivateFileUploadInitResponse(t *testing.T) {
 		t.Fatalf("parsed private port = %#v", out)
 	}
 	if _, err := parsePrivateFileUploadInitResponse(pbBytes(1, []byte{1})); err == nil {
-		t.Fatalf("missing field 19 must fail")
+		t.Fatalf("missing field 14 must fail")
 	}
 }

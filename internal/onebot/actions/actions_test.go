@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"obrt/internal/model"
+	"obrt/internal/qzone"
 )
 
 type fakeDeps struct {
@@ -469,5 +470,87 @@ func TestActionFailureMapping(t *testing.T) {
 	res := call(t, r, "send_group_msg", map[string]any{"group_id": 1, "message": "x"})
 	if res.Retcode != model.RetFailed {
 		t.Fatalf("generic host error must map to 100: %+v", res)
+	}
+}
+
+// fakeQzoneProvider records the host uin passed to Comment, stubbing the rest.
+type fakeQzoneProvider struct {
+	commentHost string
+	commented   bool
+}
+
+func (p *fakeQzoneProvider) List(context.Context, string, int, int) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) Detail(context.Context, string, string, int, int) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) Profile(context.Context, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) PublishText(context.Context, string, int, []string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) PublishFull(context.Context, string, int, []string, []string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) PublishScheduled(context.Context, string, int, []string, []string, int64) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) UploadImage(context.Context, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) Delete(context.Context, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) Like(context.Context, string, string, int64, bool) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) Comment(_ context.Context, host, _, _, _ string) (qzone.Response, error) {
+	p.commentHost = host
+	p.commented = true
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) Reply(context.Context, string, string, string, string, string, string, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) Rights(context.Context, string, int, []string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) CookieString(context.Context) (string, string, error) {
+	return "", "", nil
+}
+func (p *fakeQzoneProvider) Visitors(context.Context, bool, int, int, int, int, int, int, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) FriendFeeds(context.Context, int, int, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) HomeFeeds(context.Context, string, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+func (p *fakeQzoneProvider) PublicFeeds(context.Context, string) (qzone.Response, error) {
+	return qzone.Response{}, nil
+}
+
+// qzoneTestDeps exposes a Qzone provider on top of the fake deps.
+type qzoneTestDeps struct {
+	*fakeDeps
+	prov *fakeQzoneProvider
+}
+
+func (q *qzoneTestDeps) QzoneProvider() qzone.Provider { return q.prov }
+
+func TestCommentQzoneDefaultsTargetToSelf(t *testing.T) {
+	prov := &fakeQzoneProvider{}
+	deps := &qzoneTestDeps{fakeDeps: &fakeDeps{online: true}, prov: prov}
+	r := newRegistry(deps)
+
+	res := call(t, r, "comment_qzone", map[string]any{"tid": "abc", "content": "hi"})
+	if res.Retcode != 0 {
+		t.Fatalf("comment_qzone without target_uin must succeed: %+v", res)
+	}
+	if !prov.commented || prov.commentHost != "10001" {
+		t.Fatalf("target must default to self 10001, got host=%q commented=%v", prov.commentHost, prov.commented)
 	}
 }

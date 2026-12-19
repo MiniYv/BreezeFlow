@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -44,6 +45,14 @@ const (
 	pathScheduledDelete  = "/cgi-bin/emotion_cgi_del_timershuoshuo_v6"
 	// The schedule tab reads the timer list through the user.qzone proxy.
 	pathScheduledList = "/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_timershuoshuolist_v6"
+	// Visitor list lives on the g.qzone.qq.com friendshow host, reached through
+	// the h5s proxy like the other taotao/qzone CGIs (direct g.qzone now 404s).
+	pathVisitorSimple = "/proxy/domain/g.qzone.qq.com/cgi-bin/friendshow/cgi_get_visitor_simple"
+	// Friends timeline (动态 tab) lives on the ic2.qzone host via user.qzone proxy.
+	friendFeedBase  = "https://user.qzone.qq.com"
+	pathFriendFeeds = "/proxy/domain/ic2.qzone.qq.com/cgi-bin/feeds/feeds3_html_more"
+	// The newer space main-page / public-square feeds go through gotrpc.
+	feedsReaderService = "trpc.qzone.feeds_reader.FeedsReader"
 )
 
 // Credential is the short-lived Qzone login state. UIN is the decimal QQ ID.
@@ -792,4 +801,187 @@ func (c *Client) Rights(tid string, ugcRight int, targetUins []string) (Response
 		f.Set("allow_uins", strings.Join(targetUins, "|"))
 	}
 	return c.do(http.MethodPost, pathRights, f, nil)
+}
+
+// visitorBase is the h5s proxy that fronts the g.qzone friendshow host. Direct
+// g.qzone.qq.com now returns a 404 HTML page, so the visitor CGI must be reached
+// through the same h5s proxy the other qzone calls use.
+const visitorBase = "https://h5s.qzone.qq.com"
+
+// Visitors fetches the "who viewed me" list. blocked selects the blocked-visitor
+// list (yellow diamond only), which the visitor CGI distinguishes by the mod=8
+// dimension rather than a dedicated type parameter: the CGI silently ignores a
+// "type=blocked" query and returns the normal list, so blocked must switch mod.
+// The reply carries qzone_vip (0 = no yellow diamond) and, when mod=8, the
+// blocked-visitor items; an account without yellow diamond simply gets an empty
+// items array with code 0, so the caller must inspect qzone_vip to reject the
+// request instead of faking an empty success.
+func (c *Client) Visitors(blocked bool, mask, mod, clear, fupdate int, pos, num int, cursor string) (Response, error) {
+	if blocked {
+		// mod=8 is the blocked-visitor dimension of the friendshow visitor CGI.
+		mod = 8
+	}
+	f := url.Values{
+		"uin":     {c.Credential.UIN},
+		"mask":    {strconv.Itoa(mask)},
+		"mod":     {strconv.Itoa(mod)},
+		"clear":   {strconv.Itoa(clear)},
+		"fupdate": {strconv.Itoa(fupdate)},
+		"pos":     {strconv.Itoa(pos)},
+		"num":     {strconv.Itoa(num)},
+		"format":  {"json"},
+	}
+	if cursor != "" {
+		f.Set("cursor", cursor)
+	}
+	return c.doAt(visitorBase, http.MethodGet, pathVisitorSimple, nil, f)
+}
+
+// FriendFeeds reads one page of the friends timeline through feeds3_html_more,
+// the legacy ic2.qzone CGI that the Qzone web client still uses for the 动态
+// (friends) tab. Its reply is a JavaScript object literal (not JSON), so the
+// caller must parse it with parseJsLiteral rather than decodeResponse.
+func (c *Client) FriendFeeds(pageNum, count int, cursor string) (Response, error) {
+	// feeds3_html_more pages by "basetime" carried in the externparam/main blob,
+	// not by a numeric offset. When a cursor is supplied it encodes that state
+	// and overrides page_num; otherwise page_num selects the first page.
+	q := url.Values{
+		"uin":     {c.Credential.UIN},
+		"scope":   {"0"},
+		"view":    {"1"},
+		"flag":    {"1"},
+		"filter":  {"all"},
+		"applist": {"all"},
+		"refresh": {"0"},
+		"pagenum": {strconv.Itoa(pageNum)},
+		"refer":   {"2"},
+		"count":   {strconv.Itoa(count)},
+		"useutf8": {"1"},
+		"g_tk":    {strconv.FormatInt(c.Credential.BKN(), 10)},
+	}
+	if cursor != "" {
+		q.Set("externparam", cursor)
+	}
+	// feeds3_html_more returns a JS object literal wrapped in _Callback(...),
+	// which decodeResponse's JSONP path cannot parse. Fetch the raw body and
+	// hand it back so the caller can run parseJsLiteral over it.
+	return c.getRaw(friendFeedBase, pathFriendFeeds, q)
+}
+
+// getRaw performs a GET and returns the raw (unparsed) response body wrapped in
+// a Response whose Raw holds the decoded JS literal. It exists because some
+// Qzone CGIs reply in JS object-literal form that is not valid JSON/JSONP.
+func (c *Client) getRaw(baseURL, path string, query url.Values) (Response, error) {
+	u, err := url.Parse(strings.TrimRight(baseURL, "/") + path)
+	if err != nil {
+		return Response{}, err
+	}
+	u.RawQuery = query.Encode()
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	if err != nil {
+		return Response{}, err
+	}
+	req.Header.Set("Cookie", c.Credential.Cookie())
+	req.Header.Set("Referer", "https://user.qzone.qq.com/")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return Response{}, err
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return Response{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return Response{}, fmt.Errorf("qzone: HTTP %s: %s", resp.Status, strings.TrimSpace(string(payload)))
+	}
+	// Locate the first '{' after the callback '(' and parse it as a JS literal.
+	open := bytes.IndexByte(payload, '(')
+	if open < 0 {
+		open = 0
+	}
+	brace := bytes.IndexByte(payload[open:], '{')
+	if brace < 0 {
+		return Response{}, fmt.Errorf("qzone: no JS object in feeds3 reply (len %d)", len(payload))
+	}
+	value, err := parseJsLiteral(payload[open+brace:])
+	if err != nil {
+		return Response{}, err
+	}
+	raw, ok := value.(map[string]any)
+	if !ok {
+		return Response{}, fmt.Errorf("qzone: feeds3 top level is not an object")
+	}
+	return Response{Raw: raw, Data: json.RawMessage("null")}, nil
+}
+
+// HomeFeeds reads one page of an account's space main-page feeds through the
+// gotrpc FeedsReader.GetMainPageFeeds method (host_uin = target, empty = self).
+func (c *Client) HomeFeeds(targetUin string, cursor string) (Response, error) {
+	return c.gotrpc(feedsReaderService, "GetMainPageFeeds", "0x9794", "2", map[string]any{
+		"host_uid":                "",
+		"host_uin":                targetUin,
+		"attach_info":             cursor,
+		"refresh_attach_info":     "",
+		"feed_action_domain_type": 1,
+	})
+}
+
+// PublicFeeds reads one page of the public square (公域推荐) through the gotrpc
+// FeedsReader.GetPublicRecomFeeds method. cursor encodes refresh/attach state.
+func (c *Client) PublicFeeds(cursor string) (Response, error) {
+	refreshID := c.Credential.UIN + "_" + strconv.FormatInt(timeNowUnix(), 10)
+	params := map[string]any{"refresh_id": refreshID}
+	if cursor != "" {
+		// The cursor carries the upstream attach_info; refresh_id stays stable
+		// for the same session and is re-issued only for a fresh pull.
+		params["attach_info"] = cursor
+	}
+	return c.gotrpc(feedsReaderService, "GetPublicRecomFeeds", "0x9a38", "0", params)
+}
+
+// gotrpc calls a Qzone trpc-over-HTTP (gotrpc) endpoint and decodes the standard
+// {retcode, message, data} envelope into a Response. The oidb command/service
+// type travel in the x-oidb header as decimal strings.
+func (c *Client) gotrpc(service, method, command, serviceType string, params map[string]any) (Response, error) {
+	body, err := json.Marshal(params)
+	if err != nil {
+		return Response{}, err
+	}
+	endpoint := "https://h5.qzone.qq.com/http2rpc/gotrpc/v1/" + service + "/" + method +
+		"?g_tk=" + strconv.FormatInt(c.Credential.BKN(), 10)
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(string(body)))
+	if err != nil {
+		return Response{}, err
+	}
+	req.Header.Set("Cookie", c.Credential.Cookie())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Referer", "https://h5.qzone.qq.com/pc-qzone/index.html")
+	req.Header.Set("x-web-qua", "V1_HT5_QZ_9.9.32_001_IDC_B")
+	req.Header.Set("x-oidb", `{"uint32_command":"`+command+`","uint32_service_type":"`+serviceType+`"}`)
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return Response{}, err
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return Response{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return Response{}, fmt.Errorf("qzone: gotrpc HTTP %s: %s", resp.Status, strings.TrimSpace(string(payload)))
+	}
+	r, err := decodeResponse(payload)
+	if err != nil {
+		return Response{}, err
+	}
+	if r.Code != 0 {
+		return r, fmt.Errorf("qzone: gotrpc retcode %d: %s", r.Code, r.Message)
+	}
+	return r, nil
+}
+
+func timeNowUnix() int64 {
+	return time.Now().Unix()
 }

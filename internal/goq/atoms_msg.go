@@ -638,12 +638,12 @@ func (a *msgAtom) serArray(v NapiValue, depth int, seen map[uintptr]bool) (any, 
 	defer delete(seen, key)
 	lv, err := a.napi.GetNamedProperty(v, "length")
 	if err != nil {
-		return []any{}, nil
+		return nil, fmt.Errorf("serArray: length property: %w", err)
 	}
 	n, err := a.napi.ReadInt32(lv)
 	release(lv)
 	if err != nil || n < 0 {
-		return []any{}, nil
+		return nil, fmt.Errorf("serArray: length value: %v", err)
 	}
 	if n > 200 {
 		n = 200
@@ -673,7 +673,10 @@ func (a *msgAtom) serObject(v NapiValue, depth int, seen map[uintptr]bool) (any,
 	defer delete(seen, key)
 	keys, err := a.objKeys(v)
 	if err != nil {
-		return map[string]any{}, nil
+		// Never fabricate an empty object: callers would project a real QQ
+		// message as {}, and the event is lost without a trace. Surface the
+		// failure so the caller can log/skip it instead of emitting junk.
+		return nil, fmt.Errorf("serObject: ownKeys: %w", err)
 	}
 	out := make(map[string]any, len(keys))
 	for i, k := range keys {
@@ -788,7 +791,10 @@ func (a *msgAtom) callFireForget(obj NapiValue, method string, argv ...NapiValue
 // the first non-nil result. fillSem bounds concurrent fills. The wait must cover
 // the tempListener-based fills whose callback arrives only after QQ's server
 // fetch (group list/detail/bulletin/file), which exceeds the old 6s bound.
-const asyncCacheWait = 15 * time.Second
+// The first groupList after a fresh start can spend ~15s in service/session
+// warm-up before the listener callback lands, so leave headroom for one cold
+// fill instead of answering an empty placeholder to the first caller.
+const asyncCacheWait = 30 * time.Second
 
 func asyncCache(cache, inflight *sync.Map, key string, fill func() any) any {
 	if v, ok := cache.Load(key); ok {

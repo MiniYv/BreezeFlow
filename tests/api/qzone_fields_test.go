@@ -68,6 +68,34 @@ type dQzoneProvider struct {
 
 	rightsRes   qzone.Response
 	rightsCalls []dQRightsCall
+
+	likeRes   qzone.Response
+	likeCalls []dQLikeCall
+
+	friendFeedsRes    qzone.Response
+	friendFeedsPage   int
+	friendFeedsCount  int
+	friendFeedsCursor string
+	friendFeedsCalls  int
+
+	homeFeedsRes    qzone.Response
+	homeFeedsTarget string
+	homeFeedsCursor string
+	homeFeedsCalls  int
+
+	publicFeedsRes    qzone.Response
+	publicFeedsCursor string
+	publicFeedsCalls  int
+
+	visitorsRes     qzone.Response
+	visitorsBlocked bool
+	visitorsCalls   int
+}
+
+type dQLikeCall struct {
+	uin, tid string
+	unlike   bool
+	abstime  int64
 }
 
 func (p *dQzoneProvider) List(_ context.Context, uin string, pos, num int) (qzone.Response, error) {
@@ -126,8 +154,11 @@ func (p *dQzoneProvider) Delete(context.Context, string) (qzone.Response, error)
 	return qzone.Response{}, nil
 }
 
-func (p *dQzoneProvider) Like(context.Context, string, string, int64, bool) (qzone.Response, error) {
-	return qzone.Response{}, nil
+func (p *dQzoneProvider) Like(_ context.Context, uin, tid string, abstime int64, unlike bool) (qzone.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.likeCalls = append(p.likeCalls, dQLikeCall{uin, tid, unlike, abstime})
+	return p.likeRes, nil
 }
 
 func (p *dQzoneProvider) Comment(_ context.Context, host, tid, content, richval string) (qzone.Response, error) {
@@ -153,6 +184,38 @@ func (p *dQzoneProvider) Rights(_ context.Context, tid string, right int, target
 
 func (p *dQzoneProvider) CookieString(context.Context) (string, string, error) {
 	return "cookie", "1", nil
+}
+
+func (p *dQzoneProvider) FriendFeeds(_ context.Context, pageNum, count int, cursor string) (qzone.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.friendFeedsCalls++
+	p.friendFeedsPage, p.friendFeedsCount, p.friendFeedsCursor = pageNum, count, cursor
+	return p.friendFeedsRes, nil
+}
+
+func (p *dQzoneProvider) HomeFeeds(_ context.Context, targetUin, cursor string) (qzone.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.homeFeedsCalls++
+	p.homeFeedsTarget, p.homeFeedsCursor = targetUin, cursor
+	return p.homeFeedsRes, nil
+}
+
+func (p *dQzoneProvider) PublicFeeds(_ context.Context, cursor string) (qzone.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.publicFeedsCalls++
+	p.publicFeedsCursor = cursor
+	return p.publicFeedsRes, nil
+}
+
+func (p *dQzoneProvider) Visitors(_ context.Context, blocked bool, _, _, _, _, _, _ int, _ string) (qzone.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.visitorsCalls++
+	p.visitorsBlocked = blocked
+	return p.visitorsRes, nil
 }
 
 func dQzoneExec(t *testing.T, p *dQzoneProvider, action string, params map[string]any) model.ActionResult {
@@ -490,4 +553,183 @@ func TestDQzoneRightsFields(t *testing.T) {
 	assert.EqualValues(t, 64, data["ugc_right"])
 	assert.Equal(t, false, data["confirmed"])
 	assert.Equal(t, []string{}, data["target_uins"])
+}
+
+func TestDQzoneLikeAliases(t *testing.T) {
+	t.Parallel()
+
+	// like_qzone defaults target_uin to self and passes unlike=false.
+	p := &dQzoneProvider{likeRes: qzone.Response{Raw: map[string]any{"code": float64(0)}}}
+	dQzoneOK(t, dQzoneExec(t, p, "like_qzone", map[string]any{"tid": "t1"}))
+	require.Len(t, p.likeCalls, 1)
+	assert.Equal(t, "10001", p.likeCalls[0].uin)
+	assert.Equal(t, "t1", p.likeCalls[0].tid)
+	assert.Equal(t, false, p.likeCalls[0].unlike)
+	assert.EqualValues(t, 0, p.likeCalls[0].abstime)
+
+	// unlike_qzone passes unlike=true with an explicit target and abstime.
+	p = &dQzoneProvider{likeRes: qzone.Response{Raw: map[string]any{"code": float64(0)}}}
+	dQzoneOK(t, dQzoneExec(t, p, "unlike_qzone", map[string]any{
+		"tid": "t2", "target_uin": "20001", "abstime": 1700000000,
+	}))
+	require.Len(t, p.likeCalls, 1)
+	assert.Equal(t, "20001", p.likeCalls[0].uin)
+	assert.Equal(t, true, p.likeCalls[0].unlike)
+	assert.EqualValues(t, 1700000000, p.likeCalls[0].abstime)
+
+	// set_qzone_like keeps its own like bool contract (backward compatible).
+	p = &dQzoneProvider{likeRes: qzone.Response{Raw: map[string]any{"code": float64(0)}}}
+	dQzoneOK(t, dQzoneExec(t, p, "set_qzone_like", map[string]any{
+		"target_uin": "20001", "tid": "t3", "like": false,
+	}))
+	require.Len(t, p.likeCalls, 1)
+	assert.Equal(t, true, p.likeCalls[0].unlike) // like=false means unlike
+}
+
+func TestDQzoneFeedsFields(t *testing.T) {
+	t.Parallel()
+	// Friend feeds (feeds3_html_more): flat fields per the SnowLuma contract.
+	friendRaw := map[string]any{
+		"code": float64(0),
+		"data": map[string]any{
+			"main": map[string]any{"hasMoreFeeds": true, "externparam": "c1"},
+			"data": []any{
+				map[string]any{
+					"uin": float64(10001), "nickname": "bob", "abstime": float64(1700000000),
+					"appid": float64(311), "key": "k1",
+					"html": `<div class="f-info">hi</div><i name="feed_data" data-tid="f1"></i>`,
+				},
+			},
+		},
+	}
+	p := &dQzoneProvider{friendFeedsRes: qzone.Response{Raw: friendRaw}}
+	data := dQzoneOK(t, dQzoneExec(t, p, "get_qzone_feeds", map[string]any{"page_num": 1, "count": 10}))
+	assert.Equal(t, 1, p.friendFeedsPage)
+	assert.Equal(t, 10, p.friendFeedsCount)
+	feeds, ok := data["feeds"].([]map[string]any)
+	require.True(t, ok && len(feeds) == 1)
+	f := feeds[0]
+	assert.EqualValues(t, 10001, f["uin"])
+	assert.Equal(t, "bob", f["nickname"])
+	assert.EqualValues(t, 1700000000, f["time"])
+	assert.EqualValues(t, 311, f["appid"])
+	assert.Equal(t, "k1", f["key"])
+	assert.Equal(t, "f1", f["tid"])
+	assert.Equal(t, "hi", f["content"])
+	assert.Equal(t, true, data["has_more"])
+	assert.Equal(t, "c1", data["next_cursor"])
+}
+
+func TestDQzoneHomeAndPublicFeedsKeepCells(t *testing.T) {
+	t.Parallel()
+	// Home/public feeds (gotrpc): each feed keeps the full cell object verbatim.
+	cellRaw := map[string]any{
+		"retcode": float64(0),
+		"data": map[string]any{
+			"feeds": []any{
+				map[string]any{"feed": map[string]any{
+					"cell_common":    map[string]any{"union_id": map[string]any{"feed_id": "abc"}},
+					"cell_user_info": map[string]any{"user": map[string]any{"nick": "alice"}},
+				}},
+			},
+			"has_more":    true,
+			"attach_info": "next",
+		},
+	}
+	p := &dQzoneProvider{homeFeedsRes: qzone.Response{Raw: cellRaw}}
+	data := dQzoneOK(t, dQzoneExec(t, p, "get_qzone_home_feeds", map[string]any{"target_uin": "20001"}))
+	assert.Equal(t, "20001", p.homeFeedsTarget)
+	feeds, ok := data["feeds"].([]any)
+	require.True(t, ok && len(feeds) == 1)
+	cell := feeds[0].(map[string]any)
+	assert.NotNil(t, cell["cell_common"])
+	assert.NotNil(t, cell["cell_user_info"])
+	assert.Equal(t, true, data["has_more"])
+	assert.Equal(t, "next", data["next_cursor"])
+
+	p2 := &dQzoneProvider{publicFeedsRes: qzone.Response{Raw: cellRaw}}
+	data2 := dQzoneOK(t, dQzoneExec(t, p2, "get_qzone_public_feeds", map[string]any{}))
+	assert.Equal(t, 1, p2.publicFeedsCalls)
+	feeds2, ok := data2["feeds"].([]any)
+	require.True(t, ok && len(feeds2) == 1)
+}
+
+func TestDQzoneVisitorsFields(t *testing.T) {
+	t.Parallel()
+	raw := map[string]any{
+		"code": float64(0),
+		"data": map[string]any{
+			"items": []any{
+				map[string]any{"uin": float64(10002), "name": "alice", "time": float64(1700000000)},
+			},
+			"modvisitcount": []any{map[string]any{"mod": float64(0), "todaycount": float64(1), "totalcount": float64(58)}},
+			"calvisitcount": []any{float64(1), float64(2)},
+		},
+	}
+	p := &dQzoneProvider{visitorsRes: qzone.Response{Raw: raw}}
+	data := dQzoneOK(t, dQzoneExec(t, p, "get_qzone_visitors", map[string]any{"type": "normal", "pos": 0, "num": 20}))
+	assert.Equal(t, false, p.visitorsBlocked)
+	assert.EqualValues(t, 58, data["total"])
+	assert.EqualValues(t, 1, data["today_count"])
+	visitors, ok := data["visitors"].([]map[string]any)
+	require.True(t, ok && len(visitors) == 1)
+	assert.Equal(t, "10002", visitors[0]["uin"])
+	assert.Equal(t, "alice", visitors[0]["nickname"])
+}
+
+func TestDQzoneBlockedVisitorsNoYellow(t *testing.T) {
+	t.Parallel()
+
+	// Non-vip (qzone_vip=0) must fail, not return an empty success.
+	p := &dQzoneProvider{visitorsRes: qzone.Response{Raw: map[string]any{"code": float64(0), "data": map[string]any{"qzone_vip": float64(0), "items": []any{}}}}}
+	res := dQzoneExec(t, p, "get_qzone_blocked_visitors", map[string]any{})
+	assert.Equal(t, int(model.RetFailed), res.Retcode)
+	assert.Empty(t, res.Data)
+
+	// Same guard through the type=blocked path.
+	res = dQzoneExec(t, p, "get_qzone_visitors", map[string]any{"type": "blocked"})
+	assert.Equal(t, int(model.RetFailed), res.Retcode)
+	assert.Empty(t, res.Data)
+
+	// A vip account (qzone_vip>0) sees the blocked list.
+	p = &dQzoneProvider{visitorsRes: qzone.Response{Raw: map[string]any{
+		"code": float64(0),
+		"data": map[string]any{"qzone_vip": float64(1), "items": []any{map[string]any{"uin": float64(10002)}}},
+	}}}
+	data := dQzoneOK(t, dQzoneExec(t, p, "get_qzone_blocked_visitors", map[string]any{}))
+	assert.Equal(t, true, p.visitorsBlocked)
+	visitors, ok := data["visitors"].([]map[string]any)
+	require.True(t, ok && len(visitors) == 1)
+}
+
+func TestDQzoneReplyCommentCompat(t *testing.T) {
+	t.Parallel()
+	p := &dQzoneProvider{replyRes: qzone.Response{Raw: map[string]any{"code": float64(0), "data": map[string]any{"id": float64(5)}}}}
+	// SnowLuma-style flat params: target_uin + reply_uin/reply_name.
+	data := dQzoneOK(t, dQzoneExec(t, p, "reply_qzone_comment", map[string]any{
+		"target_uin": "20001", "tid": "t1", "content": "reply",
+		"comment_id": "0", "comment_uin": "20002", "reply_uin": "123", "reply_name": "Someone",
+	}))
+	require.Len(t, p.replyCalls, 1)
+	call := p.replyCalls[0]
+	assert.Equal(t, "20001", call.host)
+	assert.Equal(t, "0", call.commentID)
+	assert.Equal(t, "20002", call.commentUin)
+	assert.Equal(t, "123", call.replyUin)
+	assert.Equal(t, "Someone", call.replyName)
+	assert.Equal(t, "5", data["comment_id"])
+	assert.Equal(t, "0", data["parent_comment_id"])
+	assert.EqualValues(t, 20002, data["parent_comment_uin"])
+
+	// Legacy reply_to object still resolves into reply_uin/reply_name.
+	p = &dQzoneProvider{replyRes: qzone.Response{Raw: map[string]any{"code": float64(0), "data": map[string]any{"id": float64(6)}}}}
+	data = dQzoneOK(t, dQzoneExec(t, p, "reply_qzone_comment", map[string]any{
+		"host_uin": "20001", "tid": "t1", "content": "r2",
+		"comment_id": "1", "comment_uin": "20002",
+		"reply_to": map[string]any{"uin": "9", "name": "Legacy"},
+	}))
+	require.Len(t, p.replyCalls, 1)
+	assert.Equal(t, "9", p.replyCalls[0].replyUin)
+	assert.Equal(t, "Legacy", p.replyCalls[0].replyName)
+	assert.Equal(t, "6", data["comment_id"])
 }

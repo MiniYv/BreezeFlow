@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -33,11 +34,29 @@ type BootCtx struct {
 	SelfUin string
 }
 
+// bootOnce guards the single boot: the C shell may hand the napi vtable over
+// more than once (goq_recv_napi is gated on the C side, but a race between the
+// goq_thread boot and the JS-detour handshake can still reach goq_recv_napi
+// twice). Booting twice starts two reconnectLoop/serve goroutines that dial the
+// same fixed pipe and close each other's connection, which is exactly the
+// reconnect/EOF loop seen in the field. boot runs exactly once per process.
+var bootOnce sync.Once
+
+// bootErr is the error from the single boot call, surfaced on any later call.
+var bootErr error
+
 // boot wires the engine and starts serving IPC on a Go goroutine, then returns.
 // bindPrims was already called by the cgo export (goq_recv_napi) before this;
 // the !cgo build binds failing trampolines in init(). An error is returned only
 // when the IPC stream cannot be opened.
 func boot(ctx *BootCtx) error {
+	bootOnce.Do(func() { bootErr = bootOnceRun(ctx) })
+	return bootErr
+}
+
+// bootOnceRun is the single-shot body of boot. It is called exactly once by
+// boot's sync.Once guard.
+func bootOnceRun(ctx *BootCtx) error {
 	diagLog("boot enter")
 	eng := NewEngine(ctx.Env, ctx.VT)
 
@@ -85,11 +104,10 @@ func boot(ctx *BootCtx) error {
 
 	// serve blocks reading frames, so it must run on its own goroutine: the
 	// export that reaches boot is called on QQ's JS thread, and blocking there
-	// would freeze the client.
-	go func() {
-		defer rw.Close()
-		_ = serve(rw, actions, events)
-	}()
+	// would freeze the client. That goroutine also owns reconnection: when obrtd
+	// restarts the transport drops and serve returns, so it re-dials the same
+	// BootCtx transport and serves again on the actions/events built once above.
+	go reconnectLoop(ctx, rw, actions, events)
 
 	// Prewarm the slow list atoms right after login so get_friend_list and
 	// get_group_list answer from cache instead of blocking on the first call,
@@ -178,4 +196,56 @@ func openPipe(ctx *BootCtx) (io.ReadWriteCloser, error) {
 		return nil, nil
 	}
 	return dialPipe(ctx.PipeName)
+}
+
+// Reconnect pacing: a fixed, jitter-free sleep between dial attempts, growing
+// by reconnectBase each failure up to reconnectCap so a restarting obrtd is not
+// hammered. The first dial error is reported by boot, not here.
+const (
+	reconnectBase = 1500 * time.Millisecond
+	reconnectCap  = 5 * time.Second
+)
+
+// reconnectLoop serves the already-open first connection, then re-dials the
+// BootCtx transport whenever serve returns (transport dropped). actions and
+// events are built once by boot and reused across reconnects, so nothing is
+// re-registered. It runs detached and never returns while obrtd may come back.
+func reconnectLoop(ctx *BootCtx, rw io.ReadWriteCloser, actions map[string]Action, events <-chan []byte) {
+	serveReconnect(rw, actions, events, func() (io.ReadWriteCloser, error) {
+		return openPipe(ctx)
+	})
+}
+
+// serveReconnect owns the serve-and-redial loop. The opener is injected so a
+// test can drive it with in-memory pipes; returning nil,nil stops the loop.
+func serveReconnect(rw io.ReadWriteCloser, actions map[string]Action, events <-chan []byte, open func() (io.ReadWriteCloser, error)) {
+	backoff := reconnectBase
+	for {
+		if rw != nil {
+			_ = serve(rw, actions, events)
+			_ = rw.Close()
+		}
+		// serve returned: the pipe/socket closed (obrtd restarted). Sleep, then
+		// dial again; grow the backoff on repeated failures.
+		time.Sleep(backoff)
+		if backoff < reconnectCap {
+			backoff += reconnectBase
+			if backoff > reconnectCap {
+				backoff = reconnectCap
+			}
+		}
+		var err error
+		rw, err = open()
+		if err != nil {
+			diagLog(fmt.Sprintf("reconnect open err=%v", err))
+			rw = nil
+			continue
+		}
+		if rw == nil {
+			// No transport to dial (empty PipeName and no handle): stop.
+			return
+		}
+		backoff = reconnectBase
+		diagLog("reconnect open ok")
+	}
 }

@@ -145,7 +145,15 @@ func (w *WSServer) handle(rw http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(w.cfg.MaxPayload)
 	w.conns.Add(1)
-	defer w.conns.Add(-1)
+	if w.log != nil {
+		w.log.Infof("client connected %s role=%s", r.RemoteAddr, role)
+	}
+	defer func() {
+		w.conns.Add(-1)
+		if w.log != nil {
+			w.log.Infof("client disconnected %s role=%s", r.RemoteAddr, role)
+		}
+	}()
 	w.serveConn(conn, role)
 }
 

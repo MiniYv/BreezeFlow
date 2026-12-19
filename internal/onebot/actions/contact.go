@@ -25,7 +25,7 @@ func contactActions(deps Deps) []def {
 					{Name: "with_profile", Type: "boolean", Desc: "补查好友资料，默认 false"},
 					{Name: "no_cache", Type: "boolean", Desc: "忽略缓存强制向 QQ 重新拉取，默认 false"},
 				},
-				Returns: "[{ user_id, nickname, remark, category_id, long_nick, sex, age, level, birthday_year, birthday_month, birthday_day, country, province, city, is_qq_vip, is_vip, is_years_vip, vip_level, privilege_icons, qid, login_days, categoryId, categroyName }]",
+				Returns: "[{ user_id, nickname, remark, category_id, long_nick, sex, age, level, birthday_year, birthday_month, birthday_day, country, province, city, is_qq_vip, is_vip, is_years_vip, vip_level, privilege_icons, qid, login_days }]",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
@@ -203,8 +203,6 @@ func friendPayload(f model.Friend) map[string]any {
 		"nickname":        f.Nickname,
 		"remark":          f.Remark,
 		"category_id":     categoryID,
-		"categoryId":      categoryID,
-		"categroyName":    f.CategoryName,
 		"long_nick":       f.LongNick,
 		"sex":             f.Sex,
 		"age":             f.Age,

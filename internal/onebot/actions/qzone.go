@@ -188,8 +188,33 @@ func qzoneActions(deps Deps) []def {
 				like = b.BoolDefault("like", true)
 			}
 			res, err = q.Like(ctx, u, tid, abstime, !like)
+		case "like_qzone":
+			u := pick("target_uin", "", false)
+			if u == "" {
+				u = self
+			}
+			tid := str("tid", true)
+			abstime := integer("abstime", 0)
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.Like(ctx, u, tid, abstime, false)
+		case "unlike_qzone":
+			u := pick("target_uin", "", false)
+			if u == "" {
+				u = self
+			}
+			tid := str("tid", true)
+			abstime := integer("abstime", 0)
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.Like(ctx, u, tid, abstime, true)
 		case "comment_qzone":
-			u := pick("target_uin", "host_uin", true)
+			u := pick("target_uin", "host_uin", false)
+			if u == "" {
+				u = self
+			}
 			tid := str("tid", true)
 			content := str("content", true)
 			cid := str("comment_id", false)
@@ -250,19 +275,34 @@ func qzoneActions(deps Deps) []def {
 				}
 			}
 		case "reply_qzone_comment":
-			u := str("host_uin", true)
+			u := pick("target_uin", "host_uin", true)
 			tid := str("tid", true)
 			content := str("content", true)
 			cid := str("comment_id", true)
 			cu := str("comment_uin", true)
-			var to struct {
-				UIN  string `json:"uin"`
-				Name string `json:"name"`
-			}
+			replyUin := str("reply_uin", false)
+			replyName := str("reply_name", false)
 			if b.Has("reply_to") {
-				_ = json.Unmarshal(p["reply_to"], &to)
+				var to struct {
+					UIN  string `json:"uin"`
+					Name string `json:"name"`
+				}
+				if json.Unmarshal(p["reply_to"], &to) == nil {
+					if replyUin == "" {
+						replyUin = to.UIN
+					}
+					if replyName == "" {
+						replyName = to.Name
+					}
+				}
 			}
-			res, err = q.Reply(ctx, u, tid, content, cid, cu, "", to.Name)
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.Reply(ctx, u, tid, content, cid, cu, replyUin, replyName)
+			if err == nil {
+				normalized = qzone.NormalizeReply(res, cid, cu)
+			}
 		case "set_qzone_msg_right":
 			tid := str("tid", true)
 			right := int(integer("ugc_right", 1))
@@ -273,6 +313,93 @@ func qzoneActions(deps Deps) []def {
 			res, err = q.Rights(ctx, tid, right, targets)
 			if err == nil {
 				normalized = qzone.NormalizeRights(res, tid, right, targets)
+			}
+		case "get_qzone_feeds":
+			pageNum := int(integer("page_num", 1))
+			count := int(integer("count", 10))
+			cursor := str("cursor", false)
+			if pageNum < 1 || count < 1 || count > 50 {
+				return model.Fail(model.RetBadRequest, "page_num must be >= 1 and count in 1..50")
+			}
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.FriendFeeds(ctx, pageNum, count, cursor)
+			if err == nil {
+				normalized = qzone.NormalizeFriendFeeds(res)
+			}
+		case "get_qzone_home_feeds":
+			u := pick("target_uin", "uin", false)
+			if u == "" {
+				u = self
+			}
+			cursor := str("cursor", false)
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.HomeFeeds(ctx, u, cursor)
+			if err == nil {
+				normalized = qzone.NormalizeCellFeeds(res)
+			}
+		case "get_qzone_public_feeds":
+			cursor := str("cursor", false)
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.PublicFeeds(ctx, cursor)
+			if err == nil {
+				normalized = qzone.NormalizeCellFeeds(res)
+			}
+		case "get_qzone_visitors":
+			vtype := str("type", false)
+			if vtype == "" {
+				vtype = "normal"
+			}
+			blocked := vtype == "blocked"
+			if vtype != "normal" && vtype != "blocked" {
+				return model.Fail(model.RetBadRequest, "type must be normal or blocked")
+			}
+			pos := int(integer("pos", 0))
+			num := int(integer("num", 20))
+			mask := int(integer("mask", 2))
+			mod := int(integer("mod", 0))
+			clear := int(integer("clear", 0))
+			fupdate := int(integer("fupdate", 1))
+			cursor := str("cursor", false)
+			if pos < 0 || num < 1 || num > 100 {
+				return model.Fail(model.RetBadRequest, "pos must be non-negative and num in 1..100")
+			}
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.Visitors(ctx, blocked, mask, mod, clear, fupdate, pos, num, cursor)
+			if err == nil {
+				var qzoneVip int64
+				normalized, qzoneVip = qzone.NormalizeVisitors(res, blocked)
+				if blocked && qzoneVip == 0 {
+					return model.Fail(model.RetFailed, "blocked visitors require yellow diamond")
+				}
+			}
+		case "get_qzone_blocked_visitors":
+			pos := int(integer("pos", 0))
+			num := int(integer("num", 20))
+			mod := int(integer("mod", 0))
+			clear := int(integer("clear", 0))
+			fupdate := int(integer("fupdate", 1))
+			cursor := str("cursor", false)
+			if pos < 0 || num < 1 || num > 100 {
+				return model.Fail(model.RetBadRequest, "pos must be non-negative and num in 1..100")
+			}
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error())
+			}
+			res, err = q.Visitors(ctx, true, 0, mod, clear, fupdate, pos, num, cursor)
+			if err == nil {
+				var qzoneVip int64
+				normalized, qzoneVip = qzone.NormalizeVisitors(res, true)
+				if qzoneVip == 0 {
+					return model.Fail(model.RetFailed, "blocked visitors require yellow diamond")
+				}
 			}
 		case "get_cookies":
 			cookies, bkn, cerr := q.CookieString(ctx)
@@ -305,9 +432,16 @@ func qzoneActions(deps Deps) []def {
 		{"upload_qzone_image", "上传 QQ 空间图片", []ParamDoc{{Name: "file", Type: "string", Required: true, Desc: "本地路径、Base64、Data URI 或 HTTP 地址"}}},
 		{"delete_qzone_msg", "删除说说", []ParamDoc{{Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}}},
 		{"set_qzone_like", "给说说点赞或取消点赞", []ParamDoc{{Name: "target_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "like", Type: "boolean", Desc: "是否点赞，默认 true"}, {Name: "abstime", Type: "integer", Desc: "说说发布时间，秒级时间戳"}}},
-		{"comment_qzone", "评论说说", []ParamDoc{{Name: "target_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "评论内容"}, {Name: "comment_id", Type: "string", Desc: "一级父评论 ID，与 comment_uin 同时提供"}, {Name: "comment_uin", Type: "string", Desc: "一级父评论作者 QQ 号，与 comment_id 同时提供"}, {Name: "reply_uin", Type: "string", Desc: "楼中楼被回复者 QQ 号，与 reply_name 同时提供"}, {Name: "reply_name", Type: "string", Desc: "楼中楼被回复者昵称，与 reply_uin 同时提供"}, {Name: "images", Type: "string[]", Desc: "图片数组，本地路径、Base64、Data URI 或 HTTP 地址"}, {Name: "richval", Type: "string", Desc: "图片评论 richval"}}},
-		{"reply_qzone_comment", "回复说说评论", []ParamDoc{{Name: "host_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "回复内容"}, {Name: "comment_id", Type: "string", Required: true, Desc: "评论 ID"}, {Name: "comment_uin", Type: "string", Required: true, Desc: "被回复者 QQ 号"}}},
+		{"like_qzone", "给说说点赞", []ParamDoc{{Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "target_uin", Type: "string", Desc: "说说作者 QQ 号，不填使用当前账号"}, {Name: "abstime", Type: "integer", Desc: "说说发布时间，秒级时间戳"}}},
+		{"unlike_qzone", "取消说说点赞", []ParamDoc{{Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "target_uin", Type: "string", Desc: "说说作者 QQ 号，不填使用当前账号"}, {Name: "abstime", Type: "integer", Desc: "说说发布时间，秒级时间戳"}}},
+		{"comment_qzone", "评论说说", []ParamDoc{{Name: "target_uin", Type: "string", Desc: "说说作者 QQ 号，不填使用当前账号"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "评论内容"}, {Name: "comment_id", Type: "string", Desc: "一级父评论 ID，与 comment_uin 同时提供"}, {Name: "comment_uin", Type: "string", Desc: "一级父评论作者 QQ 号，与 comment_id 同时提供"}, {Name: "reply_uin", Type: "string", Desc: "楼中楼被回复者 QQ 号，与 reply_name 同时提供"}, {Name: "reply_name", Type: "string", Desc: "楼中楼被回复者昵称，与 reply_uin 同时提供"}, {Name: "images", Type: "string[]", Desc: "图片数组，本地路径、Base64、Data URI 或 HTTP 地址"}, {Name: "richval", Type: "string", Desc: "图片评论 richval"}}},
+		{"reply_qzone_comment", "回复说说评论", []ParamDoc{{Name: "target_uin", Type: "string", Required: true, Desc: "说说作者 QQ 号，兼容 host_uin"}, {Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "content", Type: "string", Required: true, Desc: "回复内容"}, {Name: "comment_id", Type: "string", Required: true, Desc: "评论 ID"}, {Name: "comment_uin", Type: "string", Required: true, Desc: "被回复者 QQ 号"}, {Name: "reply_uin", Type: "string", Desc: "楼中楼被回复者 QQ 号"}, {Name: "reply_name", Type: "string", Desc: "楼中楼被回复者昵称"}}},
 		{"set_qzone_msg_right", "修改说说可见范围", []ParamDoc{{Name: "tid", Type: "string", Required: true, Desc: "说说 ID"}, {Name: "ugc_right", Type: "integer", Required: true, Desc: "可见范围"}, {Name: "target_uins", Type: "string[]", Desc: "部分可见或不可见时的 QQ 号列表"}}},
+		{"get_qzone_feeds", "获取好友动态", []ParamDoc{{Name: "page_num", Type: "integer", Desc: "页码，默认 1"}, {Name: "count", Type: "integer", Desc: "每页条数，默认 10，上限 50"}, {Name: "cursor", Type: "string", Desc: "翻页游标"}}},
+		{"get_qzone_home_feeds", "获取主页动态", []ParamDoc{{Name: "target_uin", Type: "string", Desc: "目标 QQ 号，不填使用当前账号"}, {Name: "cursor", Type: "string", Desc: "翻页游标"}}},
+		{"get_qzone_public_feeds", "获取公域动态", []ParamDoc{{Name: "cursor", Type: "string", Desc: "翻页游标"}}},
+		{"get_qzone_visitors", "获取空间访客", []ParamDoc{{Name: "type", Type: "string", Desc: "访客类型：normal 看过我的，blocked 被挡访客（黄钻专属），默认 normal"}, {Name: "pos", Type: "integer", Desc: "起始位置，默认 0"}, {Name: "num", Type: "integer", Desc: "条数，默认 20，上限 100"}, {Name: "mask", Type: "integer", Desc: "来源过滤位掩码，默认 2"}, {Name: "mod", Type: "integer", Desc: "访问模块维度，默认 0"}, {Name: "clear", Type: "integer", Desc: "是否清除未读标记，默认 0"}, {Name: "fupdate", Type: "integer", Desc: "是否强制刷新，默认 1"}, {Name: "cursor", Type: "string", Desc: "翻页游标"}}},
+		{"get_qzone_blocked_visitors", "获取被挡访客（黄钻专属）", []ParamDoc{{Name: "pos", Type: "integer", Desc: "起始位置，默认 0"}, {Name: "num", Type: "integer", Desc: "条数，默认 20，上限 100"}, {Name: "mod", Type: "integer", Desc: "访问模块维度，默认 0"}, {Name: "clear", Type: "integer", Desc: "是否清除未读被挡标记，默认 0"}, {Name: "fupdate", Type: "integer", Desc: "是否强制刷新，默认 1"}, {Name: "cursor", Type: "string", Desc: "翻页游标"}}},
 		{"get_cookies", "获取 QQ 空间登录 Cookies", []ParamDoc{{Name: "domain", Type: "string", Desc: "域名，默认 qzone.qq.com"}}},
 	} {
 		d := d

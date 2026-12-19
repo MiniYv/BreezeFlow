@@ -47,6 +47,16 @@ func TestMemberOfFastPathUsesSingleMemberAction(t *testing.T) {
 					"specialTitle": "boss", "specialTitleExpireTime": 300,
 					"isSpecialShielded": false, "country": "CN", "province": "Zhejiang", "city": "Hangzhou",
 				}}}
+			case "profileDetails":
+				// memberWithProfile enriches the single member from the native
+				// profile store; answer it so the enrichment wait ends at once.
+				data = []map[string]any{{"key": "u_test", "value": map[string]any{
+					"uid": "u_test", "uin": "10002",
+					"coreInfo":  map[string]any{"uid": "u_test", "uin": "10002", "nick": "miniyv"},
+					"baseInfo":  map[string]any{"nick": "miniyv"},
+					"commonExt": map[string]any{"regTime": 1600000000},
+					"qqLevel":   map[string]any{"crownNum": 1},
+				}}}
 			default:
 				t.Errorf("unexpected action %q on the fast path", cmd.Action)
 				data = map[string]any{}

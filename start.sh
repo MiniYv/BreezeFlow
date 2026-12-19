@@ -6,11 +6,15 @@
 #   ./start.sh -uin 12345       bind an account
 #   ./start.sh -logs            follow the running daemon's log (starts nothing)
 #
-# Why it is not a thin wrapper around the binary: on a headless Linux box the
-# client must be started, given a virtual display, allowed to render, and only
-# then injected. Doing that by hand is where every earlier failure came from.
-# On a desktop Linux the display step is skipped; on Windows this script is not
-# used at all.
+# Injection model (Linux):
+#   - Single launch path: LD_PRELOAD=bin/breeze-linux-<arch>.so — ONE .so with
+#     goq statically embedded (mirrors the Windows single DLL). goq's Go runtime
+#     does NOT auto-start at load (its .init_array is renamed at build time); the
+#     proxy catches wrapper.node via an interposed dlopen(), waits out login,
+#     then manually boots the Go runtime and goq post-login.
+#   - One artifact total. No gdb/attach path, no separate goq core.
+#   - If a QQ process is already running without the bridge, start.sh restarts
+#     it under preload rather than attaching.
 set -u
 cd "$(dirname "$0")" || exit 1
 ROOT="$PWD"
@@ -61,9 +65,24 @@ if [ -n "$LOGS_FLAG" ]; then
 fi
 
 QQ_BIN="${QQ_BIN:-/opt/QQ/qq}"
-SO="$ROOT/bin/breeze.so"
-[ -f "$SO" ] || SO="$ROOT/breeze.so"
+case "$(uname -m)" in
+  x86_64|amd64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  *) ARCH="amd64" ;;
+esac
+find_first() {
+  for candidate in "$@"; do
+    if [ -f "$candidate" ]; then printf '%s\n' "$candidate"; return 0; fi
+  done
+  return 1
+}
+# Single .so (goq statically embedded, Go runtime boots post-login); this is the
+# default launch path.
+PROXY_SO=$(find_first \
+  "$ROOT/bin/breeze-linux-$ARCH.so" "$ROOT/breeze-linux-$ARCH.so" \
+  "$ROOT/bin/breeze.so" "$ROOT/breeze.so" || true)
 PROFILE="${BF_PROFILE:-$ROOT/.runtime}"
+BF_LOG_FILE="$PROFILE/breeze.log"
 
 kill_daemon() {
   local pid args
@@ -81,8 +100,21 @@ start_daemon() {
     >/dev/null 2>&1 </dev/null
 }
 
+client_pid() {
+  pgrep -f "^$QQ_BIN" | head -1
+}
+
 client_running() {
   pgrep -f "^$QQ_BIN" >/dev/null 2>&1
+}
+
+# True when the running client already has a BreezeFlow bridge mapped.
+# Checks the mapped path, not an env guess.
+bridge_loaded() {
+  local pid="$1"
+  [ -n "${pid:-}" ] || return 1
+  [ -r "/proc/$pid/maps" ] || return 1
+  [ -n "$PROXY_SO" ] && grep -qF "$PROXY_SO" "/proc/$pid/maps" 2>/dev/null
 }
 
 # A display that answers is a real desktop; no virtual screen is needed there.
@@ -122,23 +154,49 @@ wait_render() {
   return 1
 }
 
-inject_bridge() {
-  [ -f "$SO" ] || { echo "  skip inject: $SO missing" >&2; return 1; }
-  command -v gdb >/dev/null 2>&1 || { echo "  skip inject: gdb missing" >&2; return 1; }
-  QPID=$(pgrep -f "^$QQ_BIN" | head -1)
-  [ -n "${QPID:-}" ] || { echo "  skip inject: client pid unknown" >&2; return 1; }
-  # dlopen after the client has rendered: loading earlier leaves the realm without
-  # a napi environment, and loading via LD_PRELOAD blanks the window outright.
-  timeout 90 gdb -p "$QPID" -batch \
-    -ex "set confirm off" \
-    -ex "call (void*)dlopen(\"$SO\", 258)" \
-    -ex "detach" -ex quit >"$PROFILE/gdb.log" 2>&1
-  if grep -q detached "$PROFILE/gdb.log"; then
-    echo "  injected into pid $QPID"
-    return 0
-  fi
-  echo "  injection may have failed; see $PROFILE/gdb.log" >&2
+log_count() {
+  if [ -f "$1" ]; then wc -l <"$1" | tr -d ' '; else echo 0; fi
+}
+
+# wait_log_after FILE BASELINE_LINES PATTERN SECONDS: succeeds only when a line
+# appended after the baseline contains PATTERN. Used to verify real injection.
+wait_log_after() {
+  local file="$1" base="$2" pat="$3" secs="$4" i
+  for i in $(seq 1 "$secs"); do
+    sleep 1
+    if [ -f "$file" ] && [ "$(log_count "$file")" -gt "$base" ]; then
+      if tail -n +"$((base + 1))" "$file" | grep -qF "$pat"; then
+        return 0
+      fi
+    fi
+  done
   return 1
+}
+
+# Env shared by any client process (HOME/profile/DISPLAY stay unchanged so the
+# existing login ticket in the profile is reused).
+client_env() {
+  ensure_display
+  export HOME="$PROFILE"
+  export LIBGL_ALWAYS_SOFTWARE=1
+  export BF_LOG="$BF_LOG_FILE"
+  # goq dials BF_GOQ_SOCK at goq_boot; obrtd must listen before that.
+  export BF_GOQ_SOCK="${BF_GOQ_SOCK:-/tmp/breezeflow-goq.sock}"
+}
+
+# Default launch path: LD_PRELOAD the single .so (goq embedded). The
+# Chromium/QQ flags stay exactly as before; only the injection env changes.
+launch_preload() {
+  if [ -z "$PROXY_SO" ]; then
+    echo "  preload module missing (looked for bin/breeze-linux-$ARCH.so)" >&2
+    return 1
+  fi
+  export LD_PRELOAD="$PROXY_SO"
+  setsid --fork "$QQ_BIN" --no-sandbox --disable-gpu --in-process-gpu \
+    --disable-gpu-compositing --disable-dev-shm-usage \
+    --user-data-dir="$PROFILE/.config/QQ" >"$PROFILE/qq.log" 2>&1 </dev/null
+  unset LD_PRELOAD
+  wait_render
 }
 
 # ---- main --------------------------------------------------------------
@@ -147,9 +205,21 @@ echo " BreezeFlow - protocol interop runtime"
 echo "============================================"
 
 if client_running; then
-  echo "  client: already running, reusing it"
-  kill_daemon; sleep 2
-  start_daemon
+  QPID=$(client_pid)
+  if bridge_loaded "$QPID"; then
+    echo "  client: already running with the bridge (pid $QPID), reusing it"
+    kill_daemon; sleep 2
+    start_daemon
+  else
+    echo "  client: running without the proxy bridge (pid $QPID)"
+    kill_daemon; sleep 2
+    start_daemon
+    echo "  restart: relaunching the client under preload"
+    pkill -x qq 2>/dev/null
+    sleep 3
+    client_env
+    launch_preload || exit 1
+  fi
 else
   if [ ! -x "$QQ_BIN" ]; then
     echo "  client: no client at $QQ_BIN, running the protocol side only"
@@ -162,26 +232,12 @@ else
     sleep 3
 
     echo "[2/3] display"
-    ensure_display
-    export HOME="$PROFILE"
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export BF_LOG="$PROFILE/breeze.log"
-    # goq dials BF_GOQ_SOCK once at goq_boot; obrtd must listen before that, and
-    # must stay alive afterwards (no reconnect — see below).
-    export BF_GOQ_SOCK="${BF_GOQ_SOCK:-/tmp/breezeflow-goq.sock}"
-    unset LD_PRELOAD
+    client_env
 
     echo "[3/3] client + daemon"
     start_daemon
     sleep 10
-    setsid --fork "$QQ_BIN" --no-sandbox --disable-gpu --in-process-gpu \
-      --disable-gpu-compositing --disable-dev-shm-usage \
-      --user-data-dir="$PROFILE/.config/QQ" >"$PROFILE/qq.log" 2>&1 </dev/null
-    wait_render || exit 1
-    inject_bridge || exit 1
-    # No reconnect: goq dials the unix socket exactly once at goq_boot and cannot
-    # re-dial, so killing obrtd here would tear down the only channel and leave
-    # the runtime permanently disconnected until QQ is restarted.
+    launch_preload || exit 1
   fi
 fi
 

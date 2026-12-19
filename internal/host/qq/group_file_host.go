@@ -6,13 +6,8 @@ package qq
 
 import (
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -20,169 +15,57 @@ import (
 	"obrt/internal/model"
 )
 
-// groupFileUploadHashes carries the digests QQ's upload preflight requires.
-type groupFileUploadHashes struct {
-	Size    int64
-	MD5     string
-	SHA1    string
-	MD5Head string
+// uploadRMFileReply is the RichMedia upload result returned by the goq atom.
+type uploadRMFileReply struct {
+	FileID      string `json:"fileId"`
+	FileModelID string `json:"fileModelId"`
+	UUID        string `json:"uuid"`
+	RetMsg      string `json:"retMsg"`
 }
 
-// fileHeadHashLimit is the 10 MiB prefix QQ hashes for the c2c head digest.
-const fileHeadHashLimit = 10002432
-
-// hashGroupFile streams one file once to produce MD5, SHA1 and head MD5.
-func hashGroupFile(path string) (groupFileUploadHashes, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return groupFileUploadHashes{}, err
-	}
-	defer f.Close()
-	hMD5 := md5.New()
-	hSHA1 := sha1.New()
-	hHead := md5.New()
-	buf := make([]byte, 64*1024)
-	var total, head int64
-	for {
-		n, rerr := f.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			_, _ = hMD5.Write(chunk)
-			_, _ = hSHA1.Write(chunk)
-			if head < fileHeadHashLimit {
-				remain := int64(fileHeadHashLimit) - head
-				take := int64(n)
-				if take > remain {
-					take = remain
-				}
-				_, _ = hHead.Write(chunk[:take])
-				head += take
-			}
-			total += int64(n)
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return groupFileUploadHashes{}, rerr
-		}
-	}
-	return groupFileUploadHashes{
-		Size:    total,
-		MD5:     hex.EncodeToString(hMD5.Sum(nil)),
-		SHA1:    hex.EncodeToString(hSHA1.Sum(nil)),
-		MD5Head: hex.EncodeToString(hHead.Sum(nil)),
-	}, nil
-}
-
-type groupFileUploadInitReply struct {
-	RetCode       int    `json:"retCode"`
-	RetMsg        string `json:"retMsg"`
-	ClientWording string `json:"clientWording"`
-	FileID        string `json:"fileId"`
-	BusID         int    `json:"busId"`
-	BoolFileExist bool   `json:"boolFileExist"`
-}
-
-type privateFileUploadInitReply struct {
-	RetCode       int    `json:"retCode"`
-	RetMsg        string `json:"retMsg"`
-	FileID        string `json:"fileId"`
-	UUID          string `json:"uuid"`
-	BoolFileExist bool   `json:"boolFileExist"`
-}
-
-// registerGroupFile asks QQ to create a group-file record without uploading
-// bytes or posting a chat card; used when upload_file is false.
+// registerGroupFile uploads the file to QQ storage (no chat card) and returns
+// the issued file id; used when upload_file is false. This build's native
+// upload-without-message methods are no-ops, so the file rides the send path
+// and is recalled right after its echo is read.
 func (s *Service) registerGroupFile(ctx context.Context, groupID int64, path, name, folder string) (string, error) {
-	hashes, err := hashGroupFile(path)
-	if err != nil {
+	var reply uploadRMFileReply
+	if err := s.Call("uploadFileViaSend", path, 2, strconv.FormatInt(groupID, 10)).Do(ctx, &reply); err != nil {
 		return "", fmt.Errorf("group file upload: %w", err)
 	}
-	if hashes.Size == 0 {
-		return "", fmt.Errorf("group file upload: file is empty")
+	fileID := reply.FileID
+	if fileID == "" {
+		fileID = reply.UUID
+	}
+	if fileID == "" {
+		return "", fmt.Errorf("group file upload returned no file id")
 	}
 	if folder == "" {
 		folder = "/"
 	}
-	busID := 102
-	var reply groupFileUploadInitReply
-	initAt := func(bus int) error {
-		var out groupFileUploadInitReply
-		if err := s.Call("groupFileUploadInit", strconv.FormatInt(groupID, 10), folder, name, hashes.Size, hashes.SHA1, hashes.MD5, bus).Do(ctx, &out); err != nil {
-			return err
-		}
-		reply = out
-		return nil
-	}
-	if err := initAt(busID); err != nil {
-		return "", fmt.Errorf("group file upload: %w", err)
-	}
-	// QQ falls back to temporary storage on storage-limit rejections.
-	if reply.RetCode == -403 || reply.RetCode == -9801 || reply.RetCode == -98090 {
-		busID = 104
-		if err := initAt(busID); err != nil {
-			return "", fmt.Errorf("group file upload: %w", err)
-		}
-	}
-	if reply.RetCode != 0 {
-		return "", fmt.Errorf("QQ rejected group file preflight: code=%d %s %s", reply.RetCode, reply.RetMsg, reply.ClientWording)
-	}
-	if reply.FileID == "" {
-		return "", fmt.Errorf("group file preflight returned no file id")
-	}
-	bus := int32(busID)
-	if reply.BusID > 0 {
-		bus = int32(reply.BusID)
-	}
-	s.fileMeta.Store(fileMetaKey(groupID, reply.FileID), groupFileMeta{BusID: bus, ParentID: folder})
-	return reply.FileID, nil
+	s.fileMeta.Store(fileMetaKey(groupID, fileID), groupFileMeta{ParentID: folder})
+	return fileID, nil
 }
 
-// registerPrivateFile asks QQ to create a c2c-file record without uploading
-// bytes or sending a message; used when upload_file is false.
+// registerPrivateFile uploads the file to QQ storage (no chat message) and
+// returns the issued file id; used when upload_file is false.
 func (s *Service) registerPrivateFile(ctx context.Context, userID int64, path, name string) (string, error) {
 	if userID <= 0 {
 		return "", fmt.Errorf("private file upload: user_id must be positive")
-	}
-	hashes, err := hashGroupFile(path)
-	if err != nil {
-		return "", fmt.Errorf("private file upload: %w", err)
-	}
-	if hashes.Size == 0 {
-		return "", fmt.Errorf("private file upload: file is empty")
-	}
-	var self struct {
-		Uin string `json:"uin"`
-	}
-	if err := s.Call("getSelfUin").Do(ctx, &self); err != nil {
-		return "", fmt.Errorf("private file upload: resolve self uin: %w", err)
-	}
-	selfUIN, err := strconv.ParseInt(self.Uin, 10, 64)
-	if err != nil || selfUIN <= 0 {
-		return "", fmt.Errorf("private file upload: invalid self uin %q", self.Uin)
-	}
-	senderUID, err := s.ResolveUID(strconv.FormatInt(selfUIN, 10))
-	if err != nil {
-		return "", fmt.Errorf("private file upload: resolve self uid: %w", err)
 	}
 	receiverUID, err := s.ResolveUID(strconv.FormatInt(userID, 10))
 	if err != nil {
 		return "", fmt.Errorf("private file upload: resolve peer uid: %w", err)
 	}
-	var reply privateFileUploadInitReply
-	if err := s.Call("privateFileUploadInit", senderUID, receiverUID, name, hashes.Size, hashes.MD5Head, hashes.SHA1, hashes.MD5).Do(ctx, &reply); err != nil {
+	var reply uploadRMFileReply
+	if err := s.Call("uploadFileViaSend", path, 1, receiverUID).Do(ctx, &reply); err != nil {
 		return "", fmt.Errorf("private file upload: %w", err)
 	}
-	if reply.RetCode != 0 {
-		return "", fmt.Errorf("QQ rejected private file preflight: code=%d %s", reply.RetCode, reply.RetMsg)
-	}
-	fileID := reply.UUID
+	fileID := reply.FileID
 	if fileID == "" {
-		fileID = reply.FileID
+		fileID = reply.UUID
 	}
 	if fileID == "" {
-		return "", fmt.Errorf("private file preflight returned no file id")
+		return "", fmt.Errorf("private file upload returned no file id")
 	}
 	return fileID, nil
 }

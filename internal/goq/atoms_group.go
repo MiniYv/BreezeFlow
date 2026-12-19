@@ -11,6 +11,7 @@ package main
 // net/http, since the injected process has no goq https closure.
 
 import (
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,6 +100,8 @@ func registerGroup(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["groupFileInvalidate"] = a.groupFileInvalidate
 	actions["groupFileUploadInit"] = a.groupFileUploadInit
 	actions["privateFileUploadInit"] = a.privateFileUploadInit
+	actions["uploadRMFile"] = a.uploadRMFile
+	actions["uploadFileViaSend"] = a.uploadFileViaSend
 }
 
 // invalidateGroupList drops the cached group list (groups:*) so the next
@@ -483,7 +487,7 @@ func (a *groupAtom) tempListener(svc NapiValue, addMethod, removeMethod, cbMetho
 		cleanup()
 		return nil, nil, err
 	}
-	// QQ 9.9.37's addKernelGroupListener answers the listener id as a JS String,
+	// Linux QQ 3.2.x's addKernelGroupListener answers the listener id as a JS String,
 	// not an int32; keep both the numeric and string forms so remove receives
 	// the same type.
 	lid, lidErr := a.napi.ReadInt32(lidV)
@@ -1131,7 +1135,7 @@ func (a *groupAtom) waitQueueGroupList(timeout time.Duration) any {
 
 // groupListFromRecent builds the group list from QQ's recent-contact list: its
 // group entries carry the group code (peerUid) and display name. This is the
-// fallback for QQ 9.9.37 where getGroupList throws.
+// fallback for Linux QQ 3.2.x where getGroupList throws.
 func (a *groupAtom) groupListFromRecent() any {
 	s, err := a.sess()
 	if err != nil {
@@ -2474,7 +2478,7 @@ func (a *groupAtom) memberListReplyRaw(raw any) any {
 	if infos, ok := res["infos"].([]any); ok {
 		return map[string]any{"errCode": m["errCode"], "errMsg": m["errMsg"], "members": infos}
 	}
-	// QQ 9.9.37's getAllMemberList result carries ids: [{index, uid}, ...].
+	// Linux QQ 3.2.x's getAllMemberList result carries ids: [{index, uid}, ...].
 	if ids, ok := res["ids"].([]any); ok {
 		members := make([]any, 0, len(ids))
 		for _, e := range ids {
@@ -4632,6 +4636,30 @@ func oidbResultKind(n int) string {
 	return "handler-reject"
 }
 
+// oidbFieldMap renders a protobuf buffer's top-level tags so a schema mismatch
+// (wrong field number/wire type) is visible without a native decoder.
+func oidbFieldMap(b []byte) string {
+	m := pbDecode(b)
+	keys := make([]uint64, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	var sb strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		switch v := m[k].(type) {
+		case uint64:
+			fmt.Fprintf(&sb, "%d:v%d", k, v)
+		case []byte:
+			fmt.Fprintf(&sb, "%d:b%d", k, len(v))
+		}
+	}
+	return sb.String()
+}
+
 // resolveOidbCmdName asks QQ's own util for the SSO command spelling and falls
 // back to the lowercase contend name only when the util returns nothing. Any
 // non-empty string is trusted verbatim, including the web transport spelling
@@ -4711,7 +4739,7 @@ func (a *groupAtom) sendOidbWithEnvelope(cmd, sub int, body []byte, defaultReser
 		{oidbCmdName(cmd, sub), false, defaultReserved},
 		{oidbCmdName(cmd, sub), false, !defaultReserved},
 	}
-	diagLog(fmt.Sprintf("sendOidbWithEnvelope cmd=0x%x sub=%d resolved=%q variants=%d", cmd, sub, resolved, len(variants)))
+	diagLog(fmt.Sprintf("sendOidbWithEnvelope cmd=0x%x sub=%d resolved=%q variants=%d bodyMap=%s bodyHex=%s", cmd, sub, resolved, len(variants), oidbFieldMap(body), hex.EncodeToString(body[:minInt(len(body), 96)])))
 	var errs []string
 	for i, v := range variants {
 		payload := body
@@ -4771,7 +4799,12 @@ func buildPrivateFileUploadInitBody(senderUID, receiverUID, fileName string, fil
 		inner = append(inner, pbBytes(110, md5Raw)...)
 	}
 	body := pbUint(1, 1700)
-	body = append(body, pbBytes(19, inner)...)
+	// field2 is the seq/service-type field QQ NT's 0xE37 envelope requires;
+	// the download subcommand emits it too (field2=1 there).
+	body = append(body, pbUint(2, 2)...)
+	// The 0xE37 body lives in field 14 (not 19); QQ NT's download subcommand
+	// uses 14 and the upload subcommand shares the same envelope.
+	body = append(body, pbBytes(14, inner)...)
 	body = append(body, pbUint(101, 3)...)
 	body = append(body, pbUint(102, 1)...)
 	body = append(body, pbUint(200, 1)...)
@@ -4846,7 +4879,7 @@ func parsePrivateFileUploadInitResponse(raw []byte) (map[string]any, error) {
 		return nil, err
 	}
 	m := pbDecode(body)
-	upBytes, ok := m[19].([]byte)
+	upBytes, ok := m[14].([]byte)
 	if !ok {
 		return nil, fmt.Errorf("private file upload init response missing upload")
 	}
@@ -4936,6 +4969,813 @@ func pbPBString(v any) string {
 		return string(b)
 	}
 	return ""
+}
+
+// uploadRMFile uploads a local file to QQ storage without sending a chat
+// message and returns the issued file id. bizType: 1 c2c, 2 group.
+func (a *groupAtom) uploadRMFile(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	filePath := argString(args, 0)
+	bizType := int32(argInt(args, 1))
+	peerUid := argString(args, 2)
+	if filePath == "" || peerUid == "" {
+		return nil, fmt.Errorf("uploadRMFile requires filePath, bizType and peerUid")
+	}
+	if bizType <= 0 {
+		bizType = 2
+	}
+	diagLog(fmt.Sprintf("uploadRMFile enter path=%q biz=%d peer=%q", filePath, bizType, peerUid))
+	if fi, serr := os.Stat(filePath); serr != nil {
+		diagLog(fmt.Sprintf("uploadRMFile file stat err=%v", serr))
+	} else {
+		diagLog(fmt.Sprintf("uploadRMFile file stat ok size=%d", fi.Size()))
+	}
+	m, err := a.msgService()
+	if err != nil {
+		diagLog(fmt.Sprintf("uploadRMFile msgService err=%v", err))
+		return nil, err
+	}
+	defer release(m)
+	rm, err := a.richMedia()
+	if err != nil {
+		diagLog(fmt.Sprintf("uploadRMFile richMedia err=%v", err))
+		return nil, err
+	}
+	defer release(rm)
+	diagLog(fmt.Sprintf("uploadRMFile richMedia tag=%q", a.ser.jsTag(rm)))
+	if err := a.ser.hasMethod(rm, "uploadRMFileWithoutMsg"); err != nil {
+		diagLog(fmt.Sprintf("uploadRMFile hasMethod err=%v", err))
+		return nil, err
+	}
+
+	// Probe a trivial RichMedia getter to confirm the service is wired (not a
+	// null-impl shell that silently no-ops uploads) and log QQ's file tmp dir.
+	if tmp, terr := a.napi.CallMethod(rm, "getFileTmpPath"); terr == nil && tmp != 0 {
+		if s, serr := a.napi.ReadString(tmp); serr == nil {
+			diagLog(fmt.Sprintf("uploadRMFile getFileTmpPath=%q", s))
+		} else {
+			diagLog(fmt.Sprintf("uploadRMFile getFileTmpPath tag=%q", a.ser.jsTag(tmp)))
+		}
+		release(tmp)
+	} else {
+		diagLog(fmt.Sprintf("uploadRMFile getFileTmpPath err=%v", terr))
+	}
+
+	// Stage the file into QQ's media cache path (getRichMediaFilePathForGuild)
+	// and upload from there; an arbitrary path may make the upload method skip.
+	stagedPath := filePath
+	if sp, serr := a.stageUploadFile(m, filePath); serr == nil && sp != "" {
+		stagedPath = sp
+		diagLog(fmt.Sprintf("uploadRMFile stagedPath=%q", stagedPath))
+	} else {
+		diagLog(fmt.Sprintf("uploadRMFile stage err=%v (using original path)", serr))
+	}
+
+	// Observe every RichMedia listener callback so a silent no-op variant is
+	// distinguishable from an event delivered under a different name.
+	probeNames := []string{
+		"onRichMediaUploadComplete",
+		"onRichMediaDownloadComplete",
+		"onRichMediaProgerssUpdate",
+		"onGroupFileInfoUpdate",
+	}
+	chans, cleanup, err := a.tempMsgListenerMulti(m, probeNames)
+	if err != nil {
+		diagLog(fmt.Sprintf("uploadRMFile tempMsgListenerMulti err=%v", err))
+		return nil, err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+
+	transferID := newTransferID()
+	diagLog(fmt.Sprintf("uploadRMFile transferId=%q", transferID))
+
+	variants := []struct {
+		tag    string
+		strVal string
+		isBool bool
+	}{
+		{tag: `useNTV2="0"`, strVal: "0"},
+		{tag: `useNTV2="1"`, strVal: "1"},
+		{tag: `useNTV2=bool(true)`, isBool: true},
+	}
+	var observed []string
+	for _, v := range variants {
+		diagLog(fmt.Sprintf("uploadRMFile trying variant %s", v.tag))
+		var ntv2 NapiValue
+		if v.isBool {
+			ntv2, err = jsBoolValue(a.napi, true)
+		} else {
+			ntv2, err = a.napi.String(v.strVal)
+		}
+		if err != nil {
+			diagLog(fmt.Sprintf("uploadRMFile %s ntv2 build err=%v", v.tag, err))
+			continue
+		}
+		obj, err := a.uploadRMArgObj(stagedPath, bizType, peerUid, transferID, ntv2)
+		release(ntv2)
+		if err != nil {
+			diagLog(fmt.Sprintf("uploadRMFile %s argObj err=%v", v.tag, err))
+			continue
+		}
+		r, err := a.napi.CallMethod(rm, "uploadRMFileWithoutMsg", obj)
+		release(obj)
+		if err != nil {
+			diagLog(fmt.Sprintf("uploadRMFile %s CallMethod err=%v", v.tag, err))
+			continue
+		}
+		prom := a.ser.isPromise(r)
+		diagLog(fmt.Sprintf("uploadRMFile %s ret=%q isPromise=%v", v.tag, a.ser.jsTag(r), prom))
+		if prom {
+			v2, aerr := a.napi.AwaitPromiseTimeout(r, 4*time.Second)
+			release(r)
+			if aerr == nil {
+				resCode, _ := a.ser.readIntField(v2, "result")
+				resMsg := a.ser.readStringField(v2, "errMsg")
+				diagLog(fmt.Sprintf("uploadRMFile %s promise result=%d errMsg=%q", v.tag, resCode, truncateRunes(resMsg, 120)))
+				release(v2)
+				if resCode != 0 {
+					continue
+				}
+			} else {
+				diagLog(fmt.Sprintf("uploadRMFile %s await err=%v", v.tag, aerr))
+			}
+		} else {
+			release(r)
+		}
+
+		if out, hit, seen := a.waitUploadDone(chans, v.tag, 5*time.Second); hit {
+			return out, nil
+		} else {
+			observed = append(observed, seen...)
+		}
+	}
+	if out, err := a.tryOnlyUploadFile(rm, chans, bizType, peerUid, stagedPath, transferID); err == nil && out != nil {
+		return out, nil
+	} else {
+		diagLog(fmt.Sprintf("uploadRMFile onlyUploadFile fallback err=%v", err))
+	}
+	if len(observed) > 0 {
+		return nil, fmt.Errorf("uploadRMFile timeout: no upload-complete; observed=[%s] transferId=%s", strings.Join(observed, ","), transferID)
+	}
+	return nil, fmt.Errorf("uploadRMFile timeout: no RichMedia callback for any variant; transferId=%s", transferID)
+}
+
+// tryOnlyUploadFile attempts the newer onlyUploadFile(peer, fileInfo) API and
+// returns the decoded file id on success. Logs ret tag + result.
+func (a *groupAtom) tryOnlyUploadFile(rm NapiValue, chans map[string]chan *CallbackEvent, bizType int32, peerUid, filePath, transferID string) (map[string]any, error) {
+	if err := a.ser.hasMethod(rm, "onlyUploadFile"); err != nil {
+		return nil, err
+	}
+	chatType := 2
+	if bizType == 1 {
+		chatType = 1
+	}
+	peer, err := a.ser.peer(chatType, peerUid)
+	if err != nil {
+		return nil, err
+	}
+	defer release(peer)
+	info, err := a.napi.Object()
+	if err != nil {
+		return nil, err
+	}
+	defer release(info)
+	fileName := filePath
+	if i := strings.LastIndexAny(filePath, `/\`); i >= 0 {
+		fileName = filePath[i+1:]
+	}
+	fileSize := ""
+	if fi, serr := os.Stat(filePath); serr == nil {
+		fileSize = strconv.FormatInt(fi.Size(), 10)
+	}
+	setStr := func(name, val string) error {
+		v, verr := a.napi.String(val)
+		if verr != nil {
+			return verr
+		}
+		defer release(v)
+		return a.napi.SetNamedProperty(info, name, v)
+	}
+	for name, val := range map[string]string{
+		"fileName":   fileName,
+		"filePath":   filePath,
+		"fileSize":   fileSize,
+		"md5HexStr":  fileMD5Hex(filePath),
+		"folderId":   "",
+		"transferId": transferID,
+	} {
+		if err := setStr(name, val); err != nil {
+			return nil, err
+		}
+	}
+	r, err := a.napi.CallMethod(rm, "onlyUploadFile", peer, info)
+	if err != nil {
+		diagLog(fmt.Sprintf("tryOnlyUploadFile CallMethod err=%v", err))
+		return nil, err
+	}
+	diagLog(fmt.Sprintf("tryOnlyUploadFile ret=%q isPromise=%v", a.ser.jsTag(r), a.ser.isPromise(r)))
+	if a.ser.isPromise(r) {
+		v, aerr := a.napi.AwaitPromiseTimeout(r, 6*time.Second)
+		release(r)
+		if aerr != nil {
+			diagLog(fmt.Sprintf("tryOnlyUploadFile await err=%v", aerr))
+			return nil, aerr
+		}
+		raw, _ := (&miscAtom{napi: a.napi}).jsonOf(v)
+		diagLog(fmt.Sprintf("tryOnlyUploadFile promise raw=%s", truncateRunes(string(raw), 400)))
+		resCode, _ := a.ser.readIntField(v, "result")
+		resMsg := a.ser.readStringField(v, "errMsg")
+		if out, ok := a.uploadResultFromValue(v); ok {
+			release(v)
+			return out, nil
+		}
+		release(v)
+		if resCode != 0 {
+			return nil, fmt.Errorf("onlyUploadFile result=%d %s", resCode, resMsg)
+		}
+	} else {
+		release(r)
+	}
+	if out, hit, _ := a.waitUploadDone(chans, "onlyUploadFile", 6*time.Second); hit {
+		return out, nil
+	}
+	return nil, fmt.Errorf("onlyUploadFile no completion event")
+}
+
+// uploadResultFromValue extracts fileId/fileModelId/uuid from an upload result
+// object; ok=false when none of the id fields are present.
+func (a *groupAtom) uploadResultFromValue(v NapiValue) (map[string]any, bool) {
+	raw, err := (&miscAtom{napi: a.napi}).jsonOf(v)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, false
+	}
+	common := mapAny(m["commonFileInfo"])
+	out := map[string]any{
+		"fileId":      strAny(m["fileId"]),
+		"fileModelId": strAny(m["fileModelId"]),
+		"uuid":        strAny(common["uuid"]),
+		"retMsg":      strAny(m["fileErrMsg"]),
+	}
+	if out["fileId"] == "" && out["fileModelId"] == "" && out["uuid"] == "" {
+		return nil, false
+	}
+	return out, true
+}
+
+// stageUploadFile copies the source file into QQ's media cache path (via
+// getRichMediaFilePathForGuild) so an upload method sees a staged file.
+func (a *groupAtom) stageUploadFile(m NapiValue, filePath string) (string, error) {
+	fileName := filePath
+	if i := strings.LastIndexAny(filePath, `/\`); i >= 0 {
+		fileName = filePath[i+1:]
+	}
+	obj, err := a.napi.Object()
+	if err != nil {
+		return "", err
+	}
+	defer release(obj)
+	if err := a.ser.setStr(obj, "md5HexStr", fileMD5Hex(filePath)); err != nil {
+		return "", err
+	}
+	if err := a.ser.setStr(obj, "fileName", fileName); err != nil {
+		return "", err
+	}
+	if err := a.ser.setInt(obj, "elementType", 3); err != nil { // File
+		return "", err
+	}
+	if err := a.ser.setInt(obj, "elementSubType", 0); err != nil {
+		return "", err
+	}
+	if err := a.ser.setInt(obj, "thumbSize", 0); err != nil {
+		return "", err
+	}
+	if err := a.ser.setBool(obj, "needCreate", true); err != nil {
+		return "", err
+	}
+	if err := a.ser.setInt(obj, "downloadType", 1); err != nil {
+		return "", err
+	}
+	if err := a.ser.setStr(obj, "file_uuid", ""); err != nil {
+		return "", err
+	}
+	r, err := a.napi.CallMethod(m, "getRichMediaFilePathForGuild", obj)
+	if err != nil {
+		return "", err
+	}
+	v, err := awaitIfNeededTimeout(a.napi, a.ser, r, 5*time.Second)
+	if err != nil {
+		release(v)
+		return "", err
+	}
+	dest, err := a.napi.ReadString(v)
+	release(v)
+	if err != nil || dest == "" {
+		return "", fmt.Errorf("getRichMediaFilePathForGuild non-string")
+	}
+	if err := copyFileTo(filePath, dest); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+// copyFileTo copies src to dst, creating/truncating dst.
+func copyFileTo(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// fileMD5Hex computes the lowercase hex MD5 of a file, or "" on any error.
+func fileMD5Hex(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := md5.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// uploadFileViaSend uploads a local file by sending it as a file message and
+// reading the issued file id from the onAddSendMsg echo, then recalling the
+// message so no chat card remains. Arg order matches uploadRMFile:
+// (filePath, bizType, peerUid). The recall is the unavoidable cost of this
+// build: uploadRMFileWithoutMsg/onlyUploadFile are compiled no-ops, so the
+// only byte-mover is the message send path.
+func (a *groupAtom) uploadFileViaSend(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	filePath := argString(args, 0)
+	bizType := int32(argInt(args, 1))
+	peerUid := argString(args, 2)
+	if filePath == "" || peerUid == "" {
+		return nil, fmt.Errorf("uploadFileViaSend requires filePath, bizType, peerUid")
+	}
+	if bizType <= 0 {
+		bizType = 2
+	}
+	chatType := 2
+	if bizType == 1 {
+		chatType = 1
+	}
+	m, err := a.msgService()
+	if err != nil {
+		return nil, err
+	}
+	defer release(m)
+	stagedPath := filePath
+	if sp, serr := a.stageUploadFile(m, filePath); serr == nil && sp != "" {
+		stagedPath = sp
+		diagLog(fmt.Sprintf("uploadFileViaSend stagedPath=%q", stagedPath))
+	} else {
+		diagLog(fmt.Sprintf("uploadFileViaSend stage err=%v", serr))
+	}
+	fileName := filePath
+	if i := strings.LastIndexAny(filePath, `/\`); i >= 0 {
+		fileName = filePath[i+1:]
+	}
+	fileSize := ""
+	if fi, serr := os.Stat(filePath); serr == nil {
+		fileSize = strconv.FormatInt(fi.Size(), 10)
+	}
+	md5hex := fileMD5Hex(filePath)
+	el := map[string]any{
+		"elementType": 3,
+		"elementId":   "",
+		"fileElement": map[string]any{
+			"fileName":  fileName,
+			"filePath":  stagedPath,
+			"md5HexStr": md5hex,
+			"fileMd5":   md5hex,
+			"fileSize":  fileSize,
+			"fileUuid":  "",
+			"fileSubId": "",
+		},
+	}
+	chans, cleanup, err := a.tempMsgListenerMulti(m, []string{
+		"onAddSendMsg",
+		"onRichMediaUploadComplete",
+		"onRichMediaDownloadComplete",
+		"onRichMediaProgerssUpdate",
+		"onMsgInfoListUpdate",
+		"onMsgInfoListAdd",
+	})
+	if err != nil {
+		diagLog(fmt.Sprintf("uploadFileViaSend tempMsgListenerMulti err=%v", err))
+		return nil, err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	peer, err := a.ser.peer(chatType, peerUid)
+	if err != nil {
+		return nil, err
+	}
+	jv, err := a.ser.goToJS(el)
+	if err != nil {
+		release(peer)
+		return nil, err
+	}
+	arr, err := a.napi.Array(1)
+	if err != nil {
+		release(peer)
+		release(jv)
+		return nil, err
+	}
+	if err := a.napi.SetElement(arr, 0, jv); err != nil {
+		release(peer)
+		release(jv)
+		release(arr)
+		return nil, err
+	}
+	release(jv)
+	zero, err := a.napi.String("0")
+	if err != nil {
+		release(peer)
+		release(arr)
+		return nil, err
+	}
+	empty, err := a.napi.MakeMap(nil)
+	if err != nil {
+		release(peer)
+		release(arr)
+		release(zero)
+		return nil, err
+	}
+	out, err := a.ser.callFireForget(m, "sendMsg", zero, peer, arr, empty)
+	if err != nil {
+		diagLog(fmt.Sprintf("uploadFileViaSend sendMsg err=%v", err))
+		return nil, err
+	}
+	diagLog(fmt.Sprintf("uploadFileViaSend sendMsg accepted=%v", out))
+	// The onAddSendMsg echo carries the msgId but the file id is still empty:
+	// the upload is async, so collect the id from onRichMediaUploadComplete (or
+	// the later message update) and recall only after both are known.
+	var msgID, fileID, modelID, uuid string
+	deadline := time.After(20 * time.Second)
+	for msgID == "" || (fileID == "" && modelID == "" && uuid == "") {
+		select {
+		case ev := <-chans["onAddSendMsg"]:
+			mID, fID, mID2, uID := a.extractSentFileID(ev)
+			diagLog(fmt.Sprintf("uploadFileViaSend onAddSendMsg msgId=%q fileId=%q fileModelId=%q uuid=%q", mID, fID, mID2, uID))
+			if msgID == "" {
+				msgID = mID
+			}
+			if fID != "" || mID2 != "" || uID != "" {
+				fileID, modelID, uuid = fID, mID2, uID
+			}
+		case ev := <-chans["onRichMediaUploadComplete"]:
+			out2, derr := a.uploadRMReply(ev)
+			diagLog(fmt.Sprintf("uploadFileViaSend onRichMediaUploadComplete out=%v err=%v", out2, derr))
+			if derr == nil && out2 != nil {
+				fileID = strAny(out2["fileId"])
+				modelID = strAny(out2["fileModelId"])
+				uuid = strAny(out2["uuid"])
+			}
+		case ev := <-chans["onRichMediaDownloadComplete"]:
+			diagLog(fmt.Sprintf("uploadFileViaSend onRichMediaDownloadComplete %s", a.uploadEvBrief(ev)))
+		case ev := <-chans["onRichMediaProgerssUpdate"]:
+			diagLog(fmt.Sprintf("uploadFileViaSend onRichMediaProgerssUpdate %s", a.uploadEvBrief(ev)))
+		case ev := <-chans["onMsgInfoListUpdate"]:
+			mID, fID, mID2, uID := a.extractSentFileID(ev)
+			diagLog(fmt.Sprintf("uploadFileViaSend onMsgInfoListUpdate msgId=%q fileId=%q fileModelId=%q uuid=%q", mID, fID, mID2, uID))
+			if fID != "" || mID2 != "" || uID != "" {
+				fileID, modelID, uuid = fID, mID2, uID
+			}
+		case ev := <-chans["onMsgInfoListAdd"]:
+			mID, fID, mID2, uID := a.extractSentFileID(ev)
+			diagLog(fmt.Sprintf("uploadFileViaSend onMsgInfoListAdd msgId=%q fileId=%q fileModelId=%q uuid=%q", mID, fID, mID2, uID))
+			if fID != "" || mID2 != "" || uID != "" {
+				fileID, modelID, uuid = fID, mID2, uID
+			}
+		case <-deadline:
+			diagLog(fmt.Sprintf("uploadFileViaSend timeout msgId=%q fileId=%q fileModelId=%q uuid=%q", msgID, fileID, modelID, uuid))
+			return nil, fmt.Errorf("uploadFileViaSend timeout: msgId=%s fileId=%s", msgID, fileID)
+		}
+	}
+	if msgID != "" {
+		a.recallUploadedMsg(m, chatType, peerUid, msgID)
+	}
+	id := fileID
+	if id == "" {
+		id = uuid
+	}
+	if id == "" {
+		id = modelID
+	}
+	if id == "" {
+		return nil, fmt.Errorf("uploadFileViaSend no file id (msgId=%s)", msgID)
+	}
+	return map[string]any{"fileId": fileID, "fileModelId": modelID, "uuid": uuid}, nil
+}
+
+// extractSentFileID pulls the msgId and file-element ids out of an onAddSendMsg
+// echo, whose payload is a bare record or a [record, ...] array.
+func (a *groupAtom) extractSentFileID(ev *CallbackEvent) (msgID, fileID, modelID, uuid string) {
+	if ev == nil || len(ev.Args) == 0 {
+		return "", "", "", ""
+	}
+	data, err := a.napi.argToValue(ev.Args[0])
+	if err != nil {
+		return "", "", "", ""
+	}
+	defer release(data)
+	raw, err := (&miscAtom{napi: a.napi}).jsonOf(data)
+	if err != nil || len(raw) == 0 {
+		return "", "", "", ""
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal(raw, &arr); err == nil && len(arr) > 0 {
+		return a.fileIDsFromRecord(arr[0])
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(raw, &rec); err == nil {
+		return a.fileIDsFromRecord(rec)
+	}
+	return "", "", "", ""
+}
+
+// fileIDsFromRecord reads the file element's id fields and the message id.
+func (a *groupAtom) fileIDsFromRecord(rec map[string]any) (msgID, fileID, modelID, uuid string) {
+	msgID = strAny(rec["msgId"])
+	els, _ := rec["elements"].([]any)
+	for _, e := range els {
+		em, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		fe, ok := em["fileElement"].(map[string]any)
+		if !ok {
+			continue
+		}
+		fileID = strAny(fe["fileId"])
+		modelID = strAny(fe["fileModelId"])
+		uuid = strAny(fe["fileUuid"])
+		if fileID != "" || modelID != "" || uuid != "" {
+			return
+		}
+	}
+	return
+}
+
+// recallUploadedMsg withdraws the just-sent file message so no chat card stays.
+func (a *groupAtom) recallUploadedMsg(m NapiValue, chatType int, peerUid, msgID string) {
+	peer, err := a.ser.peer(chatType, peerUid)
+	if err != nil {
+		diagLog(fmt.Sprintf("uploadFileViaSend recall peer err=%v", err))
+		return
+	}
+	ids, err := a.ser.goToJS([]string{msgID})
+	if err != nil {
+		release(peer)
+		diagLog(fmt.Sprintf("uploadFileViaSend recall ids err=%v", err))
+		return
+	}
+	_, err = a.ser.callFireForget(m, "recallMsg", peer, ids)
+	diagLog(fmt.Sprintf("uploadFileViaSend recall msgId=%s err=%v", msgID, err))
+}
+
+// uploadRMArgObj builds the uploadRMFileWithoutMsg argument object. ntv2 is a
+// pinned value consumed by the object (released by the caller).
+func (a *groupAtom) uploadRMArgObj(filePath string, bizType int32, peerUid, transferID string, ntv2 NapiValue) (NapiValue, error) {
+	obj, err := a.napi.Object()
+	if err != nil {
+		return 0, err
+	}
+	fail := func(e error) (NapiValue, error) {
+		release(obj)
+		return 0, e
+	}
+	setStr := func(name, val string) error {
+		v, err := a.napi.String(val)
+		if err != nil {
+			return err
+		}
+		defer release(v)
+		return a.napi.SetNamedProperty(obj, name, v)
+	}
+	if err := setStr("filePath", filePath); err != nil {
+		return fail(err)
+	}
+	bt, err := a.napi.Int32(bizType)
+	if err != nil {
+		return fail(err)
+	}
+	if err := a.napi.SetNamedProperty(obj, "bizType", bt); err != nil {
+		release(bt)
+		return fail(err)
+	}
+	release(bt)
+	if err := setStr("peerUid", peerUid); err != nil {
+		return fail(err)
+	}
+	if err := setStr("transferId", transferID); err != nil {
+		return fail(err)
+	}
+	if err := a.napi.SetNamedProperty(obj, "useNTV2", ntv2); err != nil {
+		return fail(err)
+	}
+	return obj, nil
+}
+
+// waitUploadDone waits for a RichMedia callback after one variant call,
+// returning the decoded result on completion and logging every other callback
+// name observed within the window.
+func (a *groupAtom) waitUploadDone(chans map[string]chan *CallbackEvent, tag string, timeout time.Duration) (map[string]any, bool, []string) {
+	deadline := time.After(timeout)
+	var seen []string
+	for {
+		select {
+		case ev := <-chans["onRichMediaUploadComplete"]:
+			diagLog(fmt.Sprintf("uploadRMFile %s got onRichMediaUploadComplete", tag))
+			out, err := a.uploadRMReply(ev)
+			if err != nil {
+				diagLog(fmt.Sprintf("uploadRMFile %s uploadRMReply err=%v", tag, err))
+				return nil, false, []string{"onRichMediaUploadComplete"}
+			}
+			return out, true, nil
+		case ev := <-chans["onRichMediaProgerssUpdate"]:
+			seen = append(seen, "onRichMediaProgerssUpdate")
+			diagLog(fmt.Sprintf("uploadRMFile %s onRichMediaProgerssUpdate %s", tag, a.uploadEvBrief(ev)))
+		case ev := <-chans["onRichMediaDownloadComplete"]:
+			seen = append(seen, "onRichMediaDownloadComplete")
+			diagLog(fmt.Sprintf("uploadRMFile %s onRichMediaDownloadComplete %s", tag, a.uploadEvBrief(ev)))
+		case ev := <-chans["onGroupFileInfoUpdate"]:
+			seen = append(seen, "onGroupFileInfoUpdate")
+			diagLog(fmt.Sprintf("uploadRMFile %s onGroupFileInfoUpdate %s", tag, a.uploadEvBrief(ev)))
+		case <-deadline:
+			return nil, false, seen
+		}
+	}
+}
+
+// uploadEvBrief renders one callback payload compactly for the diagnostic log.
+func (a *groupAtom) uploadEvBrief(ev *CallbackEvent) string {
+	if ev == nil || len(ev.Args) == 0 {
+		return "no-args"
+	}
+	data, err := a.napi.argToValue(ev.Args[0])
+	if err != nil {
+		return "arg-err"
+	}
+	defer release(data)
+	raw, err := (&miscAtom{napi: a.napi}).jsonOf(data)
+	if err != nil || len(raw) == 0 {
+		return "undecodable"
+	}
+	return truncateRunes(string(raw), 220)
+}
+
+// newTransferID mints an opaque correlation string; the kernel echoes it back
+// in onRichMediaUploadComplete.
+func newTransferID() string {
+	return fmt.Sprintf("bf-%d-%d", time.Now().UnixNano(), os.Getpid())
+}
+
+// tempMsgListenerMulti installs one msg listener carrying several callback
+// names, each bound to its own channel, so a caller can observe which event
+// the kernel actually dispatches. Returns name->channel plus a cleanup.
+func (a *groupAtom) tempMsgListenerMulti(m NapiValue, names []string) (map[string]chan *CallbackEvent, func(), error) {
+	br := currentBridge()
+	if br == nil || br.submit == nil || br.readEvent == nil || br.hub == nil {
+		return nil, nil, ErrNoBridge
+	}
+	listener, err := a.napi.Object()
+	if err != nil {
+		return nil, nil, err
+	}
+	chans := make(map[string]chan *CallbackEvent, len(names))
+	ids := make(map[string]uint32, len(names))
+	cbs := make([]NapiValue, 0, len(names))
+	releaseAll := func() {
+		for _, cb := range cbs {
+			release(cb)
+		}
+		release(listener)
+	}
+	unregisterAll := func() {
+		for _, n := range ids {
+			br.hub.unregister(n)
+		}
+	}
+	for _, name := range names {
+		id, ch := br.hub.register()
+		cb, cerr := a.napi.CreateFunction(name, int32(id))
+		if cerr != nil {
+			unregisterAll()
+			releaseAll()
+			return nil, nil, cerr
+		}
+		if wrapped, werr := wrapNativeCallback(a.napi, cb); werr == nil && wrapped != 0 {
+			release(cb)
+			cb = wrapped
+		} else {
+			release(wrapped)
+		}
+		if serr := a.napi.SetNamedProperty(listener, name, cb); serr != nil {
+			release(cb)
+			unregisterAll()
+			releaseAll()
+			return nil, nil, serr
+		}
+		cbs = append(cbs, cb)
+		ids[name] = id
+		chans[name] = ch
+	}
+	lidV, err := a.napi.CallMethod(m, "addKernelMsgListener", listener)
+	if err != nil {
+		unregisterAll()
+		releaseAll()
+		return nil, nil, err
+	}
+	lid, lidErr := a.napi.ReadInt32(lidV)
+	lidStr := ""
+	lidIsStr := false
+	if lidErr != nil {
+		if s, serr := a.napi.ReadString(lidV); serr == nil {
+			lidStr = s
+			lidIsStr = true
+		}
+	}
+	diagLog(fmt.Sprintf("tempMsgListenerMulti addKernelMsgListener lid=%d lidStr=%q lidErr=%v names=%d", lid, lidStr, lidErr, len(names)))
+	release(lidV)
+
+	removed := false
+	cleanup := func() {
+		if removed {
+			return
+		}
+		removed = true
+		var lidArg NapiValue
+		var e error
+		if lidIsStr {
+			lidArg, e = a.napi.String(lidStr)
+		} else {
+			lidArg, e = a.napi.Int32(lid)
+		}
+		if e == nil {
+			if res, e2 := a.napi.CallMethod(m, "removeKernelMsgListener", lidArg); e2 == nil {
+				release(res)
+			}
+			release(lidArg)
+		}
+		unregisterAll()
+		releaseAll()
+	}
+	return chans, cleanup, nil
+}
+
+// uploadRMReply decodes the onRichMediaUploadComplete payload into the file id.
+func (a *groupAtom) uploadRMReply(ev *CallbackEvent) (map[string]any, error) {
+	if ev == nil || len(ev.Args) == 0 {
+		return nil, fmt.Errorf("upload event empty")
+	}
+	data, err := a.napi.argToValue(ev.Args[0])
+	if err != nil {
+		return nil, err
+	}
+	defer release(data)
+	raw, err := (&miscAtom{napi: a.napi}).jsonOf(data)
+	if err != nil || len(raw) == 0 {
+		return nil, fmt.Errorf("upload payload empty")
+	}
+	diagLog(fmt.Sprintf("uploadRMFile uploadRMReply raw=%s", truncateRunes(string(raw), 400)))
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	common := mapAny(m["commonFileInfo"])
+	return map[string]any{
+		"fileId":      strAny(m["fileId"]),
+		"fileModelId": strAny(m["fileModelId"]),
+		"uuid":        strAny(common["uuid"]),
+		"retMsg":      strAny(m["fileErrMsg"]),
+	}, nil
 }
 
 // sendSsoOidb sends one raw SSO command and returns the response payload.
@@ -5070,7 +5910,7 @@ func (a *groupAtom) groupFileUrl(params json.RawMessage) (any, error) {
 	if busID <= 0 {
 		busID = 102
 	}
-	// QQ 9.9.37's 0x6d6_2 body is the uid-era flat request: field1 is the peer
+	// Linux QQ 3.2.x's 0x6d6_2 body is the uid-era flat request: field1 is the peer
 	// uid string (group number), field2 is 4, field3 is the file business id,
 	// field4 is the file uuid, and fields 5/7 are mutually exclusive flags.
 	buildBody := func(file string, flags int) []byte {

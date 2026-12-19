@@ -635,6 +635,9 @@ func (l *listenerAtom) routeMsg(name string, args []CallbackArg) {
 	}
 	payload, err := l.serializeArgs(args)
 	if err != nil {
+		if n := listenerSerFails.Add(1); n == 1 || n%100 == 0 {
+			diagLog(fmt.Sprintf("listener serialize failed %s: %v (total=%d)", name, err, n))
+		}
 		return
 	}
 	l.push(name, payload)
@@ -730,8 +733,18 @@ func (l *listenerAtom) push(name string, payload json.RawMessage) {
 	select {
 	case l.events <- raw:
 	default:
+		// Queue full: the event is dropped by design, but never silently.
+		if n := listenerDrops.Add(1); n == 1 || n%100 == 0 {
+			diagLog(fmt.Sprintf("listener queue full: dropped %s (total=%d)", name, n))
+		}
 	}
 }
+
+// listenerDrops counts events dropped because l.events was full.
+var listenerDrops atomic.Int64
+
+// listenerSerFails counts callback events dropped because serialization failed.
+var listenerSerFails atomic.Int64
 
 // buildEventFrame marshals the wire envelope for one pushed event.
 func buildEventFrame(name string, payload json.RawMessage) ([]byte, error) {

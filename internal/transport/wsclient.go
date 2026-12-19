@@ -176,12 +176,12 @@ func (w *WSClient) dialOnce(ctx context.Context) error {
 	defer w.conns.Add(-1)
 	w.setStatus(StatusOK, "connected "+w.cfg.Target)
 	if w.log != nil {
-		w.log.Debugf("connected %s role=%s maxPayload=%d", w.cfg.Target, w.cfg.Role, w.cfg.MaxPayload)
+		w.log.Infof("connected %s role=%s maxPayload=%d", w.cfg.Target, w.cfg.Role, w.cfg.MaxPayload)
 	}
 	w.serveConn(ctx, conn)
 	w.setStatus(StatusDown, "disconnected")
 	if w.log != nil {
-		w.log.Debugf("disconnected %s", w.cfg.Target)
+		w.log.Infof("disconnected %s", w.cfg.Target)
 	}
 	return fmt.Errorf("connection closed")
 }

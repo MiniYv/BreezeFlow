@@ -41,7 +41,7 @@ const (
 	// QQ's AtType enum on the send path: 0 none, 1 everyone, 2 one person.
 	// The receive side cannot rely on atType (a one-person mention may arrive
 	// as 2), but sendMsg keys @all off these values, so they must match the
-	// native contract (verified against LLOneBot-v3 and SnowCatQQ: All=1, One=2).
+	// native AtType contract.
 	atTypeAll = 1
 	atTypeOne = 2
 )

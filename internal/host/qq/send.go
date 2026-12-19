@@ -398,7 +398,13 @@ func (s *Service) ResolveUin(uid string) (string, error) {
 	s.mu.Unlock()
 
 	var uin string
-	if err := s.Call("uinFromUid", uid).Do(context.Background(), &uin); err != nil {
+	// uinFromUid is synchronous now (resolves via the uix converter + napi
+	// promise round-trip), so cap it: event projection calls ResolveUin and a
+	// hung lookup must not stall the event loop.
+	lctx, lcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	err := s.Call("uinFromUid", uid).Do(lctx, &uin)
+	lcancel()
+	if err != nil {
 		return "", err
 	}
 	if uin == "" {

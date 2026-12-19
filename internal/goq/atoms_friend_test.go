@@ -27,9 +27,9 @@ func TestListFillUpgradesPullInWindow(t *testing.T) {
 	a := &friendAtom{}
 	a.markBuddyDirty(time.Now())
 	got := false
-	out := a.listFill(false, func(p bool) any {
+	out := a.listFill(false, func(p bool) (any, bool) {
 		got = p
-		return "fresh"
+		return "fresh", false
 	})()
 	if !got || out != "fresh" {
 		t.Fatalf("fill used pull=%v out=%v, want pull=true fresh", got, out)
@@ -39,12 +39,12 @@ func TestListFillUpgradesPullInWindow(t *testing.T) {
 func TestListFillDiscardsRacedPullFalse(t *testing.T) {
 	a := &friendAtom{}
 	a.buddyDirtyGen.Store(1)
-	out := a.listFill(false, func(p bool) any {
+	out := a.listFill(false, func(p bool) (any, bool) {
 		if p {
 			t.Fatal("expected local pull before invalidation")
 		}
 		a.buddyDirtyGen.Add(1)
-		return "stale"
+		return "stale", false
 	})()
 	if out != nil {
 		t.Fatalf("raced pull=false result must be dropped, got %v", out)

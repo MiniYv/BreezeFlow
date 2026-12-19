@@ -97,3 +97,10 @@ obrt.json.bak.*
 
 # Obsolete build entry point; use scripts/package.sh or scripts/package.ps1.
 /Makefile
+
+# Local runtime logs, compiler leftovers and binary backups never enter commits.
+/obrtd.*.log
+/go.o
+/start.sh.gz
+/bin/*.bak
+/bin/*.bak-*

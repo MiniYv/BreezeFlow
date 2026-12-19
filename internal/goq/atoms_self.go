@@ -6,7 +6,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -16,6 +18,16 @@ type selfAtom struct {
 	// selfUin is the logged-in uin the C shell captured; it is the fallback when
 	// neither the session object nor the global string is readable.
 	selfUin string
+
+	// profile cache: readProfileSelf walks getUserDetailInfoByUin, an await that
+	// takes ~2.4s. Probing it on every getSelfUin call (the liveness probe used
+	// to fire it on each hello) stalls the channel long enough for the other
+	// side to close the pipe, feeding a reconnect/EOF loop. Cache the resolved
+	// nick/avatar so the slow walk runs once and later calls answer in-process.
+	profileMu   sync.Mutex
+	profileDone bool
+	profileNick string
+	profileAv   string
 }
 
 // getSelfUin returns the logged-in account's uin.
@@ -31,7 +43,9 @@ func (a *selfAtom) getSelfUin(params json.RawMessage) (any, error) {
 	for i := 0; i < 10; i++ {
 		if uin, nick, avatar := a.readAuthData(); uin != "" {
 			if nick == "" || avatar == "" {
-				if n, av := a.readProfileSelf(uin); n != "" || av != "" {
+				// Fill the empty fields from the cached profile walk so the slow
+				// getUserDetailInfoByUin await only runs once, not on every probe.
+				if n, av := a.cachedProfile(uin); n != "" || av != "" {
 					if nick == "" {
 						nick = n
 					}
@@ -40,12 +54,14 @@ func (a *selfAtom) getSelfUin(params json.RawMessage) (any, error) {
 					}
 				}
 			}
-			return SelfInfo{OK: true, Uin: uin, Nickname: nick, Avatar: avatar}, nil
+			finalAvatar := avatarOrQlogo(uin, avatar)
+			diagLog(fmt.Sprintf("getSelfUin: uin=%s nick=%q avatar=%q (resolved=%q)", uin, nick, avatar, finalAvatar))
+			return SelfInfo{OK: true, Uin: uin, Nickname: nick, Avatar: finalAvatar}, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	if a.selfUin != "" {
-		return SelfInfo{OK: true, Uin: a.selfUin}, nil
+		return SelfInfo{OK: true, Uin: a.selfUin, Avatar: avatarOrQlogo(a.selfUin, "")}, nil
 	}
 	uin := ""
 	if g, gerr := a.napi.GetGlobal(); gerr == nil {
@@ -57,7 +73,18 @@ func (a *selfAtom) getSelfUin(params json.RawMessage) (any, error) {
 			}
 		}
 	}
-	return SelfInfo{OK: uin != "", Uin: uin}, nil
+	return SelfInfo{OK: uin != "", Uin: uin, Avatar: avatarOrQlogo(uin, "")}, nil
+}
+
+// avatarOrQlogo returns avatar, or the public qlogo CDN URL when uin is known.
+// The CDN URL matches the panel's avatar route (routes_avatar.go): the same
+// q1.qlogo.cn/g?b=qq&nk=<uin> endpoint the WebUI fetches, so a self avatar is
+// always available from the uin alone and never depends on a profile field name.
+func avatarOrQlogo(uin, avatar string) string {
+	if avatar != "" || uin == "" {
+		return avatar
+	}
+	return "https://q1.qlogo.cn/g?b=qq&nk=" + url.QueryEscape(uin) + "&s=100"
 }
 
 // readAuthData reads the QQ login identity from globalThis.authData.
@@ -85,6 +112,23 @@ func (a *selfAtom) readAnyStr(o NapiValue, names ...string) string {
 		}
 	}
 	return ""
+}
+
+// cachedProfile returns the cached self nick/avatar, resolving the slow profile
+// walk once it has produced a non-empty result. An empty result (profile store
+// not ready) is NOT latched: the next call retries the walk. The sync.Once only
+// guards against concurrent re-entry so the ~2.4s await is not duplicated across
+// goroutines.
+func (a *selfAtom) cachedProfile(uin string) (nick, avatar string) {
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	if a.profileNick == "" && a.profileAv == "" && !a.profileDone {
+		a.profileNick, a.profileAv = a.readProfileSelf(uin)
+		if a.profileNick != "" || a.profileAv != "" {
+			a.profileDone = true
+		}
+	}
+	return a.profileNick, a.profileAv
 }
 
 // readProfileSelf fills nickname/avatar from the profile store. getUserDetailInfoByUin
@@ -125,48 +169,37 @@ func (a *selfAtom) readProfileSelf(uin string) (nick, avatar string) {
 	}
 	defer release(r)
 	diagLog(fmt.Sprintf("readProfileSelf: result value=%d", uintptr(r)))
-	// detail.simpleInfo.coreInfo holds nick and detail.simpleInfo.baseInfo the
-	// avatar on Windows. Linux often resolves to the detail object directly (no
-	// "detail" wrapper) or places the fields under a different shape, so walk
-	// r -> detail -> simpleInfo and read every level, stopping at the first hit.
-	d := r
-	if dd, derr := a.napi.GetNamedProperty(r, "detail"); derr == nil && dd != 0 {
-		d = dd
-		defer release(dd)
+	// Wide scan, not a fixed path: the avatar field has moved across builds and
+	// the historical refactor that pinned it to detail.simpleInfo.baseInfo lost
+	// it. Walk the root and every candidate sub-object for both nick and avatar,
+	// stopping at the first non-empty hit. Candidate names mirror the original
+	// (working) scan plus the extra wrappers QQ has used since.
+	cands := []NapiValue{r}
+	for _, name := range []string{
+		"detail", "simpleInfo", "coreInfo", "baseInfo",
+		"coreInfoAndBaseInfo", "userDetailInfo", "detailInfo",
+	} {
+		if c, err := a.napi.GetNamedProperty(r, name); err == nil && c != 0 {
+			cands = append(cands, c)
+			defer release(c)
+		}
 	}
-	si := d
-	if ss, serr := a.napi.GetNamedProperty(d, "simpleInfo"); serr == nil && ss != 0 {
-		si = ss
-		defer release(ss)
-	}
-	if core, cerr := a.napi.GetNamedProperty(si, "coreInfo"); cerr == nil && core != 0 {
-		defer release(core)
-		nick = a.readNick(core)
-	}
-	if base, berr := a.napi.GetNamedProperty(si, "baseInfo"); berr == nil && base != 0 {
-		defer release(base)
-		avatar = a.readAvatar(base)
-	}
-	if nick == "" {
-		nick = a.readNick(si)
-	}
-	if avatar == "" {
-		avatar = a.readAvatar(si)
-	}
-	if nick == "" {
-		nick = a.readNick(d)
-	}
-	if avatar == "" {
-		avatar = a.readAvatar(d)
-	}
-	if nick == "" {
-		nick = a.readNick(r)
-	}
-	if avatar == "" {
-		avatar = a.readAvatar(r)
+	for _, o := range cands {
+		if nick == "" {
+			nick = a.readNick(o)
+		}
+		if avatar == "" {
+			avatar = a.readAvatar(o)
+		}
 	}
 	if nick == "" || avatar == "" {
 		a.dumpSelfJSON("readProfileSelf: empty-field result", r)
+		if avatar == "" {
+			// Full, untruncated dump so the real avatar field name is visible:
+			// every historical dump cut to 300 runes and never reached the field,
+			// so its name has never actually been seen.
+			a.dumpSelfJSONFull("readProfileSelf: full result", r)
+		}
 	}
 	diagLog(fmt.Sprintf("readProfileSelf: done nick=%q avatar=%q", nick, avatar))
 	return
@@ -186,6 +219,16 @@ func (a *selfAtom) readAvatar(o NapiValue) string {
 // visible in a BF_GOQ_DIAG run. Prefers the C shell's __bf_ser (cycle-safe), but
 // the Linux shell installs no __bf_ser, so fall back to plain JSON.stringify.
 func (a *selfAtom) dumpSelfJSON(label string, v NapiValue) {
+	a.dumpSelfJSONN(label, v, 300)
+}
+
+// dumpSelfJSONFull serializes a value and logs it whole (no rune truncation), so
+// a field hiding past the historical 300-rune cut is finally visible.
+func (a *selfAtom) dumpSelfJSONFull(label string, v NapiValue) {
+	a.dumpSelfJSONN(label, v, 0)
+}
+
+func (a *selfAtom) dumpSelfJSONN(label string, v NapiValue, maxRunes int) {
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return
@@ -196,7 +239,10 @@ func (a *selfAtom) dumpSelfJSON(label string, v NapiValue) {
 			if s, rerr := a.napi.ReadString(r); rerr == nil {
 				release(r)
 				release(ser)
-				diagLog(fmt.Sprintf("%s len=%d head=%s", label, len(s), truncateRunes(s, 300)))
+				if maxRunes > 0 {
+					s = truncateRunes(s, maxRunes)
+				}
+				diagLog(fmt.Sprintf("%s len=%d head=%s", label, len(s), s))
 				return
 			} else {
 				release(r)
@@ -223,7 +269,10 @@ func (a *selfAtom) dumpSelfJSON(label string, v NapiValue) {
 	if err != nil {
 		return
 	}
-	diagLog(fmt.Sprintf("%s len=%d head=%s", label, len(s), truncateRunes(s, 300)))
+	if maxRunes > 0 {
+		s = truncateRunes(s, maxRunes)
+	}
+	diagLog(fmt.Sprintf("%s len=%d head=%s", label, len(s), s))
 }
 
 func (a *selfAtom) readStr(o NapiValue, name string) string {

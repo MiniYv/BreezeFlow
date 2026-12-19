@@ -190,6 +190,7 @@ func sampleAFHost() *afHost {
 			UID: "u_alice", Qid: "aliceq", Remark: "rm", LongNick: "sign",
 			Level: 42, QQLevel: 42, RegTime: 1500000000,
 			BirthdayYear: 2000, BirthdayMonth: 2, BirthdayDay: 3,
+			Country: "CN", Province: "Guangdong", City: "Shenzhen",
 			IsQQVip: true, IsVip: true, IsYearsVip: true, VipLevel: 6,
 		},
 		categories: []map[string]any{{
@@ -219,7 +220,7 @@ func TestAFriendListFieldsAndParams(t *testing.T) {
 		"user_id", "nickname", "remark", "category_id", "long_nick", "sex", "age", "level",
 		"birthday_year", "birthday_month", "birthday_day", "country", "province", "city",
 		"is_qq_vip", "is_vip", "is_years_vip", "vip_level", "privilege_icons", "qid",
-		"login_days", "categoryId", "categroyName",
+		"login_days",
 	} {
 		_, present := row[k]
 		assert.True(t, present, "get_friend_list must expose %s", k)
@@ -227,9 +228,8 @@ func TestAFriendListFieldsAndParams(t *testing.T) {
 	assert.Equal(t, int64(10002), row["user_id"])
 	assert.Equal(t, "bobq", row["qid"])
 	assert.Equal(t, int32(99), row["login_days"])
-	assert.Equal(t, "friends", row["categroyName"])
-	assert.Equal(t, int64(3), row["categoryId"])
-	for _, excluded := range []string{"phone_num", "email", "college"} {
+	assert.Equal(t, int64(3), row["category_id"])
+	for _, excluded := range []string{"phone_num", "email", "college", "categoryId", "categroyName"} {
 		_, present := row[excluded]
 		assert.False(t, present, "get_friend_list must not expose %s", excluded)
 	}
@@ -272,7 +272,7 @@ func TestAStrangerInfoFields(t *testing.T) {
 	for _, k := range []string{
 		"user_id", "nickname", "sex", "age", "uid", "qid", "remark", "long_nick",
 		"level", "qq_level", "qqLevel", "reg_time", "birthday_year", "birthday_month",
-		"birthday_day", "is_vip", "is_years_vip", "vip_level", "is_qq_vip",
+		"birthday_day", "country", "province", "city", "is_vip", "is_years_vip", "vip_level", "is_qq_vip",
 	} {
 		_, present := body[k]
 		assert.True(t, present, "get_stranger_info must expose %s", k)
@@ -282,10 +282,13 @@ func TestAStrangerInfoFields(t *testing.T) {
 	assert.Equal(t, int64(1500000000), body["reg_time"])
 	assert.Equal(t, true, body["is_qq_vip"])
 	assert.Equal(t, int32(6), body["vip_level"])
+	assert.Equal(t, "CN", body["country"])
+	assert.Equal(t, "Guangdong", body["province"])
+	assert.Equal(t, "Shenzhen", body["city"])
 	for _, excluded := range []string{
 		"qidian_master_flag", "qidian_crew_flag", "qidian_crew_flag_2", "qidian_enterprise_name",
 		"status", "extStatus", "ext_status", "batteryStatus", "customStatus", "customStatusDescInfo",
-		"phone_num", "email", "country", "province", "city", "college", "privilege_icons",
+		"phone_num", "email", "college", "privilege_icons",
 	} {
 		_, present := body[excluded]
 		assert.False(t, present, "get_stranger_info must not expose %s", excluded)

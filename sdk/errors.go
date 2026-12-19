@@ -53,6 +53,7 @@ type Status struct {
 type LoginInfo struct {
 	UserID   int64  `json:"user_id"`
 	Nickname string `json:"nickname"`
+	Avatar   string `json:"avatar"`
 }
 
 type VersionInfo struct {

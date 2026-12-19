@@ -41,6 +41,9 @@ func TestSelfAtomFallback(t *testing.T) {
 	if !info.OK || info.Uin != "0" {
 		t.Fatalf("want ok uin 0, got %+v", info)
 	}
+	if want := "https://q1.qlogo.cn/g?b=qq&nk=0&s=100"; info.Avatar != want {
+		t.Fatalf("want avatar %q, got %q", want, info.Avatar)
+	}
 }
 
 func TestServeDispatch(t *testing.T) {

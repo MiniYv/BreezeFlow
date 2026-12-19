@@ -32,7 +32,7 @@ func userActions(deps Deps) []def {
 					{Name: "user_id", Type: "integer", Required: true, Desc: "QQ 号"},
 					{Name: "no_cache", Type: "boolean", Desc: "忽略缓存（当前总是实时查询）"},
 				},
-				Returns: "{ user_id, nickname, sex, age, uid, qid, remark, long_nick, level, qq_level, qqLevel, reg_time, birthday_year, birthday_month, birthday_day, is_vip, is_years_vip, vip_level, is_qq_vip }",
+				Returns: "{ user_id, nickname, sex, age, uid, qid, remark, long_nick, level, qq_level, qqLevel, reg_time, birthday_year, birthday_month, birthday_day, country, province, city, is_vip, is_years_vip, vip_level, is_qq_vip }",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
@@ -67,6 +67,7 @@ func userActions(deps Deps) []def {
 					"reg_time":      info.RegTime,
 					"birthday_year": info.BirthdayYear, "birthday_month": info.BirthdayMonth,
 					"birthday_day": info.BirthdayDay,
+					"country": info.Country, "province": info.Province, "city": info.City,
 					"is_vip":       info.IsVip, "is_years_vip": info.IsYearsVip,
 					"vip_level": info.VipLevel, "is_qq_vip": info.IsQQVip,
 				})

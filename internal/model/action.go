@@ -171,6 +171,9 @@ type StrangerInfo struct {
 	BirthdayYear  int32
 	BirthdayMonth int32
 	BirthdayDay   int32
+	Country       string
+	Province      string
+	City          string
 	IsQQVip       bool
 	IsVip         bool
 	IsYearsVip    bool

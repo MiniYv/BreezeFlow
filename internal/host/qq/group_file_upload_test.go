@@ -2,9 +2,6 @@ package qq
 
 import (
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -85,78 +82,50 @@ func decodeUploadArgs(t *testing.T, args []json.RawMessage) []any {
 
 func TestHostUploadGroupFileRegisterOnly(t *testing.T) {
 	svc, calls := newUploadTestService(t, func(action string, _ []json.RawMessage) (any, error) {
-		return map[string]any{
-			"retCode": 0, "retMsg": "success", "fileId": "preflight-fid",
-			"busId": 102, "boolFileExist": false,
-		}, nil
+		return map[string]any{"fileId": "uploaded-fid", "fileModelId": "m1", "uuid": "u-fid"}, nil
 	})
 	path := filepath.Join(t.TempDir(), "a.bin")
-	data := []byte("breeze register only group file")
-	require.NoError(t, os.WriteFile(path, data, 0o644))
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
 
 	fileID, err := svc.UploadGroupFile(context.Background(), 30001, path, "a.bin", "/docs", false)
 	require.NoError(t, err)
-	require.Equal(t, "preflight-fid", fileID)
+	require.Equal(t, "uploaded-fid", fileID)
 	call := <-calls
-	require.Equal(t, "groupFileUploadInit", call.action)
+	require.Equal(t, "uploadFileViaSend", call.action)
 	args := decodeUploadArgs(t, call.args)
-	require.Len(t, args, 7)
-	sumMD5 := md5.Sum(data)
-	sumSHA1 := sha1.Sum(data)
-	require.Equal(t, "30001", args[0])
-	require.Equal(t, "/docs", args[1])
-	require.Equal(t, "a.bin", args[2])
-	require.EqualValues(t, len(data), args[3])
-	require.Equal(t, hex.EncodeToString(sumSHA1[:]), args[4])
-	require.Equal(t, hex.EncodeToString(sumMD5[:]), args[5])
-	require.EqualValues(t, 102, args[6])
+	require.Len(t, args, 3)
+	require.Equal(t, path, args[0])
+	require.EqualValues(t, 2, args[1])
+	require.Equal(t, "30001", args[2])
 }
 
 func TestHostUploadGroupFileRegisterOnlyRejected(t *testing.T) {
 	svc, _ := newUploadTestService(t, func(string, []json.RawMessage) (any, error) {
-		return map[string]any{"retCode": 1, "retMsg": "rejected"}, nil
+		return map[string]any{}, nil
 	})
 	path := filepath.Join(t.TempDir(), "a.bin")
 	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
 
 	_, err := svc.UploadGroupFile(context.Background(), 30001, path, "a.bin", "/", false)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "rejected")
+	require.Contains(t, err.Error(), "no file id")
 }
 
 func TestHostUploadPrivateFileRegisterOnly(t *testing.T) {
-	svc, calls := newUploadTestService(t, func(action string, args []json.RawMessage) (any, error) {
-		switch action {
-		case "getSelfUin":
-			return map[string]any{"ok": true, "uin": "10001"}, nil
-		case "privateFileUploadInit":
-			return map[string]any{
-				"retCode": 0, "retMsg": "success", "uuid": "preflight-uuid",
-				"fileId": "preflight-uuid", "boolFileExist": false,
-			}, nil
-		}
-		return nil, nil
+	svc, calls := newUploadTestService(t, func(action string, _ []json.RawMessage) (any, error) {
+		return map[string]any{"fileId": "uploaded-uuid"}, nil
 	})
 	path := filepath.Join(t.TempDir(), "b.bin")
-	data := []byte("breeze register only private file")
-	require.NoError(t, os.WriteFile(path, data, 0o644))
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
 
 	fileID, err := svc.UploadPrivateFile(context.Background(), 10002, path, "b.bin", false)
 	require.NoError(t, err)
-	require.Equal(t, "preflight-uuid", fileID)
-	selfCall := <-calls
-	require.Equal(t, "getSelfUin", selfCall.action)
+	require.Equal(t, "uploaded-uuid", fileID)
 	call := <-calls
-	require.Equal(t, "privateFileUploadInit", call.action)
+	require.Equal(t, "uploadFileViaSend", call.action)
 	args := decodeUploadArgs(t, call.args)
-	require.Len(t, args, 7)
-	sumMD5 := md5.Sum(data)
-	sumSHA1 := sha1.Sum(data)
-	require.Equal(t, "u_10001", args[0])
-	require.Equal(t, "u_10002", args[1])
-	require.Equal(t, "b.bin", args[2])
-	require.EqualValues(t, len(data), args[3])
-	require.Equal(t, hex.EncodeToString(sumMD5[:]), args[4])
-	require.Equal(t, hex.EncodeToString(sumSHA1[:]), args[5])
-	require.Equal(t, hex.EncodeToString(sumMD5[:]), args[6])
+	require.Len(t, args, 3)
+	require.Equal(t, path, args[0])
+	require.EqualValues(t, 1, args[1])
+	require.Equal(t, "u_10002", args[2])
 }
