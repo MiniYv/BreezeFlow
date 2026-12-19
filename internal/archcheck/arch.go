@@ -35,7 +35,8 @@ var rules = []rule{
 	{"internal/ui", []string{"internal/protocol", "internal/onebot", "internal/transport", "internal/uiapi", "internal/session", "internal/manager", "internal/boot"}, "UI talks only through Host"},
 	{"internal/uiapi", []string{"internal/protocol", "internal/onebot", "internal/session"}, "webui backend projects Host"},
 	{"internal/manager", []string{"internal/boot"}, "manager must not own the composition root"},
-		{"internal/host/qq", []string{"internal/onebot", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot"}, "host bridge is an access-layer adapter"},
+	{"internal/host/qq", []string{"internal/onebot", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot"}, "host bridge is an access-layer adapter"},
+	{"internal/msf", []string{"internal/onebot", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot"}, "msf native driver layer must not depend on onebot/transport/uiapi/manager/boot"},
 	{"internal/bridge/qqsrc", []string{"internal/onebot", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot"}, "capture bridge reads access+protocol, projects model only"},
 	{"internal/store", []string{"internal/protocol", "internal/onebot", "internal/session", "internal/transport", "internal/uiapi"}, "storage knows only model"},
 	{"internal/model", []string{"internal/"}, "model is the shared leaf"},
@@ -44,7 +45,16 @@ var rules = []rule{
 	{"internal/ratelimit", []string{"internal/"}, "ratelimit is a stdlib-only concurrency leaf"},
 }
 
-var stdlibOnly = []string{"internal/model", "internal/obs", "internal/netsec", "internal/ratelimit"}
+var stdlibOnly = []string{
+	"internal/model",
+	"internal/obs",
+	"internal/netsec",
+	"internal/ratelimit",
+	"internal/msf/fsm",
+	"internal/msf/state",
+	"internal/msf/abi",
+	"internal/protocol/msf/pb",
+}
 
 // Violation describes a repository layout invariant violation.
 type Violation struct {

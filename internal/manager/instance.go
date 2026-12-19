@@ -15,6 +15,7 @@ import (
 	"obrt/internal/bridge/qqsrc"
 	"obrt/internal/host/qq"
 	"obrt/internal/model"
+	"obrt/internal/msf/driver"
 	"obrt/internal/obs"
 	"obrt/internal/onebot"
 	"obrt/internal/protocol"
@@ -27,8 +28,36 @@ import (
 	"obrt/internal/ui"
 )
 
+// MSFSourceConfig configures the native MSF direct-connect source
+// (Kind == "msf"). Optional and omitted from obrt.json for non-msf instances.
+type MSFSourceConfig struct {
+	CompatPath          string
+	WrapperPath         string
+	WrapperSHA256       string
+	InjectorPath        string
+	BridgeLibPath       string
+	RuntimeDir          string
+	PipePrefix          string
+	QQVersion           string
+	AllowUnverified     bool
+	AllowExpSend        bool
+	HotAttach           *bool
+	DetachOnStop        *bool
+	ReconnectTimeoutMs  int
+	HeartbeatMs         int
+	StableOnlineResetMs int
+	CtrlEndpoint        string
+	RecvEndpoint        string
+	AuthTokenHex        string
+	GenHex              string
+
+	// Hooks overrides driver side-effect hooks (for deterministic tests).
+	// Never serialized to configuration.
+	Hooks *driver.HostHooks
+}
+
 type SourceConfig struct {
-	Kind          string // tcp | unix | stdio | fake | qq
+	Kind          string // tcp | unix | stdio | fake | qq | msf
 	Addr          string
 	MaxFrameBytes int
 	// QQ host bridge options (Kind=qq). Windows path: process inject; Linux
@@ -45,6 +74,7 @@ type SourceConfig struct {
 	InjectMode  string
 	SessionAddr string
 	PID         uint32
+	MSF         *MSFSourceConfig
 }
 
 type HTTPConfig struct {
@@ -112,8 +142,10 @@ type instance struct {
 	// qqlnk is the capture-pipe bridge. For a qq-kind source it is also the send
 	// path, because the message service is reachable over that same pipe.
 	qqlnk *qqLink
-	http  *transport.HTTPServer
-	ws    *transport.WSServer
+	// msflnk is the native MSF direct-connect driver bridge (Kind == "msf").
+	msflnk *msfLink
+	http   *transport.HTTPServer
+	ws     *transport.WSServer
 	// servers is the adapter collection; http and ws above are the two entries
 	// created from configuration, kept for compatibility.
 	servers []*serverEntry
@@ -162,6 +194,10 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 		if uis := cfg.UISendScript; uis != "" {
 			host = newUISender(uis)
 		}
+	} else if cfg.Source.Kind == "msf" {
+		m := newMSFLink(cfg.Source, inst.log, inst.cfg.DataDir)
+		inst.msflnk = m
+		host = m
 	}
 	inst.eng = onebot.New(onebot.Config{
 		InstanceID:          cfg.ID,
@@ -180,10 +216,17 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 	sharedCache := newMediaCache(cfg.DataDir)
 	if inst.qqlnk != nil && inst.qqlnk.cache != nil {
 		sharedCache = inst.qqlnk.cache
+	} else if inst.msflnk != nil && inst.msflnk.cache != nil {
+		sharedCache = inst.msflnk.cache
 	}
 	inst.eng.SetMediaURL(newMediaURLResolver(sharedCache))
-	inst.eng.SetMediaInfo(newMediaInfoResolver(sharedCache))
-	inst.eng.SetCacheCleaner(newCacheCleaner(sharedCache, qq.TempDir))
+	if inst.msflnk != nil {
+		inst.eng.SetMediaInfo(inst.msflnk.MediaInfo)
+		inst.eng.SetCacheCleaner(inst.msflnk.CleanCache)
+	} else {
+		inst.eng.SetMediaInfo(newMediaInfoResolver(sharedCache))
+		inst.eng.SetCacheCleaner(newCacheCleaner(sharedCache, qq.TempDir))
+	}
 	if cfg.Qzone.Enabled && inst.qqlnk != nil {
 		inst.eng.SetQzoneProvider(qzone.NewDynamic(&qzoneQQSource{link: inst.qqlnk, uin: cfg.UIN}, nil, "", cfg.Qzone.CredentialTTL))
 	}
@@ -315,6 +358,38 @@ func (i *instance) Start(parent context.Context) error {
 			i.healthLoop(ctx)
 		}()
 		i.log.Infof("instance started source=qq autoInject=false; capture dormant")
+		return nil
+	}
+
+	if i.cfg.Source.Kind == "msf" {
+		_ = parent
+		i.mu.Lock()
+		ctx, cancel := context.WithCancel(context.Background())
+		i.cancel = cancel
+		i.runtimeCtx = ctx
+		i.mu.Unlock()
+		directEndpoint := i.cfg.Source.MSF != nil &&
+			i.cfg.Source.MSF.CtrlEndpoint != "" && i.cfg.Source.MSF.RecvEndpoint != ""
+		if !i.cfg.Source.AutoInject && i.cfg.Source.InjectMode != "external" && !directEndpoint {
+			i.wg.Add(1)
+			go func() {
+				defer i.wg.Done()
+				i.healthLoop(ctx)
+			}()
+			i.log.Infof("instance started source=msf autoInject=false; capture dormant")
+			return nil
+		}
+		if err := i.startMSFCapture(ctx); err != nil {
+			i.recordError(err)
+			return err
+		}
+		i.wg.Add(1)
+		go func() {
+			defer i.wg.Done()
+			i.healthLoop(ctx)
+		}()
+		i.log.Infof("instance started source=msf mode=%s http=%v ws=%v",
+			i.cfg.Source.InjectMode, i.http != nil, i.ws != nil)
 		return nil
 	}
 
@@ -473,6 +548,85 @@ func (i *instance) StopQQCapture(ctx context.Context) error {
 	return nil
 }
 
+// startMSFCapture wires event/state/identity sinks onto the MSF link and starts
+// its native direct-connect driver FSM under ctx.
+func (i *instance) startMSFCapture(ctx context.Context) error {
+	i.mu.Lock()
+	if i.runtimeCtx != nil && i.runtimeCtx.Err() != nil {
+		i.mu.Unlock()
+		return fmt.Errorf("manager: MSF capture runtime is stopping")
+	}
+	if i.runtimeCtx != nil {
+		ctx = i.runtimeCtx
+	}
+	lnk := i.msflnk
+	if lnk == nil {
+		lnk = newMSFLink(i.cfg.Source, i.log, i.cfg.DataDir)
+		i.msflnk = lnk
+	} else {
+		lnk.SetSource(i.cfg.Source)
+	}
+	lnk.SetEventSink(func(ev model.Event) {
+		i.eng.Event(ev)
+	})
+	lnk.SetIdentitySink(func(id qqsrc.Identity) {
+		if id.UIN <= 0 {
+			return
+		}
+		nick := id.Nickname
+		if nick == "" {
+			if cur, curNick := i.eng.Identity(); cur == id.UIN {
+				nick = curNick
+			}
+		}
+		if cur, curNick := i.eng.Identity(); cur == id.UIN && curNick == nick {
+			return
+		}
+		i.eng.SetLogin(id.UIN, nick)
+		if i.cfg.ConfigPath != "" {
+			if _, statErr := os.Stat(i.cfg.ConfigPath); statErr == nil {
+				if err := persistAccountAt(i.cfg.ConfigPath, i.cfg.ID, id.UIN, nick); err != nil && i.log != nil {
+					i.log.Warnf("persist identity: %v", err)
+				}
+			}
+		}
+		if i.log != nil {
+			i.log.Infof("msf identity uin=%d nick=%q", id.UIN, nick)
+		}
+	})
+	lnk.SetStateSink(func(online bool, uin int64, nick string) {
+		if uin > 0 {
+			curUIN, curNick := i.eng.Identity()
+			resolvedNick := nick
+			if resolvedNick == "" && curUIN == uin {
+				resolvedNick = curNick
+			}
+			if curUIN != uin || resolvedNick != curNick {
+				i.eng.SetLogin(uin, resolvedNick)
+			}
+		}
+		i.eng.SetOnline(online)
+	})
+	i.mu.Unlock()
+
+	return lnk.Start(ctx)
+}
+
+// StopMSFCapture stops only the native MSF driver link while keeping OneBot
+// HTTP/WS servers and engine alive for panel re-attach.
+func (i *instance) StopMSFCapture(ctx context.Context) error {
+	i.mu.Lock()
+	lnk := i.msflnk
+	i.cfg.Source.PID = 0
+	i.mu.Unlock()
+	if lnk == nil {
+		return nil
+	}
+	err := lnk.Stop(ctx)
+	i.eng.SetOnline(false)
+	return err
+}
+
 func (i *instance) Stop(ctx context.Context) error {
 	i.mu.Lock()
 	if !i.running {
@@ -496,6 +650,11 @@ func (i *instance) Stop(ctx context.Context) error {
 	}
 	if cancel != nil {
 		cancel()
+	}
+	if i.msflnk != nil {
+		if err := i.msflnk.Stop(ctx); err != nil && i.log != nil {
+			i.log.Warnf("msf driver stop: %v", err)
+		}
 	}
 	i.eng.Stop()
 	var stoppedPrimaryHTTP, stoppedPrimaryWS bool
@@ -595,7 +754,7 @@ func (i *instance) healthLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if i.cfg.Source.Kind != "qq" && !i.lnk.healthyNow() && i.eng.Status().Online {
+			if i.cfg.Source.Kind != "qq" && i.cfg.Source.Kind != "msf" && !i.lnk.healthyNow() && i.eng.Status().Online {
 				i.log.Warnf("session unhealthy, marking offline")
 				i.eng.SetOnline(false)
 			}
@@ -672,11 +831,19 @@ func (i *instance) view() ui.InstanceView {
 	if uin == 0 {
 		uin = i.cfg.UIN
 	}
+	sourceDesc := i.cfg.Source.Kind + ":" + i.cfg.Source.Addr
+	if i.cfg.Source.Kind == "msf" {
+		if i.msflnk != nil {
+			sourceDesc = "msf:" + i.msflnk.Status().Phase.String()
+		} else {
+			sourceDesc = "msf"
+		}
+	}
 	return ui.InstanceView{
 		ID: i.cfg.ID, Enabled: running, UIN: uin, Nickname: login.Nickname,
 		AvatarVersion: i.avatarVersion(uin),
 		Online:        st.Online, Good: st.Good, UptimeSec: st.Time,
-		Source:   i.cfg.Source.Kind + ":" + i.cfg.Source.Addr,
+		Source:   sourceDesc,
 		HTTPPort: i.portOf(i.http), WSPort: i.portOfWS(),
 		MessageFormat: i.cfg.MessageFormat,
 		Adapters:      adapters,

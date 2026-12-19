@@ -30,6 +30,31 @@ type LogConfig struct {
 	File     string `json:"file"`
 }
 
+// MSFSourceConfig configures the native MSF direct-connect source
+// (source.kind == "msf"). It is optional and omitted from obrt.json for
+// non-msf instances so existing configs stay untouched.
+type MSFSourceConfig struct {
+	CompatPath          string `json:"compatPath,omitempty"`
+	WrapperPath         string `json:"wrapperPath,omitempty"`
+	WrapperSHA256       string `json:"wrapperSha256,omitempty"`
+	InjectorPath        string `json:"injectorPath,omitempty"`
+	BridgeLibPath       string `json:"bridgeLibPath,omitempty"`
+	RuntimeDir          string `json:"runtimeDir,omitempty"`
+	PipePrefix          string `json:"pipePrefix,omitempty"`
+	QQVersion           string `json:"qqVersion,omitempty"`
+	AllowUnverified     bool   `json:"allowUnverified,omitempty"`
+	AllowExpSend        bool   `json:"allowExpSend,omitempty"`
+	HotAttach           *bool  `json:"hotAttach,omitempty"`
+	DetachOnStop        *bool  `json:"detachOnStop,omitempty"`
+	ReconnectTimeoutMs  int    `json:"reconnectTimeoutMs,omitempty"`
+	HeartbeatMs         int    `json:"heartbeatMs,omitempty"`
+	StableOnlineResetMs int    `json:"stableOnlineResetMs,omitempty"`
+	CtrlEndpoint        string `json:"ctrlEndpoint,omitempty"`
+	RecvEndpoint        string `json:"recvEndpoint,omitempty"`
+	AuthTokenHex        string `json:"authTokenHex,omitempty"`
+	GenHex              string `json:"genHex,omitempty"`
+}
+
 type SourceConfig struct {
 	Kind          string `json:"kind"`
 	Addr          string `json:"addr"`
@@ -47,8 +72,9 @@ type SourceConfig struct {
 	InjectMode string `json:"injectMode,omitempty"`
 	// SessionAddr is the TCP listener an external injector (Linux LD_PRELOAD
 	// bridge) connects to; used with injectMode "external".
-	SessionAddr  string `json:"sessionAddr,omitempty"`
-	UISendScript string `json:"uiSendScript,omitempty"`
+	SessionAddr  string           `json:"sessionAddr,omitempty"`
+	UISendScript string           `json:"uiSendScript,omitempty"`
+	MSF          *MSFSourceConfig `json:"msf,omitempty"`
 }
 
 type IdentityConfig struct {
@@ -206,7 +232,7 @@ func normalizeInstance(inst *InstanceConfig, index int) {
 	if inst.Source.Kind == "" {
 		inst.Source.Kind = "tcp"
 	}
-	if inst.Source.Kind == "qq" && inst.Source.InjectMode == "" {
+	if (inst.Source.Kind == "qq" || inst.Source.Kind == "msf") && inst.Source.InjectMode == "" {
 		inst.Source.InjectMode = "auto"
 	}
 	if inst.Source.Addr == "" {
@@ -374,6 +400,25 @@ func (c *FileConfig) Validate() error {
 		}
 		if inst.Qzone.PollIntervalSec < 10 || inst.Qzone.PollIntervalSec > 86400 {
 			return fmt.Errorf("boot: instance %s qzone.pollIntervalSec out of range", inst.ID)
+		}
+		if inst.Source.MSF != nil {
+			m := inst.Source.MSF
+			if m.ReconnectTimeoutMs < 0 {
+				return fmt.Errorf("boot: instance %s source.msf.reconnectTimeoutMs must be non-negative", inst.ID)
+			}
+			if m.HeartbeatMs < 0 {
+				return fmt.Errorf("boot: instance %s source.msf.heartbeatMs must be non-negative", inst.ID)
+			}
+			if m.StableOnlineResetMs < 0 {
+				return fmt.Errorf("boot: instance %s source.msf.stableOnlineResetMs must be non-negative", inst.ID)
+			}
+		}
+		if inst.Source.Kind == "msf" && inst.Source.InjectMode != "" {
+			switch inst.Source.InjectMode {
+			case "auto", "attach", "spawn", "external":
+			default:
+				return fmt.Errorf("boot: instance %s invalid msf injectMode %q", inst.ID, inst.Source.InjectMode)
+			}
 		}
 	}
 	if conflicts := DetectConfigPortConflicts(c); len(conflicts) > 0 {

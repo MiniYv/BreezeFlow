@@ -111,7 +111,7 @@ func Assemble(opts Options) (*App, error) {
 	// it, so stamp it onto the loaded config here rather than after startup.
 	if opts.UIN > 0 {
 		for i := range cfg.Instances {
-			if cfg.Instances[i].Source.Kind == "qq" {
+			if cfg.Instances[i].Source.Kind == "qq" || cfg.Instances[i].Source.Kind == "msf" {
 				cfg.Instances[i].Identity.UIN = opts.UIN
 			}
 		}
@@ -197,6 +197,7 @@ func (a *App) Start(ctx context.Context) error {
 				ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
 				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
 				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
+				MSF: msfFromBoot(inst.Source.MSF),
 			},
 			UIN:      inst.Identity.UIN,
 			QRPage:   a.QRPage,
@@ -534,4 +535,39 @@ func serversFromBoot(in []ServerConfig) []ui.ServerSpec {
 		})
 	}
 	return out
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func msfFromBoot(in *MSFSourceConfig) *manager.MSFSourceConfig {
+	if in == nil {
+		return nil
+	}
+	return &manager.MSFSourceConfig{
+		CompatPath:          in.CompatPath,
+		WrapperPath:         in.WrapperPath,
+		WrapperSHA256:       in.WrapperSHA256,
+		InjectorPath:        in.InjectorPath,
+		BridgeLibPath:       in.BridgeLibPath,
+		RuntimeDir:          in.RuntimeDir,
+		PipePrefix:          in.PipePrefix,
+		QQVersion:           in.QQVersion,
+		AllowUnverified:     in.AllowUnverified,
+		AllowExpSend:        in.AllowExpSend,
+		HotAttach:           cloneBoolPtr(in.HotAttach),
+		DetachOnStop:        cloneBoolPtr(in.DetachOnStop),
+		ReconnectTimeoutMs:  in.ReconnectTimeoutMs,
+		HeartbeatMs:         in.HeartbeatMs,
+		StableOnlineResetMs: in.StableOnlineResetMs,
+		CtrlEndpoint:        in.CtrlEndpoint,
+		RecvEndpoint:        in.RecvEndpoint,
+		AuthTokenHex:        in.AuthTokenHex,
+		GenHex:              in.GenHex,
+	}
 }

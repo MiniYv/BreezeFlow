@@ -347,6 +347,19 @@ func applyInstanceConfig(obj map[string]any, cfg Config) {
 		obj["identity"] = identity
 	}
 	identity["uin"], identity["nickname"] = cfg.UIN, cfg.Nickname
+	if cfg.Source.Kind != "" || cfg.Source.MSF != nil {
+		src, _ := obj["source"].(map[string]any)
+		if src == nil {
+			src = map[string]any{}
+			obj["source"] = src
+		}
+		if cfg.Source.Kind != "" {
+			src["kind"] = cfg.Source.Kind
+		}
+		if msfMap := msfConfigMap(cfg.Source.MSF); len(msfMap) > 0 {
+			src["msf"] = msfMap
+		}
+	}
 	onebot, _ := obj["onebot"].(map[string]any)
 	if onebot == nil {
 		onebot = map[string]any{}
@@ -357,17 +370,86 @@ func applyInstanceConfig(obj map[string]any, cfg Config) {
 	onebot["ws"] = map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload}
 }
 
+func msfConfigMap(m *MSFSourceConfig) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := map[string]any{}
+	if m.CompatPath != "" {
+		out["compatPath"] = m.CompatPath
+	}
+	if m.WrapperPath != "" {
+		out["wrapperPath"] = m.WrapperPath
+	}
+	if m.WrapperSHA256 != "" {
+		out["wrapperSha256"] = m.WrapperSHA256
+	}
+	if m.InjectorPath != "" {
+		out["injectorPath"] = m.InjectorPath
+	}
+	if m.BridgeLibPath != "" {
+		out["bridgeLibPath"] = m.BridgeLibPath
+	}
+	if m.RuntimeDir != "" {
+		out["runtimeDir"] = m.RuntimeDir
+	}
+	if m.PipePrefix != "" {
+		out["pipePrefix"] = m.PipePrefix
+	}
+	if m.QQVersion != "" {
+		out["qqVersion"] = m.QQVersion
+	}
+	if m.AllowUnverified {
+		out["allowUnverified"] = true
+	}
+	if m.AllowExpSend {
+		out["allowExpSend"] = true
+	}
+	if m.HotAttach != nil {
+		out["hotAttach"] = *m.HotAttach
+	}
+	if m.DetachOnStop != nil {
+		out["detachOnStop"] = *m.DetachOnStop
+	}
+	if m.ReconnectTimeoutMs > 0 {
+		out["reconnectTimeoutMs"] = m.ReconnectTimeoutMs
+	}
+	if m.HeartbeatMs > 0 {
+		out["heartbeatMs"] = m.HeartbeatMs
+	}
+	if m.StableOnlineResetMs > 0 {
+		out["stableOnlineResetMs"] = m.StableOnlineResetMs
+	}
+	if m.CtrlEndpoint != "" {
+		out["ctrlEndpoint"] = m.CtrlEndpoint
+	}
+	if m.RecvEndpoint != "" {
+		out["recvEndpoint"] = m.RecvEndpoint
+	}
+	if m.AuthTokenHex != "" {
+		out["authTokenHex"] = m.AuthTokenHex
+	}
+	if m.GenHex != "" {
+		out["genHex"] = m.GenHex
+	}
+	return out
+}
+
 func instanceConfigMap(cfg Config) map[string]any {
+	srcMap := map[string]any{
+		"kind": cfg.Source.Kind, "addr": cfg.Source.Addr, "maxFrameBytes": cfg.Source.MaxFrameBytes,
+		"processName": cfg.Source.ProcessName, "dllPath": cfg.Source.DLLPath, "pipeName": cfg.Source.PipeName,
+		"qqPath": cfg.Source.QQPath, "pid": cfg.Source.PID, "autoInject": cfg.Source.AutoInject,
+		"injectMode": cfg.Source.InjectMode, "sessionAddr": cfg.Source.SessionAddr,
+		"uiSendScript": cfg.UISendScript,
+	}
+	if msfMap := msfConfigMap(cfg.Source.MSF); len(msfMap) > 0 {
+		srcMap["msf"] = msfMap
+	}
 	return map[string]any{
 		"id": cfg.ID, "enabled": cfg.Enabled,
 		"identity": map[string]any{"uin": cfg.UIN, "nickname": cfg.Nickname},
-		"source": map[string]any{
-			"kind": cfg.Source.Kind, "addr": cfg.Source.Addr, "maxFrameBytes": cfg.Source.MaxFrameBytes,
-			"processName": cfg.Source.ProcessName, "dllPath": cfg.Source.DLLPath, "pipeName": cfg.Source.PipeName,
-			"qqPath": cfg.Source.QQPath, "pid": cfg.Source.PID, "autoInject": cfg.Source.AutoInject,
-			"injectMode": cfg.Source.InjectMode, "sessionAddr": cfg.Source.SessionAddr,
-			"uiSendScript": cfg.UISendScript,
-		},
+		"source":   srcMap,
 		"onebot": map[string]any{
 			"http":    map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody},
 			"ws":      map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload},
@@ -377,8 +459,8 @@ func instanceConfigMap(cfg Config) map[string]any {
 	}
 }
 
-// BindAccount pins the QQ account for every qq-kind instance, writing it to the
-// config and to the in-memory config so a command-line start needs no editor.
+// BindAccount pins the QQ account for every qq-kind and msf-kind instance, writing
+// it to the config and to the in-memory config so a command-line start needs no editor.
 func (m *Manager) BindAccount(uin int64) error {
 	if uin <= 0 {
 		return nil
@@ -386,13 +468,13 @@ func (m *Manager) BindAccount(uin int64) error {
 	m.mu.RLock()
 	ids := make([]string, 0, 2)
 	for id, inst := range m.insts {
-		if inst.cfg.Source.Kind == "qq" {
+		if inst.cfg.Source.Kind == "qq" || inst.cfg.Source.Kind == "msf" {
 			ids = append(ids, id)
 		}
 	}
 	m.mu.RUnlock()
 	if len(ids) == 0 {
-		// Nothing is running yet (a startup-time bind), so write every qq entry
+		// Nothing is running yet (a startup-time bind), so write every qq/msf entry
 		// in the file directly; the ids only matter for the in-memory copy.
 		raw, err := readConfigMapAt(m.configPath)
 		if err != nil {
@@ -409,7 +491,7 @@ func (m *Manager) BindAccount(uin int64) error {
 				continue
 			}
 			src, _ := obj["source"].(map[string]any)
-			if kind, _ := src["kind"].(string); kind != "qq" {
+			if kind, _ := src["kind"].(string); kind != "qq" && kind != "msf" {
 				continue
 			}
 			identity, ok := obj["identity"].(map[string]any)
@@ -421,7 +503,7 @@ func (m *Manager) BindAccount(uin int64) error {
 			touched++
 		}
 		if touched == 0 {
-			return fmt.Errorf("bind account: no qq instance in config")
+			return fmt.Errorf("bind account: no qq or msf instance in config")
 		}
 		return writeConfigMapAt(m.configPath, raw)
 	}

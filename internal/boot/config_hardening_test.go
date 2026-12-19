@@ -1,6 +1,7 @@
 package boot
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -307,5 +308,132 @@ func TestConfigValidatePortConflictsAndServerDedupe(t *testing.T) {
 	cfg.Instances[0].OneBot.Servers[0].Port = 9420
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected conflict between webui (0.0.0.0:9420) and instance http (127.0.0.1:9420)")
+	}
+}
+
+func TestMSFConfigOmittedWhenNilAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Default (non-MSF) config must never emit "msf" in JSON.
+	legacyPath := filepath.Join(dir, "legacy.json")
+	legacyCfg := Default()
+	if err := legacyCfg.Save(legacyPath); err != nil {
+		t.Fatalf("Save legacy: %v", err)
+	}
+	legacyRaw, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("ReadFile legacy: %v", err)
+	}
+	if strings.Contains(string(legacyRaw), `"msf"`) {
+		t.Fatalf("non-msf config polluted with msf field:\n%s", string(legacyRaw))
+	}
+
+	// 2. MSF config round-trips cleanly and defaults injectMode to "auto".
+	hot := true
+	detach := false
+	msfPath := filepath.Join(dir, "msf.json")
+	msfCfg := Default()
+	msfCfg.Instances[0].Source = SourceConfig{
+		Kind:       "msf",
+		AutoInject: true,
+		MSF: &MSFSourceConfig{
+			CompatPath:          "compat/qq.json",
+			WrapperPath:         "wrapper.node",
+			InjectorPath:        "bf-msf-inject",
+			BridgeLibPath:       "bf-msf-bridge.dll",
+			RuntimeDir:          filepath.Join(dir, "rt"),
+			PipePrefix:          "bf-msf",
+			QQVersion:           "9.9.17",
+			AllowUnverified:     true,
+			HotAttach:           &hot,
+			DetachOnStop:        &detach,
+			ReconnectTimeoutMs:  10000,
+			HeartbeatMs:         15000,
+			StableOnlineResetMs: 60000,
+		},
+	}
+	if err := msfCfg.Save(msfPath); err != nil {
+		t.Fatalf("Save msf: %v", err)
+	}
+	loaded, err := Load(msfPath)
+	if err != nil {
+		t.Fatalf("Load msf: %v", err)
+	}
+	gotSrc := loaded.Instances[0].Source
+	if gotSrc.Kind != "msf" || gotSrc.InjectMode != "auto" {
+		t.Fatalf("got kind=%q injectMode=%q, want msf/auto", gotSrc.Kind, gotSrc.InjectMode)
+	}
+	if gotSrc.MSF == nil {
+		t.Fatal("loaded Source.MSF is nil")
+	}
+	if gotSrc.MSF.CompatPath != "compat/qq.json" ||
+		gotSrc.MSF.BridgeLibPath != "bf-msf-bridge.dll" ||
+		gotSrc.MSF.HotAttach == nil || !*gotSrc.MSF.HotAttach ||
+		gotSrc.MSF.DetachOnStop == nil || *gotSrc.MSF.DetachOnStop ||
+		gotSrc.MSF.ReconnectTimeoutMs != 10000 ||
+		gotSrc.MSF.HeartbeatMs != 15000 ||
+		gotSrc.MSF.StableOnlineResetMs != 60000 {
+		t.Fatalf("MSF config round-trip mismatch: %+v", gotSrc.MSF)
+	}
+
+	// 3. Invalid negative timing or unknown injectMode fails Validate.
+	loaded.Instances[0].Source.MSF.HeartbeatMs = -1
+	if err := loaded.Validate(); err == nil {
+		t.Fatal("expected error for negative heartbeatMs")
+	}
+	loaded.Instances[0].Source.MSF.HeartbeatMs = 15000
+	loaded.Instances[0].Source.InjectMode = "bogus"
+	if err := loaded.Validate(); err == nil {
+		t.Fatal("expected error for invalid msf injectMode")
+	}
+}
+
+func TestMSFAssembleBindsUINAndMapsMSFConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "obrt.json")
+	hot := false
+	cfg := Default()
+	cfg.WebUI.Enabled = false
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.Instances[0].Source = SourceConfig{
+		Kind:       "msf",
+		AutoInject: false,
+		MSF: &MSFSourceConfig{
+			PipePrefix:      "custom-msf",
+			AllowUnverified: true,
+			HotAttach:       &hot,
+		},
+	}
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	app, err := Assemble(Options{ConfigPath: cfgPath, UIN: 10086, Version: "test"})
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	defer app.Log.CloseFile()
+	if app.Cfg.Instances[0].Identity.UIN != 10086 {
+		t.Fatalf("expected Assemble to bind -uin onto msf instance, got %d", app.Cfg.Instances[0].Identity.UIN)
+	}
+
+	mapped := msfFromBoot(app.Cfg.Instances[0].Source.MSF)
+	if mapped == nil || mapped.PipePrefix != "custom-msf" || !mapped.AllowUnverified || mapped.HotAttach == nil || *mapped.HotAttach {
+		t.Fatalf("unexpected msfFromBoot result: %+v", mapped)
+	}
+	if msfFromBoot(nil) != nil {
+		t.Fatal("msfFromBoot(nil) must return nil")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := app.Start(ctx); err != nil {
+		t.Fatalf("app.Start dormant msf: %v", err)
+	}
+	defer app.Manager.StopAll(context.Background())
+
+	views := app.Manager.Instances()
+	if len(views) != 1 || views[0].Source != "msf:Idle" || views[0].UIN != 10086 {
+		t.Fatalf("unexpected assembled msf view: %+v", views)
 	}
 }
