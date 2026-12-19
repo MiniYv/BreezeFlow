@@ -1,0 +1,13 @@
+LIBRARY ADVAPI32.dll
+EXPORTS
+  AddAccessAllowedAceEx
+  CopySid
+  EqualSid
+  GetLengthSid
+  GetSecurityInfo
+  GetTokenInformation
+  InitializeAcl
+  InitializeSecurityDescriptor
+  OpenProcessToken
+  SetSecurityDescriptorDacl
+  SetSecurityInfo

@@ -83,6 +83,19 @@ obrt.json.bak.*
 !/native/prebuilt/windows-amd64/
 !/native/prebuilt/windows-amd64/**
 
+# Open-source MSF native C source tree (keep local build outputs ignored).
+!/native/msf/
+!/native/msf/**
+/native/msf/build/
+/native/msf/**/*.dll
+/native/msf/**/*.so
+/native/msf/**/*.exe
+/native/msf/**/*.obj
+/native/msf/**/*.o
+/native/msf/**/*.lib
+/native/msf/**/*.pdb
+/native/msf/**/*.exp
+
 # Native source and build inputs stay outside the public repository.
 /native/linux/
 /native/qqhook/
