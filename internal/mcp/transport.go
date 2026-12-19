@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"obrt/internal/netsec"
 )
 
 // MaxBody bounds one JSON-RPC request. Tool arguments can carry media, so the
@@ -29,6 +31,8 @@ func NewHandler(srv *Server, token string) *Handler {
 
 // ServeHTTP implements the streamable-HTTP transport MCP clients speak.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	if !h.authorized(r) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -87,14 +91,29 @@ func (h *Handler) authorized(r *http.Request) bool {
 	if h.token == "" {
 		return true
 	}
-	v := r.Header.Get("Authorization")
-	if strings.HasPrefix(v, "Bearer ") && strings.TrimPrefix(v, "Bearer ") == h.token {
-		return true
+	if v := strings.TrimSpace(r.Header.Get("Authorization")); v != "" {
+		parts := strings.SplitN(v, " ", 2)
+		if len(parts) == 2 {
+			scheme := strings.ToLower(strings.TrimSpace(parts[0]))
+			if scheme == "bearer" || scheme == "token" {
+				if netsec.VerifyAccessToken(strings.TrimSpace(parts[1]), h.token) {
+					return true
+				}
+			}
+		}
+		if netsec.VerifyAccessToken(v, h.token) {
+			return true
+		}
 	}
-	if r.Header.Get("X-OBRT-Token") == h.token {
-		return true
+	if v := r.Header.Get("X-OBRT-Token"); v != "" {
+		if netsec.VerifyAccessToken(v, h.token) {
+			return true
+		}
 	}
 	// Some hosted agents cannot set request headers; a query token keeps them
 	// usable. It travels inside TLS, and the endpoint is opt-in.
-	return r.URL.Query().Get("token") == h.token
+	if v := r.URL.Query().Get("token"); v != "" {
+		return netsec.VerifyAccessToken(v, h.token)
+	}
+	return false
 }

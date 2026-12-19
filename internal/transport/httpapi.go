@@ -1,19 +1,27 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"obrt/internal/model"
 	"obrt/internal/obs"
+)
+
+const (
+	// DefaultHTTPMaxBody bounds inbound OneBot HTTP request bodies to 10 MiB.
+	DefaultHTTPMaxBody int64 = 10 << 20
 )
 
 type HTTPConfig struct {
@@ -40,7 +48,7 @@ func NewHTTP(cfg HTTPConfig, be Backend, log *obs.Logger) *HTTPServer {
 		cfg.Path = "/"
 	}
 	if cfg.MaxBody <= 0 {
-		cfg.MaxBody = 4 << 20
+		cfg.MaxBody = DefaultHTTPMaxBody
 	}
 	if log != nil {
 		log = log.Scope("onebot.http")
@@ -62,7 +70,12 @@ func (h *HTTPServer) Start() error {
 	h.ln = ln
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", h.handle)
-	h.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	h.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	h.setStatus(StatusOK, "listening "+ln.Addr().String())
 	if h.log != nil {
 		h.log.Infof("listening %s path=%s", ln.Addr(), h.cfg.Path)
@@ -100,8 +113,14 @@ func (h *HTTPServer) setStatus(status, detail string) {
 }
 
 func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	if !pathMatches(r.URL.Path, h.cfg.Path) {
 		writeJSON(w, http.StatusNotFound, model.Fail(model.RetUnknownAction, "not found"))
+		return
+	}
+	if h.cfg.AccessToken == "" && !isAllowedOrigin(r.Header.Get("Origin")) {
+		writeJSON(w, http.StatusForbidden, model.Fail(model.RetUnauthorized, "forbidden origin"))
 		return
 	}
 	if !authorized(r, h.cfg.AccessToken) {
@@ -129,11 +148,26 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if int64(len(body)) > h.cfg.MaxBody {
+			w.Header().Set("Connection", "close")
 			writeJSON(w, http.StatusRequestEntityTooLarge, model.Fail(model.RetBadRequest, "body too large"))
 			return
 		}
+		if isFormURLEncoded(r.Header.Get("Content-Type")) {
+			encoded, ferr := encodeFormAction(pathAction, body)
+			if ferr != nil {
+				writeJSON(w, http.StatusOK, model.Fail(model.RetBadRequest, "invalid form body: %v", ferr))
+				return
+			}
+			h.execute(w, r, encoded)
+			return
+		}
 		if pathAction != "" && !hasActionField(body) {
-			body = wrapPathAction(pathAction, body)
+			wrapped, werr := wrapPathAction(pathAction, body)
+			if werr != nil {
+				writeJSON(w, http.StatusOK, model.Fail(model.RetBadRequest, "invalid json: %v", werr))
+				return
+			}
+			body = wrapped
 		}
 		h.execute(w, r, body)
 	default:
@@ -143,21 +177,116 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 
 func (h *HTTPServer) execute(w http.ResponseWriter, r *http.Request, body []byte) {
 	res := h.be.ExecuteJSON(r.Context(), body)
+	if len(res.Echo) == 0 {
+		if echo := extractEcho(body); len(echo) > 0 {
+			res = res.WithEcho(echo)
+		}
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
 func encodedQueryAction(action string, r *http.Request) []byte {
 	params := map[string]any{}
+	var echo string
+	hasEcho := false
 	for k, v := range r.URL.Query() {
 		if k == "action" || k == "access_token" {
+			continue
+		}
+		if k == "echo" {
+			if len(v) > 0 && v[0] != "" {
+				echo = v[0]
+				hasEcho = true
+			}
 			continue
 		}
 		if len(v) > 0 {
 			params[k] = v[0]
 		}
 	}
-	raw, _ := json.Marshal(map[string]any{"action": action, "params": params})
+	payload := map[string]any{"action": action, "params": params}
+	if hasEcho {
+		payload["echo"] = echo
+	}
+	raw, _ := json.Marshal(payload)
 	return raw
+}
+
+func isFormURLEncoded(contentType string) bool {
+	if strings.TrimSpace(contentType) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/x-www-form-urlencoded")
+}
+
+// encodeFormAction converts an application/x-www-form-urlencoded OneBot v11
+// request into the standard JSON action envelope while preserving echo.
+func encodeFormAction(pathAction string, body []byte) ([]byte, error) {
+	vals, err := url.ParseQuery(string(body))
+	if err != nil {
+		return nil, err
+	}
+	action := strings.TrimSpace(vals.Get("action"))
+	if action == "" {
+		action = pathAction
+	}
+	params := map[string]any{}
+	paramsExpanded := false
+	if rawParams := strings.TrimSpace(vals.Get("params")); rawParams != "" && strings.HasPrefix(rawParams, "{") {
+		var nested map[string]any
+		if json.Unmarshal([]byte(rawParams), &nested) == nil && nested != nil {
+			for k, v := range nested {
+				params[k] = v
+			}
+			paramsExpanded = true
+		}
+	}
+	var echo string
+	hasEcho := false
+	for k, v := range vals {
+		if len(v) == 0 {
+			continue
+		}
+		switch k {
+		case "action", "access_token":
+			continue
+		case "echo":
+			if v[0] != "" {
+				echo = v[0]
+				hasEcho = true
+			}
+			continue
+		case "params":
+			if paramsExpanded {
+				continue
+			}
+		}
+		val := v[0]
+		if k == "message" {
+			trimmed := strings.TrimSpace(val)
+			if strings.HasPrefix(trimmed, "[") && json.Valid([]byte(trimmed)) {
+				var segs []map[string]any
+				if json.Unmarshal([]byte(trimmed), &segs) == nil {
+					params[k] = json.RawMessage(trimmed)
+					continue
+				}
+			}
+		}
+		params[k] = val
+	}
+	payload := map[string]any{"action": action, "params": params}
+	if hasEcho {
+		payload["echo"] = echo
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func pathMatches(actual, configured string) bool {
@@ -170,6 +299,8 @@ func pathMatches(actual, configured string) bool {
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
@@ -197,14 +328,47 @@ func hasActionField(body []byte) bool {
 	return probe.Action != ""
 }
 
-// wrapPathAction turns a bare params object into the action request shape.
-func wrapPathAction(action string, body []byte) []byte {
-	params := map[string]any{}
-	if len(body) > 0 {
-		if err := json.Unmarshal(body, &params); err != nil {
-			params = map[string]any{}
+// wrapPathAction turns a bare params object into the action request shape while
+// preserving any top-level echo field.
+func wrapPathAction(action string, body []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		raw, _ := json.Marshal(map[string]any{"action": action, "params": map[string]any{}})
+		return raw, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		obj = map[string]json.RawMessage{}
+	}
+	var echo json.RawMessage
+	if rawEcho, ok := obj["echo"]; ok {
+		e := bytes.TrimSpace(rawEcho)
+		if len(e) > 0 && !bytes.Equal(e, []byte("null")) {
+			echo = e
+		}
+		delete(obj, "echo")
+	}
+	// If the caller already wrapped params inside {"params": {...}}, unwrap it
+	// rather than double-nesting under params.params.
+	var params any = obj
+	if len(obj) == 1 {
+		if rawParams, ok := obj["params"]; ok {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(rawParams, &nested) == nil && nested != nil {
+				params = nested
+			}
 		}
 	}
-	raw, _ := json.Marshal(map[string]any{"action": action, "params": params})
-	return raw
+	payload := map[string]any{"action": action, "params": params}
+	if len(echo) > 0 {
+		payload["echo"] = echo
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }

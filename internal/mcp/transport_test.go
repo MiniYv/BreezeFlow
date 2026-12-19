@@ -182,3 +182,55 @@ func TestTransportCanceledContext(t *testing.T) {
 		t.Fatalf("status: %d", rec.Code)
 	}
 }
+
+func TestTransportConstantTimeAuthAndSecurityHeaders(t *testing.T) {
+	t.Parallel()
+	h := newHandler("s3cr3t-token-value")
+
+	// Security headers on both authorized and unauthorized responses.
+	unauth := post(t, h, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, map[string]string{
+		"Authorization": "Bearer wrong",
+	})
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token status: %d", unauth.Code)
+	}
+	if unauth.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header: %v", unauth.Header())
+	}
+	if unauth.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing no-store header: %v", unauth.Header())
+	}
+
+	// Case-insensitive Bearer / Token / bare / query token.
+	validHeaders := []map[string]string{
+		{"Authorization": "bearer s3cr3t-token-value"},
+		{"Authorization": "Token s3cr3t-token-value"},
+		{"Authorization": "s3cr3t-token-value"},
+		{"X-OBRT-Token": "s3cr3t-token-value"},
+	}
+	for _, hdr := range validHeaders {
+		rec := post(t, h, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, hdr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for headers %v, got %d", hdr, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp?token=s3cr3t-token-value",
+		bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("query token expected 200, got %d", rec.Code)
+	}
+
+	// Same-length and different-length wrong tokens must both be rejected.
+	for _, bad := range []string{"s3cr3t-token-valuX", "short", "much-longer-wrong-token-value"} {
+		r := post(t, h, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, map[string]string{
+			"Authorization": "Bearer " + bad,
+		})
+		if r.Code != http.StatusUnauthorized {
+			t.Fatalf("bad token %q must return 401, got %d", bad, r.Code)
+		}
+	}
+}
