@@ -103,6 +103,40 @@
         "legacy_recv_layout_hint": 2
       },
       "notes": "离线反汇编已证 MSVC RTTI/次虚表 core+0x10 slot 3/std::__qq libc++ ABI v1/fu2::abi_400<16> callee-destroy 与 onMSFPacketState lambda (+0x40 cmd/+0x58 body)；默认需显式开启实验版本放行并于隔离账号动态验证"
+    },
+    {
+      "platform": "win-x64",
+      "qq_version_range": "=9.9.38-55723",
+      "tier": "experimental",
+      "msf_modes": ["legacy", "core"],
+      "wrapper_sha256": [
+        "58677B337612F16905B8467E0E810976A0E4E82CFB58EBABE40F9B5B93ABE30F"
+      ],
+      "anchors": {
+        "core_send_log": "SendSSORequest cmd={} req_size={}",
+        "legacy_send_log": "msf.SendSSORequest",
+        "recv_log": "recv msf push, cmd={}, size={}",
+        "legacy_recv_log": "recv msf push, cmd={}",
+        "rtti_legacy": ".?AVMSFService@nt@@",
+        "rtti_core": ".?AVMSFCoreService@nt@@"
+      },
+      "abi": {
+        "api_offset_hint": 16,
+        "legacy_api_offset_hint": 16,
+        "sign_cb_offset": 112,
+        "sign_cb_is_std_function": false,
+        "messenger_offset": 96,
+        "uin_offset": 520,
+        "legacy_uin_offset": 464,
+        "stl_abi": 3,
+        "send_abi": 3,
+        "legacy_send_abi": 4,
+        "recv_prefix_mode": 2,
+        "legacy_recv_prefix_mode": 1,
+        "recv_layout_hint": 4,
+        "legacy_recv_layout_hint": 2
+      },
+      "notes": "离线探针已证 MSVC RTTI/次虚表 core+0x10 slot 3 与 legacy+0x10 slot 3/同系列 ABI 提示；默认需显式开启实验版本放行并于隔离账号动态验证"
     }
   ]
 }

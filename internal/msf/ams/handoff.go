@@ -532,6 +532,20 @@ func ResolveRuntimeDirCandidates(goos, overrideDir string, getenv func(string) s
 	return out
 }
 
+// DefaultRuntimeDir 返回当前平台默认的 MSF 运行目录（只读路径计算，不创建目录）。
+func DefaultRuntimeDir() string {
+	return DefaultRuntimeDirFor(runtime.GOOS, os.Getenv, os.Geteuid())
+}
+
+// DefaultRuntimeDirFor 按目标平台返回首个默认 MSF 运行目录候选（不含 overrideDir）。
+func DefaultRuntimeDirFor(goos string, getenv func(string) string, uid int) string {
+	candidates := ResolveRuntimeDirCandidates(goos, "", getenv, uid)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
+}
+
 // EnsureSafeRuntimeDir 初始化并返回满足权限、非符号链接及 Unix sun_path<=107B 约束的安全运行目录。
 func EnsureSafeRuntimeDir(overrideDir string) (string, error) {
 	candidates := ResolveRuntimeDirCandidates(runtime.GOOS, overrideDir, os.Getenv, os.Geteuid())

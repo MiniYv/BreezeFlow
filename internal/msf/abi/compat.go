@@ -366,6 +366,50 @@ func MatchesVersionRange(version, rangeExpr string) (bool, error) {
 	return true, nil
 }
 
+// ExactCompatVersion extracts the single pinned QQ version when rangeExpr is an
+// exact equality expression (e.g. "=9.9.37-54395" or "9.9.37-54395").
+func ExactCompatVersion(rangeExpr string) (string, bool) {
+	comps, err := ParseVersionRange(rangeExpr)
+	if err != nil || len(comps) != 1 || comps[0].Op != "=" {
+		return "", false
+	}
+	return comps[0].Version, true
+}
+
+// ResolveUniqueVersionBySHA256 returns the exact QQ version string when wrapperSHA256
+// uniquely matches a single entry for platform in manifest whose qq_version_range pins
+// an exact version (e.g. "=9.9.37-54395"). Returns "" on zero, ambiguous, or ranged matches.
+func ResolveUniqueVersionBySHA256(manifest *CompatManifest, platform Platform, wrapperSHA256 string) string {
+	if manifest == nil {
+		return ""
+	}
+	normHash := strings.ToUpper(strings.TrimSpace(wrapperSHA256))
+	if normHash == "" {
+		return ""
+	}
+	var matched *CompatEntry
+	for i := range manifest.Entries {
+		e := &manifest.Entries[i]
+		if e.Platform != platform || len(e.WrapperSHA256) == 0 {
+			continue
+		}
+		if containsUpperHash(e.WrapperSHA256, normHash) {
+			if matched != nil {
+				return ""
+			}
+			matched = e
+		}
+	}
+	if matched == nil {
+		return ""
+	}
+	ver, ok := ExactCompatVersion(matched.QQVersionRange)
+	if !ok {
+		return ""
+	}
+	return ver
+}
+
 // IsValidSHA256Hex reports whether s is a 64-character hexadecimal SHA-256 digest.
 func IsValidSHA256Hex(s string) bool {
 	return sha256HexRe.MatchString(strings.TrimSpace(s))

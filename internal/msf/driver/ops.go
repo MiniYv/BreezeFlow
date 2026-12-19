@@ -209,11 +209,13 @@ func (d *Driver) buildOutboundElemOptions(peer Peer, preencoded map[int][]byte) 
 				rec state.StoredMessage
 				ok  bool
 			)
-			if msgID > 0 {
-				rec, ok = d.msgStore.GetByID(msgID)
-			}
-			if !ok && replySeq > 0 {
+			if replySeq > 0 {
 				rec, ok = d.msgStore.GetBySeq(chatType, peerID, replySeq)
+			}
+			if !ok && msgID > 0 {
+				if byID, found := d.msgStore.GetByID(msgID); found && (replySeq <= 0 || byID.MsgSeq == replySeq) {
+					rec, ok = byID, true
+				}
 			}
 			if !ok {
 				return nil

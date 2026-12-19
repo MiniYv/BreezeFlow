@@ -19,6 +19,12 @@ import (
 
 const msfReplyIndexCap = 8192
 
+type msfSentSeqKey struct {
+	isGroup   bool
+	sessionID int64
+	seq       int64
+}
+
 var _ onebot.Host = (*msfLink)(nil)
 
 // msfLink adapts *driver.Driver into BreezeFlow's onebot.Host contract and
@@ -37,6 +43,7 @@ type msfLink struct {
 	onState    func(online bool, uin int64, nick string)
 	onIdentity func(qqsrc.Identity)
 	replyIndex map[int32]int64
+	sentBySeq  map[msfSentSeqKey]int32
 }
 
 func newMSFLink(src SourceConfig, log *obs.Logger, dataDir string) *msfLink {
@@ -46,6 +53,7 @@ func newMSFLink(src SourceConfig, log *obs.Logger, dataDir string) *msfLink {
 		log:        log,
 		cache:      newMediaCache(dataDir),
 		replyIndex: make(map[int32]int64),
+		sentBySeq:  make(map[msfSentSeqKey]int32),
 	}
 	l.drv = l.buildDriverLocked()
 	return l
@@ -190,6 +198,7 @@ func (l *msfLink) buildDriverLocked() *driver.Driver {
 func (l *msfLink) wireDriverSinks(drv *driver.Driver) {
 	drv.SetEventSink(func(ev model.Event) {
 		l.rememberInboundReply(ev)
+		ev = l.normalizeEventForOneBot(ev)
 		l.mu.RLock()
 		cb := l.onEvent
 		l.mu.RUnlock()
@@ -226,6 +235,67 @@ func (l *msfLink) rememberInboundReply(ev model.Event) {
 	}
 	l.replyIndex[id] = seq
 	l.mu.Unlock()
+}
+
+func makeSentSeqKey(groupID, peerID, seq int64) msfSentSeqKey {
+	return msfSentSeqKey{
+		isGroup:   groupID > 0,
+		sessionID: model.SessionKey(groupID, peerID),
+		seq:       seq,
+	}
+}
+
+func (l *msfLink) rememberSentSeq(groupID, peerID, seq int64, msgID int32) {
+	if seq <= 0 || msgID == 0 {
+		return
+	}
+	key := makeSentSeqKey(groupID, peerID, seq)
+	l.mu.Lock()
+	if l.sentBySeq == nil || len(l.sentBySeq) >= msfReplyIndexCap {
+		l.sentBySeq = make(map[msfSentSeqKey]int32)
+	}
+	l.sentBySeq[key] = msgID
+	l.mu.Unlock()
+}
+
+func (l *msfLink) lookupSentSeq(groupID, peerID, seq int64) (int32, bool) {
+	if seq <= 0 {
+		return 0, false
+	}
+	key := makeSentSeqKey(groupID, peerID, seq)
+	l.mu.RLock()
+	id, ok := l.sentBySeq[key]
+	l.mu.RUnlock()
+	return id, ok
+}
+
+// normalizeEventForOneBot aligns reply target IDs on events handed to onebot.Engine:
+// - If the quoted message was sent via msfLink.Send (stored in Engine's store under res.MessageID),
+//   keep that sent message ID.
+// - Otherwise clear driver.MessageStore's sequential ID (ReplyMsgID = 0) so onebot/convert
+//   resolves ReplySeq against Engine's hash-keyed ev.MessageID() store.
+func (l *msfLink) normalizeEventForOneBot(ev model.Event) model.Event {
+	if len(ev.Elements) == 0 {
+		return ev
+	}
+	cloned := false
+	for i, el := range ev.Elements {
+		if el.Type != model.ElemReply || el.ReplySeq <= 0 {
+			continue
+		}
+		var wantID int32
+		if sentID, ok := l.lookupSentSeq(ev.GroupID, ev.PeerID, el.ReplySeq); ok {
+			wantID = sentID
+		}
+		if el.ReplyMsgID != wantID {
+			if !cloned {
+				ev.Elements = append([]model.Element(nil), ev.Elements...)
+				cloned = true
+			}
+			ev.Elements[i].ReplyMsgID = wantID
+		}
+	}
+	return ev
 }
 
 // SetSource updates the source configuration used on the next driver startup.
@@ -298,6 +368,7 @@ func (l *msfLink) Stop(ctx context.Context) error {
 	err := drv.Stop(ctx)
 	l.mu.Lock()
 	l.replyIndex = make(map[int32]int64)
+	l.sentBySeq = make(map[msfSentSeqKey]int32)
 	l.mu.Unlock()
 	return err
 }
@@ -342,7 +413,11 @@ func (l *msfLink) Send(ctx context.Context, req model.SendRequest) (model.SendRe
 	if err != nil {
 		return model.SendResult{}, err
 	}
-	return drv.Send(ctx, driver.PeerFromSendRequest(req), req.Elements)
+	res, err := drv.Send(ctx, driver.PeerFromSendRequest(req), req.Elements)
+	if err == nil {
+		l.rememberSentSeq(req.GroupID, req.PeerID, res.Seq, res.MessageID)
+	}
+	return res, err
 }
 
 func (l *msfLink) Delete(ctx context.Context, req model.DeleteRequest) error {
@@ -383,15 +458,18 @@ func (l *msfLink) Like(ctx context.Context, req model.LikeRequest) (model.LikeRe
 }
 
 func (l *msfLink) ReplyTarget(messageID int32) (int64, bool) {
+	l.mu.RLock()
+	seq, ok := l.replyIndex[messageID]
+	l.mu.RUnlock()
+	if ok && seq > 0 {
+		return seq, true
+	}
 	if drv := l.Driver(); drv != nil {
 		if seq, ok := drv.ReplyTarget(context.Background(), messageID); ok {
 			return seq, true
 		}
 	}
-	l.mu.RLock()
-	seq, ok := l.replyIndex[messageID]
-	l.mu.RUnlock()
-	return seq, ok
+	return 0, false
 }
 
 func (l *msfLink) History(ctx context.Context, groupID int64, count int) ([]model.Event, error) {
@@ -399,7 +477,15 @@ func (l *msfLink) History(ctx context.Context, groupID int64, count int) ([]mode
 	if err != nil {
 		return nil, err
 	}
-	return drv.History(ctx, groupID, count, 0)
+	evs, err := drv.History(ctx, groupID, count, 0)
+	if err != nil {
+		return nil, err
+	}
+	for i := range evs {
+		l.rememberInboundReply(evs[i])
+		evs[i] = l.normalizeEventForOneBot(evs[i])
+	}
+	return evs, nil
 }
 
 func (l *msfLink) HistoryPrivate(ctx context.Context, userID int64, count int) ([]model.Event, error) {
@@ -407,7 +493,15 @@ func (l *msfLink) HistoryPrivate(ctx context.Context, userID int64, count int) (
 	if err != nil {
 		return nil, err
 	}
-	return drv.HistoryPrivate(ctx, userID, count, 0)
+	evs, err := drv.HistoryPrivate(ctx, userID, count, 0)
+	if err != nil {
+		return nil, err
+	}
+	for i := range evs {
+		l.rememberInboundReply(evs[i])
+		evs[i] = l.normalizeEventForOneBot(evs[i])
+	}
+	return evs, nil
 }
 
 func (l *msfLink) UserNick(ctx context.Context, uin int64) (string, error) {

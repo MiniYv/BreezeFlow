@@ -2119,3 +2119,206 @@ func waitEvent(t *testing.T, ch <-chan model.Event, timeout time.Duration) model
 		return model.Event{}
 	}
 }
+
+func TestSelfNickAutoBackfillAndLifecycleGenGuard(t *testing.T) {
+	// 1. Entering Ready with uin > 0 and empty selfNick must NOT block Ready,
+	// and asynchronously resolves UserProfile(ctx, uin) to populate SelfNick + emit stateSink(true, uin, nick).
+	const selfUIN = int64(10091)
+	releaseProfile := make(chan struct{})
+	profileCalled := make(chan struct{}, 1)
+
+	env := newFakeAMSEnv(t, 4951, uint64(selfUIN), true, nil)
+	env.onSSO(codec.CmdGetUserInfo, func(_ ams.Frame) ([]byte, error) {
+		select {
+		case profileCalled <- struct{}{}:
+		default:
+		}
+		<-releaseProfile
+		inner := pb.NewWriter().Message(1, func(u *pb.Writer) {
+			u.String(1, "u_self_backfill").Varint(3, uint64(selfUIN)).Message(2, func(props *pb.Writer) {
+				props.Message(2, func(sp *pb.Writer) { sp.Varint(1, 20002).String(2, "AutoBackfillNick") })
+			})
+		}).Bytes()
+		return encodeOIDBOK(0xfe1, 2, inner), nil
+	})
+
+	d := New(env.baseConfig(), env.baseHooks())
+	type stateEvt struct {
+		online bool
+		uin    int64
+		nick   string
+	}
+	stateCh := make(chan stateEvt, 8)
+	d.SetStateSink(func(online bool, uin int64, nick string) {
+		stateCh <- stateEvt{online: online, uin: uin, nick: nick}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Ready must arrive immediately while UserProfile is still blocked.
+	if _, err := d.WaitPhase(ctx, fsm.PhaseReady); err != nil {
+		t.Fatalf("WaitPhase Ready blocked by selfNick fetch: %v", err)
+	}
+	select {
+	case ev := <-stateCh:
+		if !ev.online || ev.uin != selfUIN || ev.nick != "" {
+			t.Fatalf("expected initial online event with empty nick, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial online stateSink")
+	}
+
+	// Wait until async UserProfile request hits the server, then release it.
+	select {
+	case <-profileCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected async UserProfile request on Ready")
+	}
+	close(releaseProfile)
+
+	select {
+	case ev := <-stateCh:
+		if !ev.online || ev.uin != selfUIN || ev.nick != "AutoBackfillNick" {
+			t.Fatalf("expected backfilled online stateSink, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for selfNick backfill stateSink")
+	}
+	if got := d.SelfNick(); got != "AutoBackfillNick" {
+		t.Fatalf("SelfNick() = %q, want AutoBackfillNick", got)
+	}
+	if err := d.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// 2. Stale lifecycleGen guard: if Stop() runs before UserProfile resolves,
+	// late profile completion must be ignored and must not emit a spurious online stateSink.
+	const staleUIN = int64(10092)
+	staleEnv := newFakeAMSEnv(t, 4952, uint64(staleUIN), true, nil)
+	staleStarted := make(chan struct{}, 1)
+	staleRelease := make(chan struct{})
+	staleEnv.onSSO(codec.CmdGetUserInfo, func(_ ams.Frame) ([]byte, error) {
+		select {
+		case staleStarted <- struct{}{}:
+		default:
+		}
+		<-staleRelease
+		inner := pb.NewWriter().Message(1, func(u *pb.Writer) {
+			u.String(1, "u_stale").Varint(3, uint64(staleUIN)).Message(2, func(props *pb.Writer) {
+				props.Message(2, func(sp *pb.Writer) { sp.Varint(1, 20002).String(2, "StaleNick") })
+			})
+		}).Bytes()
+		return encodeOIDBOK(0xfe1, 2, inner), nil
+	})
+
+	d2 := New(staleEnv.baseConfig(), staleEnv.baseHooks())
+	var (
+		s2Mu     sync.Mutex
+		s2Events []stateEvt
+	)
+	d2.SetStateSink(func(online bool, uin int64, nick string) {
+		s2Mu.Lock()
+		s2Events = append(s2Events, stateEvt{online: online, uin: uin, nick: nick})
+		s2Mu.Unlock()
+	})
+	if err := d2.Start(ctx); err != nil {
+		t.Fatalf("d2.Start: %v", err)
+	}
+	if _, err := d2.WaitPhase(ctx, fsm.PhaseReady); err != nil {
+		t.Fatalf("d2.WaitPhase Ready: %v", err)
+	}
+	<-staleStarted
+	if err := d2.Stop(ctx); err != nil {
+		t.Fatalf("d2.Stop: %v", err)
+	}
+	close(staleRelease)
+	if got := d2.SelfNick(); got != "" {
+		t.Fatalf("stale UserProfile polluted SelfNick after Stop: %q", got)
+	}
+	s2Mu.Lock()
+	for _, ev := range s2Events {
+		if ev.nick == "StaleNick" {
+			s2Mu.Unlock()
+			t.Fatalf("stale selfNick emitted after Stop: %+v", s2Events)
+		}
+	}
+	s2Mu.Unlock()
+}
+
+func TestWindowsAttachCustomRuntimeDirGuard(t *testing.T) {
+	defDir := `Z:\AppData\Local\BreezeFlow\msf`
+
+	// Empty RuntimeDir or equivalent default path (case/slash/clean variants) must be allowed.
+	for _, allowed := range []string{
+		"",
+		"   ",
+		defDir,
+		`z:/appdata/local/breezeflow/msf/`,
+		`Z:\AppData\Local\BreezeFlow\..\BreezeFlow\msf`,
+	} {
+		if err := validateWindowsAttachRuntimeDir("windows", allowed, defDir); err != nil {
+			t.Fatalf("expected allowed windows attach RuntimeDir %q, got err=%v", allowed, err)
+		}
+	}
+
+	// Custom RuntimeDir on Windows must fail fast with actionable error.
+	customDir := `Y:\custom\msf-runtime`
+	err := validateWindowsAttachRuntimeDir("windows", customDir, defDir)
+	if !errors.Is(err, ErrWindowsAttachCustomRuntimeDir) {
+		t.Fatalf("expected ErrWindowsAttachCustomRuntimeDir, got %v", err)
+	}
+	if !strings.Contains(err.Error(), strconv.Quote(customDir)) || !strings.Contains(err.Error(), strconv.Quote(defDir)) || !strings.Contains(err.Error(), `mode="spawn"`) {
+		t.Fatalf("error message lacks actionable diagnostics: %v", err)
+	}
+
+	// Non-Windows platforms are unaffected.
+	if err := validateWindowsAttachRuntimeDir("linux", "/tmp/custom-msf", "/run/user/1000/breezeflow/msf"); err != nil {
+		t.Fatalf("expected linux attach custom RuntimeDir allowed, got %v", err)
+	}
+
+	// DefaultRuntimeDirFor on windows must return <LOCALAPPDATA>\BreezeFlow\msf without creating directories.
+	gotWinDef := ams.DefaultRuntimeDirFor("windows", func(k string) string {
+		if k == "LOCALAPPDATA" {
+			return `Z:\AppData\Local`
+		}
+		return ""
+	}, 0)
+	if !sameWindowsPath(gotWinDef, defDir) {
+		t.Fatalf("DefaultRuntimeDirFor(windows) = %q, want %q", gotWinDef, defDir)
+	}
+
+	// On Windows host, defaultAttach against an external PID with custom RuntimeDir fails immediately
+	// without spawning the injector or waiting for SessionWaitTimeout.
+	if runtime.GOOS == "windows" {
+		customTmp := t.TempDir()
+		cfg := DefaultConfig()
+		cfg.Mode = ModeAttach
+		cfg.RuntimeDir = customTmp
+		cfg.InjectorPath = filepath.Join(customTmp, "nonexistent-injector.exe")
+		cfg.LibPath = filepath.Join(customTmp, "bf-msf-bridge-x64.dll")
+		cfg.SessionWaitTimeout = 10 * time.Second
+		d := New(cfg, nil)
+		handoff, herr := ams.BuildHandoffPayload(ams.HandoffBuildOptions{
+			PID:        54321,
+			RuntimeDir: customTmp,
+			Nonce:      "0123456789abcdef01234567",
+		})
+		if herr != nil {
+			t.Fatalf("BuildHandoffPayload: %v", herr)
+		}
+		defer handoff.Zero()
+
+		start := time.Now()
+		_, aerr := d.defaultAttach(context.Background(), cfg, 54321, handoff)
+		if !errors.Is(aerr, ErrWindowsAttachCustomRuntimeDir) {
+			t.Fatalf("defaultAttach expected ErrWindowsAttachCustomRuntimeDir, got %v", aerr)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("defaultAttach guard must fail fast, took %v", elapsed)
+		}
+	}
+}

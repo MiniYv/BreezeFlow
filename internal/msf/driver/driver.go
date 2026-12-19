@@ -37,10 +37,13 @@ const (
 	msgConnectDone
 	msgAuthDone
 	msgStateUpdate
+	msgSelfNickResolved
 	msgReconnectTimer
 	msgStableOnlineTimer
 	msgShutdown
 )
+
+const selfNickFetchTimeout = 5 * time.Second
 
 type loopMsg struct {
 	lcGen    uint64
@@ -56,6 +59,8 @@ type loopMsg struct {
 	conn      *connSession
 	authRes   *ams.AuthResult
 	meta      map[string]any
+	uin       int64
+	nick      string
 	err       error
 }
 
@@ -208,10 +213,11 @@ type Driver struct {
 	phaseCh         chan struct{}
 	running         bool
 
-	lcMu         sync.Mutex
-	lifecycleGen atomic.Uint64
-	activeGen    atomic.Uint64
-	pushMu       sync.Mutex
+	lcMu           sync.Mutex
+	lifecycleGen   atomic.Uint64
+	activeGen      atomic.Uint64
+	lastSpawnedPID atomic.Int64
+	pushMu         sync.Mutex
 	runCtx       context.Context
 	runCancel    context.CancelFunc
 	queue        *loopQueue
@@ -813,6 +819,7 @@ func (d *Driver) handleLoopMsg(msg loopMsg) {
 			return
 		}
 		d.spawnedSession = msg.spawn.Session
+		d.lastSpawnedPID.Store(int64(msg.spawn.PID))
 		d.applyEvent(fsm.Event{Type: fsm.EventSpawnedPID, PID: msg.spawn.PID})
 
 	case msgAttachDone:
@@ -891,6 +898,15 @@ func (d *Driver) handleLoopMsg(msg loopMsg) {
 	case msgStateUpdate:
 		d.applyStateUpdateMeta(msg.meta)
 
+	case msgSelfNickResolved:
+		if d.status.Phase != fsm.PhaseReady || d.status.UIN != msg.uin || d.SelfNick() != "" {
+			return
+		}
+		d.setSelfNick(msg.nick)
+		if nick := d.SelfNick(); nick != "" {
+			d.enqueueStateSink(true, msg.uin, nick)
+		}
+
 	case msgReconnectTimer:
 		if msg.timerGen != d.reconnectTimerGen || d.status.Phase != fsm.PhaseReconnecting {
 			return
@@ -945,7 +961,11 @@ func (d *Driver) applyStateUpdateMeta(meta map[string]any) {
 		if d.status.Phase == fsm.PhaseReady && uin > 0 && uin != d.status.UIN {
 			d.status.UIN = uin
 			d.publishStatus(d.status)
-			d.enqueueStateSink(true, uin, d.SelfNick())
+			nick := d.SelfNick()
+			d.enqueueStateSink(true, uin, nick)
+			if nick == "" {
+				d.scheduleSelfNickBackfill(d.lifecycleGen.Load(), d.activeConnGen, uin)
+			}
 		}
 		return
 	}
@@ -1247,11 +1267,49 @@ func (d *Driver) executeEffect(eff fsm.Effect) {
 
 	case fsm.EffectEmitOnline:
 		d.checkUINSwitch(eff.UIN)
-		d.enqueueStateSink(true, eff.UIN, d.SelfNick())
+		nick := d.SelfNick()
+		d.enqueueStateSink(true, eff.UIN, nick)
+		if eff.UIN > 0 && nick == "" {
+			d.scheduleSelfNickBackfill(lcGen, d.activeConnGen, eff.UIN)
+		}
 
 	case fsm.EffectEmitOffline:
 		d.enqueueStateSink(false, d.status.UIN, d.SelfNick())
 	}
+}
+
+func (d *Driver) scheduleSelfNickBackfill(lcGen, connGen uint64, uin int64) {
+	if uin <= 0 {
+		return
+	}
+	d.spawnEffect(lcGen, func(ctx context.Context) {
+		fetchCtx, cancel := context.WithTimeout(ctx, selfNickFetchTimeout)
+		defer cancel()
+		prof, err := d.UserProfile(fetchCtx, uin)
+		if err != nil || prof == nil {
+			return
+		}
+		if prof.UIN > 0 && prof.UIN != uin {
+			return
+		}
+		nick := strings.TrimSpace(prof.Nickname)
+		if nick == "" {
+			nick = strings.TrimSpace(prof.Remark)
+		}
+		if nick == "" {
+			return
+		}
+		if d.lifecycleGen.Load() != lcGen || d.activeGen.Load() != connGen {
+			return
+		}
+		d.queue.push(loopMsg{
+			lcGen:   lcGen,
+			connGen: connGen,
+			kind:    msgSelfNickResolved,
+			uin:     uin,
+			nick:    nick,
+		})
+	})
 }
 
 func (d *Driver) runConnectEffect(

@@ -33,8 +33,8 @@ func TestEmbeddedCompatManifestAndSchema(t *testing.T) {
 	if m.SchemaVersion != 1 {
 		t.Fatalf("expected schema_version=1, got %d", m.SchemaVersion)
 	}
-	if len(m.Entries) != 3 {
-		t.Fatalf("expected 3 entries in embedded compat/qq.json, got %d", len(m.Entries))
+	if len(m.Entries) != 4 {
+		t.Fatalf("expected 4 entries in embedded compat/qq.json, got %d", len(m.Entries))
 	}
 
 	type wantRow struct {
@@ -73,6 +73,16 @@ func TestEmbeddedCompatManifestAndSchema(t *testing.T) {
 			verRange: "=9.9.37-54395",
 			ver:      "9.9.37-54395",
 			sha:      "FED532AD58D2404DCEDF2858554E8FA52A5F4E65B271C008D2FACA4011D7D4A2",
+			rttiLeg:  ".?AVMSFService@nt@@",
+			rttiCore: ".?AVMSFCoreService@nt@@",
+			apiOff:   16,
+			uinOff:   520,
+		},
+		{
+			platform: PlatformWinX64,
+			verRange: "=9.9.38-55723",
+			ver:      "9.9.38-55723",
+			sha:      "58677B337612F16905B8467E0E810976A0E4E82CFB58EBABE40F9B5B93ABE30F",
 			rttiLeg:  ".?AVMSFService@nt@@",
 			rttiCore: ".?AVMSFCoreService@nt@@",
 			apiOff:   16,
@@ -424,5 +434,48 @@ func TestFormatQUA(t *testing.T) {
 		if got := FormatQUA(tc.plat, tc.ver); got != tc.want {
 			t.Errorf("FormatQUA(%s, %q) = %q, want %q", tc.plat, tc.ver, got, tc.want)
 		}
+	}
+}
+
+func TestExactCompatVersionAndUniqueSHA256Resolution(t *testing.T) {
+	t.Parallel()
+
+	if v, ok := ExactCompatVersion("=9.9.38-55723"); !ok || v != "9.9.38-55723" {
+		t.Fatalf("ExactCompatVersion(=9.9.38-55723) = (%q, %v)", v, ok)
+	}
+	if v, ok := ExactCompatVersion("9.9.37-54395"); !ok || v != "9.9.37-54395" {
+		t.Fatalf("ExactCompatVersion(9.9.37-54395) = (%q, %v)", v, ok)
+	}
+	for _, expr := range []string{">=9.9.17 <9.10.0", ">=9.9.37", "<=9.9.38-55723", ""} {
+		if v, ok := ExactCompatVersion(expr); ok || v != "" {
+			t.Fatalf("ExactCompatVersion(%q) unexpectedly succeeded: %q", expr, v)
+		}
+	}
+
+	m, err := LoadDefaultCompatManifest()
+	if err != nil {
+		t.Fatalf("LoadDefaultCompatManifest: %v", err)
+	}
+	if got := ResolveUniqueVersionBySHA256(m, PlatformWinX64, "fed532ad58d2404dcedf2858554e8fa52a5f4e65b271c008d2faca4011d7d4a2"); got != "9.9.37-54395" {
+		t.Fatalf("expected 9.9.37-54395, got %q", got)
+	}
+	if got := ResolveUniqueVersionBySHA256(m, PlatformWinX64, "58677B337612F16905B8467E0E810976A0E4E82CFB58EBABE40F9B5B93ABE30F"); got != "9.9.38-55723" {
+		t.Fatalf("expected 9.9.38-55723, got %q", got)
+	}
+	if got := ResolveUniqueVersionBySHA256(m, PlatformLinuxX64, "58677B337612F16905B8467E0E810976A0E4E82CFB58EBABE40F9B5B93ABE30F"); got != "" {
+		t.Fatalf("wrong platform must not resolve version, got %q", got)
+	}
+
+	// Duplicate SHA-256 across two entries must be rejected as ambiguous.
+	dupHash := strings.Repeat("D", 64)
+	dupManifest := &CompatManifest{
+		SchemaVersion: 1,
+		Entries: []CompatEntry{
+			{Platform: PlatformWinX64, QQVersionRange: "=9.9.37-54395", WrapperSHA256: []string{dupHash}},
+			{Platform: PlatformWinX64, QQVersionRange: "=9.9.38-55723", WrapperSHA256: []string{dupHash}},
+		},
+	}
+	if got := ResolveUniqueVersionBySHA256(dupManifest, PlatformWinX64, dupHash); got != "" {
+		t.Fatalf("ambiguous SHA-256 must return empty version, got %q", got)
 	}
 }

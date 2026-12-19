@@ -40,7 +40,12 @@ const (
 
 	maxVTableScanSlots = 64
 	maxThunkScanBytes  = 128
+
+	qqAppIDStreamChunkSize = 256 * 1024
+	qqAppIDStreamCarrySize = 32
 )
+
+var defaultAPIOffsetCandidates = []uint32{0x10, 0x08, 0x18, 0x20, 0x28, 0x30}
 
 var defaultDiagnosticAnchors = []string{
 	"107775_switch",
@@ -190,6 +195,114 @@ func ExtractQQAppID(data []byte) string {
 	return ""
 }
 
+// extractQQAppIDFromReader streams r in fixed-size chunks with boundary overlap so large
+// sibling binaries (e.g. 112+ MiB major.node) can be scanned read-only with O(1) memory
+// and exact equivalence to ExtractQQAppID.
+func extractQQAppIDFromReader(r io.Reader, maxBytes int64, chunkSize int) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	if chunkSize < 64 {
+		chunkSize = 64
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxProbeFileBytes
+	}
+	marker := []byte("QQAppId/")
+	buf := make([]byte, qqAppIDStreamCarrySize+chunkSize)
+	carry := 0
+	var totalRead int64
+
+	for {
+		rem := maxBytes - totalRead
+		if rem <= 0 {
+			if carry > 0 {
+				return ExtractQQAppID(buf[:carry]), nil
+			}
+			return "", nil
+		}
+		readCap := chunkSize
+		if int64(readCap) > rem {
+			readCap = int(rem)
+		}
+		n, err := r.Read(buf[carry : carry+readCap])
+		if n > 0 {
+			totalRead += int64(n)
+		}
+		eof := errors.Is(err, io.EOF) || totalRead >= maxBytes
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		win := buf[:carry+n]
+		if len(win) == 0 {
+			if eof {
+				return "", nil
+			}
+			continue
+		}
+
+		pos := 0
+		for pos < len(win) {
+			idx := bytes.Index(win[pos:], marker)
+			if idx < 0 {
+				break
+			}
+			start := pos + idx + len(marker)
+			end := start
+			for end < len(win) && win[end] >= '0' && win[end] <= '9' {
+				end++
+				if end-start > 12 {
+					break
+				}
+			}
+			if !eof && end == len(win) && end-start <= 12 {
+				break
+			}
+			digitLen := end - start
+			if digitLen >= 6 && digitLen <= 12 {
+				return string(win[start:end]), nil
+			}
+			pos = start
+		}
+
+		if eof {
+			return "", nil
+		}
+		if len(win) > qqAppIDStreamCarrySize {
+			copy(buf[:qqAppIDStreamCarrySize], win[len(win)-qqAppIDStreamCarrySize:])
+			carry = qqAppIDStreamCarrySize
+		} else {
+			carry = len(win)
+		}
+	}
+}
+
+// probeSiblingMajorQQAppID performs a read-only streaming scan of sibling major.node
+// when a Windows PE64 wrapper.node does not embed "QQAppId/".
+func probeSiblingMajorQQAppID(wrapperPath, format string) string {
+	if format != FormatPE64 || strings.TrimSpace(wrapperPath) == "" {
+		return ""
+	}
+	if strings.EqualFold(filepath.Base(wrapperPath), "major.node") {
+		return ""
+	}
+	majorPath := filepath.Join(filepath.Dir(wrapperPath), "major.node")
+	info, err := os.Stat(majorPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxProbeFileBytes {
+		return ""
+	}
+	f, err := os.Open(majorPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	appID, err := extractQQAppIDFromReader(f, MaxProbeFileBytes, qqAppIDStreamChunkSize)
+	if err != nil {
+		return ""
+	}
+	return appID
+}
+
 // InspectHeader performs a lightweight read-only header check to identify the binary format
 // ("pe64" or "elf64"), CPU architecture ("x64" or "arm64"), and target Platform.
 func InspectHeader(data []byte) (format, arch string, platform Platform, err error) {
@@ -238,6 +351,16 @@ func ProbeFile(path string, opts *ProbeOptions) (*ProbeResult, error) {
 		return nil, err
 	}
 	res.File = filepath.Base(path)
+	if res.QQAppID == "" {
+		res.QQAppID = probeSiblingMajorQQAppID(path, res.Format)
+	}
+	if res.QUA == "" && (opts == nil || strings.TrimSpace(opts.QQVersion) == "") {
+		if m, merr := LoadDefaultCompatManifest(); merr == nil {
+			if ver := ResolveUniqueVersionBySHA256(m, res.Platform, res.SHA256); ver != "" {
+				res.QUA = FormatQUA(res.Platform, ver)
+			}
+		}
+	}
 	return res, nil
 }
 
@@ -316,10 +439,15 @@ func DiagnoseBytes(data []byte, manifest *CompatManifest, opts *DiagnoseOptions)
 		AllowUnverified: allowUnverified,
 	})
 
+	effectiveVer := qqVer
+	if effectiveVer == "" {
+		effectiveVer = ResolveUniqueVersionBySHA256(manifest, platform, sha)
+	}
+
 	probeOpts := &ProbeOptions{
 		ExtraAnchors:     extraAnchors,
 		ExtraRTTISymbols: extraRTTI,
-		QQVersion:        qqVer,
+		QQVersion:        effectiveVer,
 	}
 	if decision.Entry != nil {
 		anchorsCopy := decision.Entry.Anchors
@@ -361,6 +489,9 @@ func DiagnoseFile(path string, manifest *CompatManifest, opts *DiagnoseOptions) 
 		return nil, err
 	}
 	rep.Probe.File = filepath.Base(path)
+	if rep.Probe.QQAppID == "" {
+		rep.Probe.QQAppID = probeSiblingMajorQQAppID(path, rep.Probe.Format)
+	}
 	return rep, nil
 }
 
@@ -730,11 +861,20 @@ func resolveDiscoveredSymbols(
 	if vt := findRTTIVTableByOffset(legacyEntries, 0, isELF); vt != 0 {
 		syms.LegacyPrimaryVTableRVA = vt
 	}
-	if plan.abiHints != nil && plan.abiHints.LegacyAPIOffsetHint != nil && *plan.abiHints.LegacyAPIOffsetHint > 0 {
+	explicitLegacyHint := plan.abiHints != nil && plan.abiHints.LegacyAPIOffsetHint != nil && *plan.abiHints.LegacyAPIOffsetHint > 0
+	if explicitLegacyHint {
 		want := uint32(*plan.abiHints.LegacyAPIOffsetHint)
 		if vt := findRTTIVTableByOffset(legacyEntries, want, isELF); vt != 0 {
 			syms.LegacyAPIVTableRVA = vt
 			syms.LegacyAPIOffset = want
+		}
+	} else {
+		for _, cand := range defaultAPIOffsetCandidates {
+			if vt := findRTTIVTableByOffset(legacyEntries, cand, isELF); vt != 0 {
+				syms.LegacyAPIVTableRVA = vt
+				syms.LegacyAPIOffset = cand
+				break
+			}
 		}
 	}
 
@@ -749,7 +889,7 @@ func resolveDiscoveredSymbols(
 			syms.CoreAPIOffset = want
 		}
 	} else {
-		for _, cand := range []uint32{0x10, 0x08, 0x18, 0x20, 0x28, 0x30} {
+		for _, cand := range defaultAPIOffsetCandidates {
 			if vt := findRTTIVTableByOffset(coreEntries, cand, isELF); vt != 0 {
 				syms.CoreAPIVTableRVA = vt
 				syms.CoreAPIOffset = cand
@@ -793,20 +933,58 @@ func resolveDiscoveredSymbols(
 		}
 	}
 
-	if syms.LegacySendFuncRVA != 0 {
-		lvt := syms.LegacyPrimaryVTableRVA
-		if syms.LegacyAPIVTableRVA != 0 {
-			lvt = syms.LegacyAPIVTableRVA
+	matchLegacyVTable := func(vtableRVA uint64) (int, uint64) {
+		if vtableRVA == 0 || syms.LegacySendFuncRVA == 0 {
+			return -1, 0
 		}
-		if lvt != 0 {
-			if slot := findSlot(lvt, syms.LegacySendFuncRVA); slot >= 0 {
-				syms.LegacySendVTableSlot = slot
-			} else if syms.CoreSendVTableSlot >= 0 && readVTableEntry != nil && fnCallsDirect != nil {
-				if vfn, ok := readVTableEntry(lvt, syms.CoreSendVTableSlot); ok && fnCallsDirect(vfn, syms.LegacySendFuncRVA) {
-					syms.LegacySendFuncRVA = vfn
-					syms.LegacySendVTableSlot = syms.CoreSendVTableSlot
+		if slot := findSlot(vtableRVA, syms.LegacySendFuncRVA); slot >= 0 {
+			return slot, syms.LegacySendFuncRVA
+		}
+		if syms.CoreSendVTableSlot >= 0 && readVTableEntry != nil && fnCallsDirect != nil {
+			if vfn, ok := readVTableEntry(vtableRVA, syms.CoreSendVTableSlot); ok && fnCallsDirect(vfn, syms.LegacySendFuncRVA) {
+				return syms.CoreSendVTableSlot, vfn
+			}
+		}
+		return -1, 0
+	}
+
+	if syms.LegacySendFuncRVA != 0 {
+		matchedSlot := -1
+		var resolvedFn uint64
+		if explicitLegacyHint {
+			matchedSlot, resolvedFn = matchLegacyVTable(syms.LegacyAPIVTableRVA)
+		} else {
+			if syms.LegacyAPIVTableRVA != 0 {
+				matchedSlot, resolvedFn = matchLegacyVTable(syms.LegacyAPIVTableRVA)
+			}
+			if matchedSlot < 0 {
+				for _, cand := range defaultAPIOffsetCandidates {
+					if cand == syms.LegacyAPIOffset && syms.LegacyAPIVTableRVA != 0 {
+						continue
+					}
+					if vt := findRTTIVTableByOffset(legacyEntries, cand, isELF); vt != 0 {
+						if slot, fn := matchLegacyVTable(vt); slot >= 0 {
+							matchedSlot = slot
+							resolvedFn = fn
+							syms.LegacyAPIVTableRVA = vt
+							syms.LegacyAPIOffset = cand
+							break
+						}
+					}
 				}
 			}
+			if matchedSlot < 0 && syms.LegacyPrimaryVTableRVA != 0 {
+				if slot, fn := matchLegacyVTable(syms.LegacyPrimaryVTableRVA); slot >= 0 {
+					matchedSlot = slot
+					resolvedFn = fn
+					syms.LegacyAPIVTableRVA = syms.LegacyPrimaryVTableRVA
+					syms.LegacyAPIOffset = 0
+				}
+			}
+		}
+		if matchedSlot >= 0 {
+			syms.LegacySendFuncRVA = resolvedFn
+			syms.LegacySendVTableSlot = matchedSlot
 		}
 	}
 

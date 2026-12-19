@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -36,6 +37,11 @@ const (
 	// ModeSpawn reuses an existing session if found, otherwise always spawns a new QQ process.
 	ModeSpawn LaunchMode = "spawn"
 )
+
+// ErrWindowsAttachCustomRuntimeDir is returned when Windows hot-attach targets an
+// external running QQ process with an explicit custom RuntimeDir that differs from
+// the default runtime directory read by the injected native bridge DLL.
+var ErrWindowsAttachCustomRuntimeDir = errors.New("msf/driver: windows attach does not support custom RuntimeDir")
 
 // Config configures the native MSF direct-connect driver.
 type Config struct {
@@ -357,6 +363,11 @@ func defaultPreflight(_ context.Context, cfg Config) (*PreflightResult, error) {
 		})
 		if !decision.Allowed {
 			return nil, fmt.Errorf("preflight compat rejected (%s): %s", decision.Reason, decision.Diagnostic)
+		}
+		if probe != nil && probe.QUA == "" && strings.TrimSpace(cfg.QQVersion) == "" {
+			if ver := abi.ResolveUniqueVersionBySHA256(manifest, plat, wrapperSHA); ver != "" {
+				probe.QUA = abi.FormatQUA(plat, ver)
+			}
 		}
 		return &PreflightResult{
 			Platform: plat,
@@ -719,9 +730,51 @@ func (d *Driver) defaultSpawn(ctx context.Context, cfg Config, handoff *ams.Hand
 	return res, nil
 }
 
+func normalizeWindowsPathForCompare(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, `\`, "/")
+	s = path.Clean(s)
+	if len(s) > 1 && !(len(s) == 3 && s[1] == ':' && s[2] == '/') {
+		s = strings.TrimRight(s, "/")
+	}
+	return s
+}
+
+func sameWindowsPath(a, b string) bool {
+	na := normalizeWindowsPathForCompare(a)
+	nb := normalizeWindowsPathForCompare(b)
+	return na != "" && nb != "" && strings.EqualFold(na, nb)
+}
+
+func validateWindowsAttachRuntimeDir(goos, explicitRuntimeDir, defaultRuntimeDir string) error {
+	if goos != "windows" {
+		return nil
+	}
+	explicit := strings.TrimSpace(explicitRuntimeDir)
+	if explicit == "" {
+		return nil
+	}
+	def := strings.TrimSpace(defaultRuntimeDir)
+	if def != "" && sameWindowsPath(explicit, def) {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: custom=%q default=%q; on Windows the injected bridge DLL in an already-running external QQ process reads %%LOCALAPPDATA%%\\BreezeFlow\\msf (or the target process's own BF_MSF_RUNTIME_DIR), so writing handoff to a different directory will time out; leave RuntimeDir empty (use default %q) or use mode=\"spawn\" so BreezeFlow propagates BF_MSF_RUNTIME_DIR",
+		ErrWindowsAttachCustomRuntimeDir, explicit, def, def,
+	)
+}
+
 func (d *Driver) defaultAttach(ctx context.Context, cfg Config, pid int, handoff *ams.HandoffPayload) (*HandoffResult, error) {
 	if strings.TrimSpace(cfg.InjectorPath) == "" {
 		return nil, errors.New("msf/driver: attach requires InjectorPath or custom HostHooks.Attach")
+	}
+	if pid > 0 && int64(pid) != d.lastSpawnedPID.Load() {
+		if err := validateWindowsAttachRuntimeDir(runtime.GOOS, cfg.RuntimeDir, ams.DefaultRuntimeDir()); err != nil {
+			return nil, err
+		}
 	}
 	runtimeDir, err := resolveHandoffRuntimeDir(cfg, handoff)
 	if err != nil {

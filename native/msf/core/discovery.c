@@ -243,7 +243,7 @@ static bool fn_calls_target_direct(const BfMsfPlatform *plat, uintptr_t fn, uint
         hde64s hs;
         unsigned int len = hde64_disasm(code + off, &hs);
         if (len == 0u || (hs.flags & F_ERROR) != 0u || off + len > avail) break;
-        if (hs.opcode == 0xE8u) {
+        if (hs.opcode == 0xE8u || hs.opcode == 0xE9u) {
             uintptr_t dst = (uintptr_t)((int64_t)(fn + off + len) + (int32_t)hs.imm.imm32);
             if (dst == target) return true;
         }
@@ -253,7 +253,7 @@ static bool fn_calls_target_direct(const BfMsfPlatform *plat, uintptr_t fn, uint
     for (size_t off = 0u; off + 4u <= avail; off += 4u) {
         uint32_t insn = rd_le32(code + off);
         if (insn == 0xD65F03C0u) break;
-        if ((insn & 0xFC000000u) == 0x94000000u) {
+        if ((insn & 0xFC000000u) == 0x94000000u || (insn & 0xFC000000u) == 0x14000000u) {
             int32_t imm26 = (int32_t)((insn & 0x03FFFFFFu) << 6) >> 6;
             uintptr_t dst = (uintptr_t)((int64_t)(fn + off) + ((int64_t)imm26 << 2));
             if (dst == target) return true;
@@ -261,6 +261,28 @@ static bool fn_calls_target_direct(const BfMsfPlatform *plat, uintptr_t fn, uint
     }
 #endif
     return false;
+}
+
+static int32_t match_legacy_vtable_slot(const BfMsfPlatform *plat, uintptr_t vt,
+                                        uintptr_t legacy_send_fn, int32_t core_send_vt_slot,
+                                        uintptr_t *out_resolved_fn) {
+    if (!plat || !plat->read_safe || vt == 0u || legacy_send_fn == 0u) return -1;
+    int32_t lslot = find_vtable_slot(plat, vt, legacy_send_fn);
+    if (lslot >= 0) {
+        if (out_resolved_fn) *out_resolved_fn = legacy_send_fn;
+        return lslot;
+    }
+    if (core_send_vt_slot >= 0) {
+        uintptr_t vfn = 0u;
+        uintptr_t soff = (uintptr_t)core_send_vt_slot * sizeof(uintptr_t);
+        if (vt <= UINTPTR_MAX - soff - sizeof(uintptr_t) &&
+            plat->read_safe(plat->ctx, vt + soff, &vfn, sizeof(vfn)) &&
+            fn_calls_target_direct(plat, vfn, legacy_send_fn)) {
+            if (out_resolved_fn) *out_resolved_fn = vfn;
+            return core_send_vt_slot;
+        }
+    }
+    return -1;
 }
 
 int bf_discovery_probe_all(const BfMsfPlatform *plat, const BfBinaryInspectOps *inspect,
@@ -272,12 +294,20 @@ int bf_discovery_probe_all(const BfMsfPlatform *plat, const BfBinaryInspectOps *
     out->legacy_send_vt_slot = -1;
     out->core_send_vt_slot = -1;
 
+    static const uint32_t api_offset_cands[6] = { 0x10u, 0x08u, 0x18u, 0x20u, 0x28u, 0x30u };
     if (inspect && inspect->find_vtable) {
         if (cfg->rtti_legacy[0] && inspect->find_vtable(wrapper, cfg->rtti_legacy, 0u, &out->legacy_primary_vt) == 0) {
             out->has_legacy = true;
             if (cfg->legacy_api_offset_hint > 0u) {
                 if (inspect->find_vtable(wrapper, cfg->rtti_legacy, cfg->legacy_api_offset_hint, &out->legacy_api_vt) == 0) {
                     out->legacy_api_offset = cfg->legacy_api_offset_hint;
+                }
+            } else {
+                for (size_t i = 0; i < 6u; i++) {
+                    if (inspect->find_vtable(wrapper, cfg->rtti_legacy, api_offset_cands[i], &out->legacy_api_vt) == 0) {
+                        out->legacy_api_offset = api_offset_cands[i];
+                        break;
+                    }
                 }
             }
         }
@@ -288,10 +318,9 @@ int bf_discovery_probe_all(const BfMsfPlatform *plat, const BfBinaryInspectOps *
                     out->core_api_offset = cfg->api_offset_hint;
                 }
             } else {
-                static const uint32_t cands[6] = { 0x10u, 0x08u, 0x18u, 0x20u, 0x28u, 0x30u };
                 for (size_t i = 0; i < 6u; i++) {
-                    if (inspect->find_vtable(wrapper, cfg->rtti_core, cands[i], &out->core_api_vt) == 0) {
-                        out->core_api_offset = cands[i];
+                    if (inspect->find_vtable(wrapper, cfg->rtti_core, api_offset_cands[i], &out->core_api_vt) == 0) {
+                        out->core_api_offset = api_offset_cands[i];
                         break;
                     }
                 }
@@ -319,28 +348,46 @@ int bf_discovery_probe_all(const BfMsfPlatform *plat, const BfBinaryInspectOps *
     }
 
     if (plat && plat->read_safe && out->legacy_send_fn != 0u) {
-        uintptr_t lvt = (cfg->legacy_api_offset_hint > 0u) ? out->legacy_api_vt : out->legacy_primary_vt;
         bool require_vt = (cfg->legacy_api_offset_hint > 0u) || (cfg->legacy_send_abi == BF_SEND_ABI_LEGACY_V2_FU2);
-        if (lvt == 0u) {
-            if (require_vt) out->legacy_send_fn = 0u;
-        } else {
-            int32_t lslot = find_vtable_slot(plat, lvt, out->legacy_send_fn);
-            if (lslot >= 0) {
-                out->legacy_send_vt_slot = lslot;
-            } else if (out->core_send_vt_slot >= 0) {
-                uintptr_t vfn = 0u;
-                uintptr_t soff = (uintptr_t)out->core_send_vt_slot * sizeof(uintptr_t);
-                if (lvt <= UINTPTR_MAX - soff - sizeof(uintptr_t) &&
-                    plat->read_safe(plat->ctx, lvt + soff, &vfn, sizeof(vfn)) &&
-                    fn_calls_target_direct(plat, vfn, out->legacy_send_fn)) {
-                    out->legacy_send_fn = vfn;
-                    out->legacy_send_vt_slot = out->core_send_vt_slot;
-                } else if (require_vt) {
-                    out->legacy_send_fn = 0u;
-                }
-            } else if (require_vt) {
-                out->legacy_send_fn = 0u;
+        int32_t matched_slot = -1;
+        uintptr_t resolved_fn = 0u;
+        if (cfg->legacy_api_offset_hint > 0u) {
+            if (out->legacy_api_vt != 0u) {
+                matched_slot = match_legacy_vtable_slot(plat, out->legacy_api_vt, out->legacy_send_fn, out->core_send_vt_slot, &resolved_fn);
             }
+        } else {
+            if (out->legacy_api_vt != 0u) {
+                matched_slot = match_legacy_vtable_slot(plat, out->legacy_api_vt, out->legacy_send_fn, out->core_send_vt_slot, &resolved_fn);
+            }
+            if (matched_slot < 0 && inspect && inspect->find_vtable && cfg->rtti_legacy[0]) {
+                for (size_t i = 0; i < 6u; i++) {
+                    if (api_offset_cands[i] == out->legacy_api_offset && out->legacy_api_vt != 0u) continue;
+                    uintptr_t cand_vt = 0u;
+                    if (inspect->find_vtable(wrapper, cfg->rtti_legacy, api_offset_cands[i], &cand_vt) == 0 && cand_vt != 0u) {
+                        int32_t s = match_legacy_vtable_slot(plat, cand_vt, out->legacy_send_fn, out->core_send_vt_slot, &resolved_fn);
+                        if (s >= 0) {
+                            matched_slot = s;
+                            out->legacy_api_vt = cand_vt;
+                            out->legacy_api_offset = api_offset_cands[i];
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched_slot < 0 && out->legacy_primary_vt != 0u) {
+                int32_t s = match_legacy_vtable_slot(plat, out->legacy_primary_vt, out->legacy_send_fn, out->core_send_vt_slot, &resolved_fn);
+                if (s >= 0) {
+                    matched_slot = s;
+                    out->legacy_api_vt = out->legacy_primary_vt;
+                    out->legacy_api_offset = 0u;
+                }
+            }
+        }
+        if (matched_slot >= 0) {
+            out->legacy_send_fn = resolved_fn;
+            out->legacy_send_vt_slot = matched_slot;
+        } else if (require_vt) {
+            out->legacy_send_fn = 0u;
         }
     }
 

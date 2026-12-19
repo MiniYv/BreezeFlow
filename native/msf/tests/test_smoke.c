@@ -229,10 +229,169 @@ static void test_mpsc_json_isa_and_stl(void) {
     ASSERT_TRUE(bf_strlen(rdir) + 35u + 5u <= 107u);
 }
 
+#if defined(_M_X64) || defined(__x86_64__)
+typedef struct FakeDiscInspectCtx {
+    uintptr_t core_pri_vt;
+    uintptr_t core_api_vt;
+    uintptr_t legacy_pri_vt;
+    uintptr_t legacy_vt_10;
+    uintptr_t legacy_vt_18;
+    uintptr_t core_send_fn;
+    uintptr_t legacy_send_fn;
+} FakeDiscInspectCtx;
+
+static FakeDiscInspectCtx g_fake_disc;
+
+static int fake_find_vtable(const BfModuleRange *mod, const char *rtti_name,
+                            uint32_t want_api_offset, uintptr_t *out_vt) {
+    (void)mod;
+    if (!rtti_name || !out_vt) return -1;
+    if (bf_strlen(rtti_name) == 23u && bf_memcmp(rtti_name, ".?AVMSFCoreService@nt@@", 23u) == 0) {
+        if (want_api_offset == 0u && g_fake_disc.core_pri_vt) { *out_vt = g_fake_disc.core_pri_vt; return 0; }
+        if (want_api_offset == 0x10u && g_fake_disc.core_api_vt) { *out_vt = g_fake_disc.core_api_vt; return 0; }
+        return -1;
+    }
+    if (bf_strlen(rtti_name) == 19u && bf_memcmp(rtti_name, ".?AVMSFService@nt@@", 19u) == 0) {
+        if (want_api_offset == 0u && g_fake_disc.legacy_pri_vt) { *out_vt = g_fake_disc.legacy_pri_vt; return 0; }
+        if (want_api_offset == 0x10u && g_fake_disc.legacy_vt_10) { *out_vt = g_fake_disc.legacy_vt_10; return 0; }
+        if (want_api_offset == 0x18u && g_fake_disc.legacy_vt_18) { *out_vt = g_fake_disc.legacy_vt_18; return 0; }
+        return -1;
+    }
+    return -1;
+}
+
+static int fake_find_func_start(const BfModuleRange *mod, BfModuleTag tag, uintptr_t va, uintptr_t *out_start) {
+    (void)mod; (void)tag;
+    if (!out_start) return -1;
+    if (va >= g_fake_disc.core_send_fn && va < g_fake_disc.core_send_fn + 0x40u) {
+        *out_start = g_fake_disc.core_send_fn;
+        return 0;
+    }
+    if (va >= g_fake_disc.legacy_send_fn && va < g_fake_disc.legacy_send_fn + 0x40u) {
+        *out_start = g_fake_disc.legacy_send_fn;
+        return 0;
+    }
+    return -1;
+}
+
+static void emit_x64_lea_rip(uint8_t *dst, uintptr_t insn_va, uintptr_t target_va) {
+    int32_t disp = (int32_t)((int64_t)target_va - (int64_t)(insn_va + 7u));
+    dst[0] = 0x48u; dst[1] = 0x8Du; dst[2] = 0x05u;
+    dst[3] = (uint8_t)(disp & 0xFF);
+    dst[4] = (uint8_t)((disp >> 8) & 0xFF);
+    dst[5] = (uint8_t)((disp >> 16) & 0xFF);
+    dst[6] = (uint8_t)((disp >> 24) & 0xFF);
+}
+
+static void emit_x64_call_rel32(uint8_t *dst, uintptr_t insn_va, uintptr_t target_va) {
+    int32_t disp = (int32_t)((int64_t)target_va - (int64_t)(insn_va + 5u));
+    dst[0] = 0xE8u;
+    dst[1] = (uint8_t)(disp & 0xFF);
+    dst[2] = (uint8_t)((disp >> 8) & 0xFF);
+    dst[3] = (uint8_t)((disp >> 16) & 0xFF);
+    dst[4] = (uint8_t)((disp >> 24) & 0xFF);
+    dst[5] = 0xC3u;
+}
+
+static void test_discovery_legacy_secondary_vtable_fallback(void) {
+    /* Synthetic in-memory wrapper.node image: [0x000..0x200) .text, [0x200..0x400) .rdata */
+    static uint8_t img[0x600];
+    bf_memzero(img, sizeof(img));
+    uintptr_t base = (uintptr_t)img;
+
+    const char *core_log = "SendSSORequest cmd={} req_size={}";
+    const char *leg_log = "msf.SendSSORequest";
+    bf_memcpy(img + 0x210u, core_log, bf_strlen(core_log) + 1u);
+    bf_memcpy(img + 0x260u, leg_log, bf_strlen(leg_log) + 1u);
+
+    uintptr_t core_send_va = base + 0x20u;
+    uintptr_t leg_send_va = base + 0x80u;
+    uintptr_t leg_thunk_va = base + 0xE0u;
+    emit_x64_lea_rip(img + 0x28u, base + 0x28u, base + 0x210u);
+    img[0x2Fu] = 0xC3u;
+    emit_x64_lea_rip(img + 0x88u, base + 0x88u, base + 0x260u);
+    img[0x8Fu] = 0xC3u;
+    emit_x64_call_rel32(img + 0xE0u, leg_thunk_va, leg_send_va);
+
+    uintptr_t core_pri_vt[8]; bf_memzero(core_pri_vt, sizeof(core_pri_vt));
+    uintptr_t core_api_vt[8]; bf_memzero(core_api_vt, sizeof(core_api_vt));
+    uintptr_t leg_pri_vt[8];  bf_memzero(leg_pri_vt, sizeof(leg_pri_vt));
+    uintptr_t leg_vt_10[8];   bf_memzero(leg_vt_10, sizeof(leg_vt_10));
+    uintptr_t leg_vt_18[8];   bf_memzero(leg_vt_18, sizeof(leg_vt_18));
+    core_api_vt[3] = core_send_va;
+
+    BfModuleRange wrapper; bf_memzero(&wrapper, sizeof(wrapper));
+    wrapper.tag = BF_MOD_WRAPPER_NODE;
+    wrapper.base = base;
+    wrapper.image_size = sizeof(img);
+    wrapper.text.start = base;
+    wrapper.text.size = 0x200u;
+    wrapper.rdata.start = base + 0x200u;
+    wrapper.rdata.size = 0x200u;
+    wrapper.data.start = base + 0x400u;
+    wrapper.data.size = 0x200u;
+
+    BfMsfPlatform plat; bf_memzero(&plat, sizeof(plat));
+    plat.read_safe = test_read_safe_direct;
+
+    BfBinaryInspectOps inspect; bf_memzero(&inspect, sizeof(inspect));
+    inspect.find_vtable = fake_find_vtable;
+    inspect.find_func_start = fake_find_func_start;
+
+    BfAdapterCompatCfg cfg;
+    bf_adapter_cfg_init_default(&cfg);
+    bf_memcpy(cfg.rtti_core, ".?AVMSFCoreService@nt@@", 24u);
+    bf_memcpy(cfg.rtti_legacy, ".?AVMSFService@nt@@", 20u);
+    bf_memcpy(cfg.core_send_log, core_log, bf_strlen(core_log) + 1u);
+    bf_memcpy(cfg.legacy_send_log, leg_log, bf_strlen(leg_log) + 1u);
+    cfg.legacy_api_offset_hint = 0u; /* explicitly unconfigured */
+
+    /* Case 1: secondary vtable at +0x10 with slot 3 thunk -> CALL legacy_send_va */
+    bf_memzero(&g_fake_disc, sizeof(g_fake_disc));
+    g_fake_disc.core_pri_vt = (uintptr_t)core_pri_vt;
+    g_fake_disc.core_api_vt = (uintptr_t)core_api_vt;
+    g_fake_disc.legacy_pri_vt = (uintptr_t)leg_pri_vt;
+    g_fake_disc.legacy_vt_10 = (uintptr_t)leg_vt_10;
+    g_fake_disc.core_send_fn = core_send_va;
+    g_fake_disc.legacy_send_fn = leg_send_va;
+    leg_vt_10[3] = leg_thunk_va;
+
+    BfDiscoveredSymbols syms;
+    ASSERT_EQ(bf_discovery_probe_all(&plat, &inspect, &wrapper, &cfg, &syms), BF_OK);
+    ASSERT_EQ(syms.core_send_vt_slot, 3);
+    ASSERT_EQ(syms.legacy_api_offset, 0x10);
+    ASSERT_TRUE(syms.legacy_api_vt == (uintptr_t)leg_vt_10);
+    ASSERT_EQ(syms.legacy_send_vt_slot, 3);
+    ASSERT_TRUE(syms.legacy_send_fn == leg_thunk_va);
+
+    /* Case 2: decoy secondary at +0x10, real API vtable at +0x18 */
+    leg_vt_10[3] = 0u;
+    leg_vt_18[3] = leg_thunk_va;
+    g_fake_disc.legacy_vt_18 = (uintptr_t)leg_vt_18;
+    ASSERT_EQ(bf_discovery_probe_all(&plat, &inspect, &wrapper, &cfg, &syms), BF_OK);
+    ASSERT_EQ(syms.legacy_api_offset, 0x18);
+    ASSERT_TRUE(syms.legacy_api_vt == (uintptr_t)leg_vt_18);
+    ASSERT_EQ(syms.legacy_send_vt_slot, 3);
+    ASSERT_TRUE(syms.legacy_send_fn == leg_thunk_va);
+
+    /* Case 3: secondary vtables have no send, fallback to primary vtable (offset=0) slot 4 */
+    leg_vt_18[3] = 0u;
+    leg_pri_vt[4] = leg_send_va;
+    ASSERT_EQ(bf_discovery_probe_all(&plat, &inspect, &wrapper, &cfg, &syms), BF_OK);
+    ASSERT_EQ(syms.legacy_api_offset, 0);
+    ASSERT_TRUE(syms.legacy_api_vt == (uintptr_t)leg_pri_vt);
+    ASSERT_EQ(syms.legacy_send_vt_slot, 4);
+    ASSERT_TRUE(syms.legacy_send_fn == leg_send_va);
+}
+#endif
+
 static void run_tests(void) {
     test_sha256_and_hmac();
     test_ams1_frame_and_ipc();
     test_mpsc_json_isa_and_stl();
+#if defined(_M_X64) || defined(__x86_64__)
+    test_discovery_legacy_secondary_vtable_fallback();
+#endif
 }
 
 BF_TEST_MAIN(run_tests)

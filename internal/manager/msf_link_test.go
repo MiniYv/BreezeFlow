@@ -907,3 +907,190 @@ func TestMSFPersistAndBindAccount(t *testing.T) {
 		t.Fatalf("BindAccount must not touch tcp uin: %+v", tcpIdent)
 	}
 }
+
+func TestMSFInboundMessageIDConsistencyWithOneBotActions(t *testing.T) {
+	const (
+		pid uint32 = 45450
+		uin uint64 = 10001
+	)
+	bridge := newFakeMSFBridge(t, pid, uin, true)
+	registerStandardMSFHandlers(bridge)
+
+	var (
+		mu             sync.Mutex
+		recalledSeqs   []uint32
+		outboundReplies []uint64
+	)
+	bridge.onSSO(codec.CmdGroupRecallMsg, func(f ams.Frame) ([]byte, error) {
+		m, err := pb.Decode(f.Body)
+		if err != nil {
+			return nil, err
+		}
+		if info, _ := m.Message(3); info != nil {
+			if seq, _ := info.Uint32(1); seq > 0 {
+				mu.Lock()
+				recalledSeqs = append(recalledSeqs, seq)
+				mu.Unlock()
+			}
+		}
+		return pb.NewWriter().Varint(1, 0).Bytes(), nil
+	})
+	var nextSeq atomic.Int64
+	nextSeq.Store(600)
+	bridge.onSSO(codec.CmdPbSendMsg, func(f ams.Frame) ([]byte, error) {
+		m, err := pb.Decode(f.Body)
+		if err == nil {
+			if mb, _ := m.Message(3); mb != nil {
+				if rt, _ := mb.Message(1); rt != nil {
+					for _, rawEl := range rt.RepeatedBytes(2) {
+						if el, derr := pb.Decode(rawEl); derr == nil {
+							if src, _ := el.Message(45); src != nil {
+								if seqs, _ := src.RepeatedUint64(1); len(seqs) > 0 {
+									mu.Lock()
+									outboundReplies = append(outboundReplies, seqs[0])
+									mu.Unlock()
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		seq := nextSeq.Add(1)
+		return pb.NewWriter().Varint(1, 0).Varint(3, 1700000600).Varint(11, uint64(seq)).Bytes(), nil
+	})
+
+	root := testRoot(t)
+	m, ctx := newManager(t)
+	wsPort := freePort(t)
+	cfg := Config{
+		ID:      "msf-msgid",
+		Enabled: true,
+		Source: SourceConfig{
+			Kind:       "msf",
+			AutoInject: true,
+			MSF: &MSFSourceConfig{
+				RuntimeDir:      bridge.rtDir,
+				AllowUnverified: true,
+				Hooks:           bridge.hooks(),
+			},
+		},
+		HTTP:          HTTPConfig{Enabled: true, Host: "127.0.0.1", Port: freePort(t), Path: "/", MaxBody: 1 << 20},
+		WS:            WSConfig{Enabled: true, Host: "127.0.0.1", Port: wsPort, Path: "/", Role: "Universal"},
+		MessageFormat: "array",
+		StorePath:     filepath.Join(root, "msf-msgid.db"),
+		DataDir:       root,
+		AppVersion:    "test",
+	}
+	if errs := m.Load(ctx, []Config{cfg}); len(errs) > 0 {
+		t.Fatalf("Load: %v", errs)
+	}
+	waitFor(t, "msf-msgid online", func() bool {
+		views := m.Instances()
+		return len(views) == 1 && views[0].Online && views[0].Good
+	})
+
+	wsConn := dialWS(t, wsPort)
+	defer wsConn.Close()
+	_ = readJSON(t, wsConn) // lifecycle connect
+
+	// 1. Push inbound group message A (seq=77).
+	textA := pb.NewWriter().Message(1, func(tw *pb.Writer) { tw.String(1, "inbound-origin-A") }).Bytes()
+	msgA := msfTestBuildGroupMsg(88001, 10002, "u_alice_msf", "AliceMSF", 77, 1700000777, 7701, [][]byte{textA})
+	if err := bridge.srv.SendRecv(ams.Frame{
+		Op:   ams.OpRecvPacket,
+		Cmd:  codec.CmdPushMsg,
+		Body: pb.NewWriter().BytesField(1, msgA).Bytes(),
+	}); err != nil {
+		t.Fatalf("push msgA: %v", err)
+	}
+	evA := readMessageEvent(t, wsConn)
+	inID := int32(evA["message_id"].(float64))
+	if inID == 0 {
+		t.Fatalf("expected non-zero inbound message_id, got %+v", evA)
+	}
+
+	// 2. get_msg using inbound event's message_id must return original message A body.
+	gotA := runActionOK(t, m, "msf-msgid", "get_msg", map[string]any{"message_id": inID})
+	if gotA["data"].(map[string]any)["raw_message"] != "inbound-origin-A" {
+		t.Fatalf("get_msg(%d) mismatch: %+v", inID, gotA)
+	}
+
+	// 3. Bot replies to inbound message A using inbound event's message_id -> PbSendMsg must carry SrcMsg seq=77.
+	sendReplyResp := runActionOK(t, m, "msf-msgid", "send_group_msg", map[string]any{
+		"group_id": 88001,
+		"message": []any{
+			map[string]any{"type": "reply", "data": map[string]any{"id": fmt.Sprintf("%d", inID)}},
+			map[string]any{"type": "text", "data": map[string]any{"text": "bot-reply-to-A"}},
+		},
+	})
+	sentID := int32(sendReplyResp["data"].(map[string]any)["message_id"].(float64))
+	if sentID <= 0 {
+		t.Fatalf("expected positive sent message_id, got %d", sentID)
+	}
+	mu.Lock()
+	gotReplySeqs := append([]uint64(nil), outboundReplies...)
+	mu.Unlock()
+	if len(gotReplySeqs) != 1 || gotReplySeqs[0] != 77 {
+		t.Fatalf("expected outbound PbSendMsg SrcMsg seq=77, got %v", gotReplySeqs)
+	}
+
+	// 4. Inbound message B (seq=78) quoting inbound message A (ReplySeq=77):
+	//    reply segment id in OneBot event MUST equal inID (ev.MessageID()), NOT MessageStore sequential ID 1.
+	srcElemA := pb.NewWriter().Message(45, func(sm *pb.Writer) {
+		sm.Varint(1, 77).Varint(2, 10002).Varint(3, 1700000777)
+	}).Bytes()
+	textB := pb.NewWriter().Message(1, func(tw *pb.Writer) { tw.String(1, "user-reply-to-A") }).Bytes()
+	msgB := msfTestBuildGroupMsg(88001, 10003, "u_bob_msf", "BobMSF", 78, 1700000778, 7702, [][]byte{srcElemA, textB})
+	if err := bridge.srv.SendRecv(ams.Frame{
+		Op:   ams.OpRecvPacket,
+		Cmd:  codec.CmdPushMsg,
+		Body: pb.NewWriter().BytesField(1, msgB).Bytes(),
+	}); err != nil {
+		t.Fatalf("push msgB: %v", err)
+	}
+	evB := readMessageEvent(t, wsConn)
+	segsB := evB["message"].([]any)
+	replySegB := segsB[0].(map[string]any)
+	if replySegB["type"] != "reply" {
+		t.Fatalf("expected first segment of msgB to be reply, got %+v", segsB)
+	}
+	replyIDB := replySegB["data"].(map[string]any)["id"].(string)
+	if replyIDB != fmt.Sprintf("%d", inID) {
+		t.Fatalf("inbound reply segment id=%q, want %d (OneBot ev.MessageID of msgA)", replyIDB, inID)
+	}
+
+	// 5. Inbound message C (seq=79) quoting Bot's sent message (seq=601):
+	//    reply segment id MUST match sentID so get_msg(replyIDC) hits the sent message record.
+	srcElemBot := pb.NewWriter().Message(45, func(sm *pb.Writer) {
+		sm.Varint(1, 601).Varint(2, uin).Varint(3, 1700000600)
+	}).Bytes()
+	textC := pb.NewWriter().Message(1, func(tw *pb.Writer) { tw.String(1, "user-reply-to-bot") }).Bytes()
+	msgC := msfTestBuildGroupMsg(88001, 10002, "u_alice_msf", "AliceMSF", 79, 1700000779, 7703, [][]byte{srcElemBot, textC})
+	if err := bridge.srv.SendRecv(ams.Frame{
+		Op:   ams.OpRecvPacket,
+		Cmd:  codec.CmdPushMsg,
+		Body: pb.NewWriter().BytesField(1, msgC).Bytes(),
+	}); err != nil {
+		t.Fatalf("push msgC: %v", err)
+	}
+	evC := readMessageEvent(t, wsConn)
+	segsC := evC["message"].([]any)
+	replyIDC := segsC[0].(map[string]any)["data"].(map[string]any)["id"].(string)
+	if replyIDC != fmt.Sprintf("%d", sentID) {
+		t.Fatalf("inbound reply to bot message id=%q, want sentID=%d", replyIDC, sentID)
+	}
+	gotSent := runActionOK(t, m, "msf-msgid", "get_msg", map[string]any{"message_id": sentID})
+	if gotSent["data"].(map[string]any)["raw_message"] != "bot-reply-to-A" {
+		t.Fatalf("get_msg(sentID=%d) mismatch: %+v", sentID, gotSent)
+	}
+
+	// 6. delete_msg using inbound event's message_id must recall group seq=77.
+	_ = runActionOK(t, m, "msf-msgid", "delete_msg", map[string]any{"message_id": inID})
+	mu.Lock()
+	gotRecalls := append([]uint32(nil), recalledSeqs...)
+	mu.Unlock()
+	if len(gotRecalls) != 1 || gotRecalls[0] != 77 {
+		t.Fatalf("expected delete_msg(%d) to recall seq=77, got %v", inID, gotRecalls)
+	}
+}

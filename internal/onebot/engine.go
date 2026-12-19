@@ -493,13 +493,23 @@ func (e *Engine) Event(ev model.Event) {
 	if e.log != nil {
 		e.log.Debugf("emit %s post_type=%s group=%d user=%d", ev.Kind, ev.Kind, ev.GroupID, ev.UserID)
 	}
-	var firstOut map[string]any
+	type renderedEvent struct {
+		format string
+		frame  []byte
+	}
+	var (
+		firstOut map[string]any
+		frames   []renderedEvent
+	)
 	for _, format := range e.formatsInUse() {
 		out, err := e.projectWith(ev, format)
 		if err != nil {
 			if e.log != nil {
 				e.log.Warnf("project event failed: %v", err)
 			}
+			continue
+		}
+		if out == nil {
 			continue
 		}
 		if firstOut == nil {
@@ -509,18 +519,23 @@ func (e *Engine) Event(ev model.Event) {
 		if err != nil {
 			continue
 		}
-		e.broadcast(b, format)
+		frames = append(frames, renderedEvent{format: format, frame: b})
 	}
 	if firstOut == nil {
 		return
 	}
-	if statusCommand && !e.cfg.RouteStatusCommands {
-		return
+	// Persist the message record before broadcasting to WebSocket subscribers so
+	// immediate follow-up get_msg / delete_msg / reply actions using the event's
+	// message_id never race against rememberMessage.
+	if !statusCommand || e.cfg.RouteStatusCommands {
+		switch ev.Kind {
+		case model.KindFriendMessage, model.KindGroupMessage, model.KindTempMessage:
+			e.rememberMessage(ev, firstOut)
+			e.updateSentSeq(ev)
+		}
 	}
-	switch ev.Kind {
-	case model.KindFriendMessage, model.KindGroupMessage, model.KindTempMessage:
-		e.rememberMessage(ev, firstOut)
-		e.updateSentSeq(ev)
+	for _, item := range frames {
+		e.broadcast(item.frame, item.format)
 	}
 }
 

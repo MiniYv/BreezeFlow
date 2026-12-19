@@ -1,10 +1,13 @@
 package abi
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -894,5 +897,373 @@ func TestProbeExtremeOverflowAndMalformedNoPanic(t *testing.T) {
 	putU32(peBad, 0x124, 0x40)                // excSize
 	if _, err := ProbeBytes(peBad, nil); err != nil {
 		t.Fatalf("malformed-bounds PE64 should degrade safely without panic, got: %v", err)
+	}
+}
+
+// buildSyntheticPE64LegacySecondary builds a PE64 x64 fixture where Legacy MSFService has
+// a primary vtable (offset=0, without send) plus secondary vtable(s) at decoys / targetOffset
+// whose slot 3 holds the legacy send thunk (CALL rel32 -> legacy_send), matching real Win 9.9.38 layout.
+func buildSyntheticPE64LegacySecondary(targetOffset uint32, addDecoyAt0x10 bool, omitQQAppID bool) []byte {
+	const imgBase = uint64(0x140000000)
+	b := make([]byte, 0x1200)
+	copy(b[0:], "MZ")
+	putU32(b, 0x3C, 0x80)
+	copy(b[0x80:], "PE\x00\x00")
+	putU16(b, 0x84, 0x8664)
+	putU16(b, 0x86, 4)
+	putU16(b, 0x94, 0xF0)
+	putU16(b, 0x98, 0x20B)
+	putU64(b, 0xB0, imgBase)
+	putU32(b, 0xB8, 0x1000)
+	putU32(b, 0xBC, 0x200)
+	putU32(b, 0xD0, 0x5000)
+	putU32(b, 0x104, 16)
+	putU32(b, 0x120, 0x4000)
+	putU32(b, 0x124, 5*12)
+
+	secs := []struct {
+		name                 string
+		vsize, va, rs, rp, f uint32
+	}{
+		{".text", 0x200, 0x1000, 0x200, 0x400, 0x60000020},
+		{".rdata", 0x600, 0x2000, 0x600, 0x600, 0x40000040},
+		{".data", 0x200, 0x3000, 0x200, 0xC00, 0xC0000040},
+		{".pdata", 0x200, 0x4000, 0x200, 0xE00, 0x40000040},
+	}
+	for i, s := range secs {
+		o := 0x188 + i*40
+		copy(b[o:], s.name)
+		putU32(b, o+8, s.vsize)
+		putU32(b, o+12, s.va)
+		putU32(b, o+16, s.rs)
+		putU32(b, o+20, s.rp)
+		putU32(b, o+36, s.f)
+	}
+
+	// .data TypeDescriptors (Core at RVA 0x3000/file 0xC00, Legacy at RVA 0x3080/file 0xC80)
+	putCStr(b, 0xC10, DefaultPERTTICore)
+	putCStr(b, 0xC90, DefaultPERTTILegacy)
+
+	// .rdata COLs:
+	writeCOL := func(fileOff int, colRVA, off, tdRVA uint32) {
+		putU32(b, fileOff, 1)
+		putU32(b, fileOff+4, off)
+		putU32(b, fileOff+12, tdRVA)
+		putU32(b, fileOff+20, colRVA)
+	}
+	writeCOL(0x600, 0x2000, 0, 0x3000)            // Core primary
+	writeCOL(0x620, 0x2020, 0x10, 0x3000)         // Core API @ +0x10
+	writeCOL(0x640, 0x2040, 0, 0x3080)            // Legacy primary (empty slots)
+	writeCOL(0x660, 0x2060, targetOffset, 0x3080) // Legacy target secondary
+	if addDecoyAt0x10 {
+		writeCOL(0x680, 0x2080, 0x10, 0x3080) // Legacy decoy secondary @ +0x10 (empty slots)
+	}
+
+	// .rdata vtables:
+	putU64(b, 0x6C0, imgBase+0x2000) // Core primary vt @ 0x20C8
+	putU64(b, 0x700, imgBase+0x2020) // Core API vt @ 0x2108, slot 3 = core_send (0x1000)
+	putU64(b, 0x708+3*8, imgBase+0x1000)
+	putU64(b, 0x780, imgBase+0x2040) // Legacy primary vt @ 0x2188 (no send)
+	putU64(b, 0x800, imgBase+0x2060) // Legacy target secondary vt @ 0x2208, slot 3 = legacy_thunk (0x10C0)
+	putU64(b, 0x808+3*8, imgBase+0x10C0)
+	if addDecoyAt0x10 {
+		putU64(b, 0x880, imgBase+0x2080) // Legacy decoy secondary vt @ 0x2288 (no send)
+	}
+
+	// .rdata anchor strings
+	putCStr(b, 0x900, DefaultCoreSendLog)   // RVA 0x2300
+	putCStr(b, 0x940, DefaultCoreRecvLog)   // RVA 0x2340
+	putCStr(b, 0x980, DefaultLegacySendLog) // RVA 0x2380
+	putCStr(b, 0x9C0, DefaultLegacyRecvLog) // RVA 0x23C0
+	if !omitQQAppID {
+		putCStr(b, 0xA00, "QQAppId/537410808")
+	}
+
+	emitLEA := func(fileOff int, insnRVA, targetRVA uint64) {
+		b[fileOff] = 0x48
+		b[fileOff+1] = 0x8D
+		b[fileOff+2] = 0x05
+		putI32(b, fileOff+3, int32(int64(targetRVA)-int64(insnRVA+7)))
+	}
+	emitLEA(0x410, 0x1010, 0x2300) // core_send @ 0x1000
+	emitLEA(0x448, 0x1048, 0x2340) // core_recv @ 0x1040
+	emitLEA(0x484, 0x1084, 0x2380) // legacy_send @ 0x1080
+	b[0x4C0] = 0xE8                // legacy_thunk @ 0x10C0 -> CALL 0x1080
+	putI32(b, 0x4C1, int32(0x1080-0x10C5))
+	b[0x4C5] = 0xC3
+	emitLEA(0x504, 0x1104, 0x23C0) // legacy_recv @ 0x1100
+
+	pOff := 0xE00
+	writeRF := func(beg, end uint32) {
+		putU32(b, pOff, beg)
+		putU32(b, pOff+4, end)
+		pOff += 12
+	}
+	writeRF(0x1000, 0x1030)
+	writeRF(0x1040, 0x1070)
+	writeRF(0x1080, 0x10B0)
+	writeRF(0x10C0, 0x10E0)
+	writeRF(0x1100, 0x1130)
+	return b
+}
+
+// buildSyntheticELF64LegacySecondary builds an ELF64 x64 fixture testing Legacy secondary
+// vtable fallback without ABI hints (either send in secondary ott=-16 or fallback to primary ott=0).
+func buildSyntheticELF64LegacySecondary(sendInSecondary bool) []byte {
+	b := make([]byte, 0x4000)
+	copy(b[0:], []byte{0x7f, 'E', 'L', 'F', 2, 1, 1})
+	putU16(b, 16, 3)
+	putU16(b, 18, 62)
+	putU32(b, 20, 1)
+	putU64(b, 32, 0x40)
+	putU64(b, 40, 0x3800)
+	putU16(b, 52, 64)
+	putU16(b, 54, 56)
+	putU16(b, 56, 3)
+	putU16(b, 58, 64)
+	putU16(b, 60, 3)
+	putU16(b, 62, 2)
+
+	phs := [][4]uint64{
+		{1, 5, 0x1000, 0x1000},
+		{1, 6, 0x2000, 0x1000},
+		{0x6474E550, 4, 0x2200, 0x14},
+	}
+	for i, ph := range phs {
+		o := 0x40 + i*56
+		putU32(b, o, uint32(ph[0]))
+		putU32(b, o+4, uint32(ph[1]))
+		putU64(b, o+8, ph[2])
+		putU64(b, o+16, ph[2])
+		putU64(b, o+32, ph[3])
+		putU64(b, o+40, ph[3])
+	}
+
+	// .eh_frame_hdr at 0x2200 (1 FDE for legacy_send @ 0x1000..0x1040)
+	copy(b[0x2200:], []byte{1, 0x1B, 0x03, 0x3B})
+	putI32(b, 0x2204, 0xFC)
+	putU32(b, 0x2208, 1)
+	putI32(b, 0x220C, 0x1000-0x2200)
+	putI32(b, 0x2210, 0x114)
+
+	// CIE @ 0x2300, FDE 0 @ 0x2314
+	putU32(b, 0x2300, 16)
+	putU32(b, 0x2304, 0)
+	b[0x2308] = 1
+	putCStr(b, 0x2309, "zR")
+	copy(b[0x230C:], []byte{1, 0x78, 16, 1, 0x1B})
+	putU32(b, 0x2314, 16)
+	putU32(b, 0x2318, 0x18)
+	putI32(b, 0x231C, 0x1000-0x231C)
+	putI32(b, 0x2320, 0x40)
+
+	putCStr(b, 0x2040, DefaultLegacySendLog)
+	putCStr(b, 0x2080, DefaultELFRTTILegacy)
+
+	// legacy_send @ 0x1000: LEA RAX, [RIP + disp] -> 0x2040
+	b[0x1010] = 0x48
+	b[0x1011] = 0x8D
+	b[0x1012] = 0x05
+	putI32(b, 0x1013, 0x2040-0x1017)
+
+	// Legacy secondary vtable at 0x2150 (ott = -0x10 at 0x2140)
+	putI64(b, 0x2140, -0x10)
+	// Legacy primary vtable at 0x2410 (ott = 0 at 0x2400)
+	putI64(b, 0x2400, 0)
+
+	writeRela := func(idx int, rOff, rInfo uint64, rAdd int64) {
+		o := 0x3000 + idx*24
+		putU64(b, o, rOff)
+		putU64(b, o+8, rInfo)
+		putI64(b, o+16, rAdd)
+	}
+	writeRela(0, 0x2108, 8, 0x2080) // typeinfo @ 0x2100 -> name
+	writeRela(1, 0x2148, 8, 0x2100) // secondary vt[-1] -> typeinfo
+	writeRela(2, 0x2408, 8, 0x2100) // primary vt[-1] -> typeinfo
+	if sendInSecondary {
+		writeRela(3, 0x2150+5*8, 8, 0x1000) // secondary slot 5 = legacy_send
+	} else {
+		writeRela(3, 0x2410+7*8, 8, 0x1000) // primary slot 7 = legacy_send
+	}
+
+	copy(b[0x3100:], "\x00.rela.dyn\x00.shstrtab\x00")
+	putU32(b, 0x3840, 1)
+	putU32(b, 0x3844, 4)
+	putU64(b, 0x3858, 0x3000)
+	putU64(b, 0x3860, 4*24)
+	putU64(b, 0x3878, 24)
+	putU32(b, 0x3880, 11)
+	putU32(b, 0x3884, 3)
+	putU64(b, 0x3898, 0x3100)
+	putU64(b, 0x38A0, 21)
+	return b
+}
+
+func TestProbeLegacySecondaryVTableFallbackPE64AndELF64(t *testing.T) {
+	t.Parallel()
+
+	// 1. PE64 without ABI hints: Legacy secondary vtable at +0x10 with slot 3 thunk (matches Win 9.9.38).
+	pe10 := buildSyntheticPE64LegacySecondary(0x10, false, false)
+	res10, err := ProbeBytes(pe10, nil)
+	if err != nil {
+		t.Fatalf("ProbeBytes PE64 legacy+0x10 failed: %v", err)
+	}
+	s10 := res10.Symbols
+	if s10.LegacyPrimaryVTableRVA != 0x2188 || s10.LegacyAPIVTableRVA != 0x2208 || s10.LegacyAPIOffset != 0x10 {
+		t.Fatalf("expected Legacy API secondary vtable @ +0x10 (0x2208), got %+v", s10)
+	}
+	if s10.LegacySendVTableSlot != 3 || s10.LegacySendFuncRVA != 0x10C0 {
+		t.Fatalf("expected LegacySend slot=3 thunk=0x10C0 without ABI hints, got %+v", s10)
+	}
+
+	// 2. PE64 without ABI hints + decoy secondary @ +0x10: must advance to +0x18 where slot 3 matches.
+	pe18 := buildSyntheticPE64LegacySecondary(0x18, true, false)
+	res18, err := ProbeBytes(pe18, nil)
+	if err != nil {
+		t.Fatalf("ProbeBytes PE64 legacy+0x18 failed: %v", err)
+	}
+	s18 := res18.Symbols
+	if s18.LegacyAPIVTableRVA != 0x2208 || s18.LegacyAPIOffset != 0x18 || s18.LegacySendVTableSlot != 3 || s18.LegacySendFuncRVA != 0x10C0 {
+		t.Fatalf("expected Legacy API fallback to skip decoy +0x10 and match +0x18 slot 3, got %+v", s18)
+	}
+
+	// 3. ELF64 without ABI hints: Legacy send in secondary vtable (ott=-16) slot 5.
+	elfSec := buildSyntheticELF64LegacySecondary(true)
+	resESec, err := ProbeBytes(elfSec, nil)
+	if err != nil {
+		t.Fatalf("ProbeBytes ELF64 legacy secondary failed: %v", err)
+	}
+	if resESec.Symbols.LegacyAPIVTableRVA != 0x2150 || resESec.Symbols.LegacyAPIOffset != 0x10 ||
+		resESec.Symbols.LegacySendVTableSlot != 5 || resESec.Symbols.LegacySendFuncRVA != 0x1000 {
+		t.Fatalf("unexpected ELF64 legacy secondary discovery: %+v", resESec.Symbols)
+	}
+
+	// 4. ELF64 without ABI hints: Legacy secondary vtable has no send, falls back to primary (ott=0) slot 7.
+	elfPri := buildSyntheticELF64LegacySecondary(false)
+	resEPri, err := ProbeBytes(elfPri, nil)
+	if err != nil {
+		t.Fatalf("ProbeBytes ELF64 legacy primary fallback failed: %v", err)
+	}
+	if resEPri.Symbols.LegacyAPIVTableRVA != 0x2410 || resEPri.Symbols.LegacyAPIOffset != 0 ||
+		resEPri.Symbols.LegacySendVTableSlot != 7 || resEPri.Symbols.LegacySendFuncRVA != 0x1000 {
+		t.Fatalf("unexpected ELF64 legacy primary fallback: %+v", resEPri.Symbols)
+	}
+}
+
+func TestProbeSiblingMajorNodeQQAppIDAndAutoQUA(t *testing.T) {
+	t.Parallel()
+
+	// 1. Streaming reader boundary-split property test: must strictly match ExtractQQAppID
+	// across every chunk boundary cut position.
+	cases := []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{"valid_9digit", "QQAppId/%s\x00noise\x00QQAppId/537410808\x00tail", "537410808"},
+		{"min_6digit", "QQAppId/12345\x00QQAppId/123456\x00", "123456"},
+		{"max_12digit", "QQAppId/1234567890123\x00QQAppId/123456789012\x00", "123456789012"},
+		{"only_overlong_13digit", "prefixQQAppId/1234567890123suffix", ""},
+		{"at_exact_eof", "abcQQAppId/537403723", "537403723"},
+	}
+	for _, tc := range cases {
+		for pad := 0; pad < 64; pad++ {
+			buf := append(bytes.Repeat([]byte{'X'}, pad), []byte(tc.payload)...)
+			full := ExtractQQAppID(buf)
+			if full != tc.want {
+				t.Fatalf("%s pad=%d: ExtractQQAppID=%q want %q", tc.name, pad, full, tc.want)
+			}
+			streamed, err := extractQQAppIDFromReader(bytes.NewReader(buf), MaxProbeFileBytes, 64)
+			if err != nil {
+				t.Fatalf("%s pad=%d: extractQQAppIDFromReader err=%v", tc.name, pad, err)
+			}
+			if streamed != full {
+				t.Fatalf("%s pad=%d: streamed=%q != full=%q", tc.name, pad, streamed, full)
+			}
+		}
+	}
+
+	// 2. Sibling major.node read-only streaming scan + auto QUA backfill by unique SHA-256.
+	dir := t.TempDir()
+	wrapperPath := filepath.Join(dir, "wrapper.node")
+	majorPath := filepath.Join(dir, "major.node")
+	wrapperRaw := buildSyntheticPE64LegacySecondary(0x10, false, true) // no QQAppId inside wrapper.node
+	if err := os.WriteFile(wrapperPath, wrapperRaw, 0o600); err != nil {
+		t.Fatalf("write wrapper.node: %v", err)
+	}
+	// Place QQAppId past multiple 256 KiB chunk boundaries to exercise real streaming overlap.
+	majorBuf := bytes.Repeat([]byte{0x00}, qqAppIDStreamChunkSize+qqAppIDStreamChunkSize-10)
+	majorBuf = append(majorBuf, []byte("QQAppId/%s\x00QQAppId/537410808\x00trailing")...)
+	if err := os.WriteFile(majorPath, majorBuf, 0o600); err != nil {
+		t.Fatalf("write major.node: %v", err)
+	}
+
+	pRes, err := ProbeFile(wrapperPath, nil)
+	if err != nil {
+		t.Fatalf("ProbeFile with sibling major.node failed: %v", err)
+	}
+	if pRes.QQAppID != "537410808" {
+		t.Fatalf("ProbeFile expected sibling major.node QQAppID=537410808, got %q", pRes.QQAppID)
+	}
+
+	sha := ComputeSHA256(wrapperRaw)
+	exactManifest, err := ParseCompatManifest([]byte(fmt.Sprintf(`{
+  "schema_version": 1,
+  "entries": [
+    {
+      "platform": "win-x64",
+      "qq_version_range": "=9.9.38-55723",
+      "tier": "experimental",
+      "msf_modes": ["legacy", "core"],
+      "wrapper_sha256": [%q],
+      "anchors": {
+        "core_send_log": "SendSSORequest cmd={} req_size={}",
+        "legacy_send_log": "msf.SendSSORequest",
+        "rtti_legacy": ".?AVMSFService@nt@@",
+        "rtti_core": ".?AVMSFCoreService@nt@@"
+      }
+    }
+  ]
+}`, sha)))
+	if err != nil {
+		t.Fatalf("ParseCompatManifest: %v", err)
+	}
+
+	// Without explicit QQVersion: QUA must be auto-populated from unique exact SHA-256 entry,
+	// and QQAppID must be populated from sibling major.node.
+	diagRep, err := DiagnoseFile(wrapperPath, exactManifest, &DiagnoseOptions{AllowUnverified: false})
+	if err != nil {
+		t.Fatalf("DiagnoseFile without QQVersion failed: %v", err)
+	}
+	if diagRep.Probe.QQAppID != "537410808" {
+		t.Fatalf("DiagnoseFile expected QQAppID=537410808 from major.node, got %q", diagRep.Probe.QQAppID)
+	}
+	if diagRep.Probe.QUA != "V1_WIN_NQ_9.9.38_55723_GW_B" {
+		t.Fatalf("DiagnoseFile expected auto-backfilled QUA=V1_WIN_NQ_9.9.38_55723_GW_B, got %q", diagRep.Probe.QUA)
+	}
+
+	// Non-exact version range must NOT fabricate a QUA even when SHA-256 matches.
+	rangeManifest, err := ParseCompatManifest([]byte(fmt.Sprintf(`{
+  "schema_version": 1,
+  "entries": [
+    {
+      "platform": "win-x64",
+      "qq_version_range": ">=9.9.30 <9.10.0",
+      "tier": "experimental",
+      "msf_modes": ["core"],
+      "wrapper_sha256": [%q],
+      "anchors": { "core_send_log": "SendSSORequest cmd={} req_size={}" }
+    }
+  ]
+}`, sha)))
+	if err != nil {
+		t.Fatalf("ParseCompatManifest range: %v", err)
+	}
+	rangeRep, err := DiagnoseBytes(wrapperRaw, rangeManifest, nil)
+	if err != nil {
+		t.Fatalf("DiagnoseBytes range: %v", err)
+	}
+	if strings.TrimSpace(rangeRep.Probe.QUA) != "" {
+		t.Fatalf("ranged compat entry must not auto-populate QUA, got %q", rangeRep.Probe.QUA)
 	}
 }

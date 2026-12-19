@@ -167,4 +167,52 @@ func TestCLIJSONAndTextAndCompatOverride(t *testing.T) {
 	if c := run([]string{"-file", binPath, "-compat", badCompat}, &sinkOut, &sinkErr); c != 1 {
 		t.Errorf("invalid compat manifest: expected exit 1, got %d", c)
 	}
+
+	// 4. Without -qq-version and without QQAppId in wrapper.node: auto-backfill QUA via SHA-256
+	// and discover QQAppId from sibling major.node.
+	sibDir := t.TempDir()
+	sibBin := filepath.Join(sibDir, "wrapper.node")
+	rawNoAppID := buildMinimalPE64Fixture()
+	copy(rawNoAppID[0x6C0:], "NoAppIdMarkerHere\x00")
+	if err := os.WriteFile(sibBin, rawNoAppID, 0o600); err != nil {
+		t.Fatalf("write wrapper.node without appid: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sibDir, "major.node"), []byte("header\x00QQAppId/537410808\x00end"), 0o600); err != nil {
+		t.Fatalf("write major.node: %v", err)
+	}
+	sibSHA := abi.ComputeSHA256(rawNoAppID)
+	sibCompat := filepath.Join(sibDir, "qq.json")
+	sibCompatJSON := fmt.Sprintf(`{
+  "schema_version": 1,
+  "entries": [
+    {
+      "platform": "win-x64",
+      "qq_version_range": "=9.9.38-55723",
+      "tier": "experimental",
+      "msf_modes": ["core"],
+      "wrapper_sha256": [%q],
+      "anchors": {
+        "core_send_log": "SendSSORequest cmd={} req_size={}",
+        "rtti_core": ".?AVMSFCoreService@nt@@"
+      }
+    }
+  ]
+}`, sibSHA)
+	if err := os.WriteFile(sibCompat, []byte(sibCompatJSON), 0o600); err != nil {
+		t.Fatalf("write sibling compat: %v", err)
+	}
+	var sibOut, sibErr bytes.Buffer
+	if c := run([]string{"-file", sibBin, "-compat", sibCompat, "-json"}, &sibOut, &sibErr); c != 0 {
+		t.Fatalf("sibling probe failed: code=%d stderr=%s", c, sibErr.String())
+	}
+	var sibRep jsonReport
+	if err := json.Unmarshal(sibOut.Bytes(), &sibRep); err != nil {
+		t.Fatalf("unmarshal sibling report: %v", err)
+	}
+	if sibRep.QQAppID != "537410808" {
+		t.Fatalf("expected qq_app_id=537410808 from major.node, got %q", sibRep.QQAppID)
+	}
+	if sibRep.QUA != "V1_WIN_NQ_9.9.38_55723_GW_B" {
+		t.Fatalf("expected auto-backfilled qua=V1_WIN_NQ_9.9.38_55723_GW_B, got %q", sibRep.QUA)
+	}
 }
