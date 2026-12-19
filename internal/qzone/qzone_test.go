@@ -37,6 +37,50 @@ func TestDecodeJSONP(t *testing.T) {
 	}
 }
 
+func TestDecodeJSONPWithClosingParenInBody(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantMsg string
+	}{
+		{
+			name:    "emoticon and parens in message",
+			raw:     `_Callback({"code":0,"message":"hello (world) :)"})`,
+			wantMsg: "hello (world) :)",
+		},
+		{
+			name:    "nested object with parens",
+			raw:     `back({"code":0,"message":"smile :)","data":{"con":"text (a) and (b)","nested":{"k":"v)"}}});`,
+			wantMsg: "smile :)",
+		},
+		{
+			name:    "trailing js call after callback",
+			raw:     `_Callback({"code":0,"message":"done (ok)"}); void(0);`,
+			wantMsg: "done (ok)",
+		},
+		{
+			name:    "multiple callbacks last contains parens",
+			raw:     `x=1; back({"code":0})back({"code":0,"message":"ok (yes)"})`,
+			wantMsg: "ok (yes)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plain, err := DecodeJSONP([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("DecodeJSONP(%q) failed: %v", tc.raw, err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(plain, &got); err != nil {
+				t.Fatalf("unmarshal %q: %v", string(plain), err)
+			}
+			if got["message"] != tc.wantMsg {
+				t.Fatalf("message=%v want %q (raw json=%s)", got["message"], tc.wantMsg, string(plain))
+			}
+		})
+	}
+}
+
 func TestListFormAndJSONP(t *testing.T) {
 	c, s := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || !strings.Contains(r.URL.Path, "emotion_cgi_msglist_v6") {

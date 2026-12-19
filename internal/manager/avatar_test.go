@@ -7,9 +7,13 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"obrt/internal/netsec"
 )
 
 func testAvatarPNG(t *testing.T) string {
@@ -52,5 +56,63 @@ func TestMaterializeAvatarRejectsInvalidImages(t *testing.T) {
 	}
 	if _, _, err := materializeAvatar(context.Background(), t.TempDir(), ""); err == nil {
 		t.Fatal("empty source accepted")
+	}
+}
+
+func TestMaterializeAvatarBlocksSSRFAndSensitivePaths(t *testing.T) {
+	pngRaw, err := base64.StdEncoding.DecodeString(testAvatarPNG(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngRaw)
+	}))
+	defer srv.Close()
+
+	// Default policy must block loopback/private SSRF targets.
+	if _, cleanup, err := materializeAvatar(context.Background(), t.TempDir(), srv.URL+"/avatar.png"); err == nil {
+		cleanup()
+		t.Fatal("loopback HTTP avatar URL must be blocked by SSRF policy")
+	}
+	if _, cleanup, err := materializeAvatar(context.Background(), t.TempDir(), "http://169.254.169.254/avatar.png"); err == nil {
+		cleanup()
+		t.Fatal("metadata HTTP avatar URL must be blocked")
+	}
+
+	// UNC, remote file://, and sensitive paths must be blocked even if valid PNG bytes exist.
+	sensDir := t.TempDir()
+	sensFile := filepath.Join(sensDir, "config.json")
+	if err := os.WriteFile(sensFile, pngRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`\\10.0.0.1\share\avatar.png`,
+		"file://evil/share/avatar.png",
+		sensFile,
+	} {
+		if _, cleanup, err := materializeAvatar(context.Background(), t.TempDir(), bad); err == nil {
+			cleanup()
+			t.Errorf("dangerous avatar source %q must be rejected", bad)
+		}
+	}
+
+	// Explicit AllowPrivate policy succeeds against test server and cleans up temp file.
+	path, cleanup, err := materializeAvatarWithPolicy(
+		context.Background(),
+		t.TempDir(),
+		srv.URL+"/avatar",
+		netsec.URLPolicy{AllowPrivate: true},
+	)
+	if err != nil {
+		t.Fatalf("allowed remote avatar failed: %v", err)
+	}
+	if filepath.Ext(path) != ".png" {
+		cleanup()
+		t.Fatalf("expected .png ext, got %q", path)
+	}
+	cleanup()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("avatar cleanup failed to remove %q", path)
 	}
 }

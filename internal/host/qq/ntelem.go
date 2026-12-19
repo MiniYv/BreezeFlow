@@ -14,13 +14,14 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
-	"io"
-	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"obrt/internal/netsec"
 )
 
 // NT element ids used by sendMsg. record/video/file follow the same QQ enum the
@@ -151,24 +152,27 @@ func (s *Service) BuildElements(elems []OutElement, reply ReplySource) ([]map[st
 			}
 			out = append(out, el)
 		case "image":
-			path, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
+			path, cleanup, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
 			if err != nil {
 				return nil, fmt.Errorf("image: %w", err)
 			}
+			defer cleanup()
 			el, err := s.picElement(path, e.Summary)
 			if err != nil {
 				return nil, fmt.Errorf("image: %w", err)
 			}
 			out = append(out, el)
 		case "record":
-			path, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
+			path, cleanup, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
 			if err != nil {
 				return nil, fmt.Errorf("record: %w", err)
 			}
+			defer cleanup()
 			silk, dur, err := audioToSilk(context.Background(), path)
 			if err != nil {
 				return nil, fmt.Errorf("record: %w", err)
 			}
+			defer os.Remove(silk)
 			// Self-check the result: a low bitrate or a duration that does not match
 			// the source is the audible "broken voice" failure seen in the field.
 			if st, serr := os.Stat(silk); serr == nil && dur > 0 {
@@ -188,13 +192,17 @@ func (s *Service) BuildElements(elems []OutElement, reply ReplySource) ([]map[st
 			}
 			out = append(out, el)
 		case "video":
-			path, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
+			path, cleanup, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
 			if err != nil {
 				return nil, fmt.Errorf("video: %w", err)
 			}
+			defer cleanup()
 			meta, err := probeVideo(context.Background(), path)
 			if err != nil {
 				return nil, fmt.Errorf("video: %w", err)
+			}
+			if meta != nil && meta.ThumbPath != "" {
+				defer os.Remove(meta.ThumbPath)
 			}
 			el, err := s.videoElement(path, meta)
 			if err != nil {
@@ -202,10 +210,11 @@ func (s *Service) BuildElements(elems []OutElement, reply ReplySource) ([]map[st
 			}
 			out = append(out, el)
 		case "file":
-			path, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
+			path, cleanup, err := s.resolveFile(firstNonEmptyStr(e.File, e.URL))
 			if err != nil {
 				return nil, fmt.Errorf("file: %w", err)
 			}
+			defer cleanup()
 			el, err := s.fileElement(path, e.Name)
 			if err != nil {
 				return nil, fmt.Errorf("file: %w", err)
@@ -277,95 +286,209 @@ func (s *Service) mediaPathFor(hexSum, fileName string, elementType int) (string
 	return p, nil
 }
 
-// resolveFile materialises any supported source into a local path.
-//
-// base64 and downloads land in the temp dir named by content hash, so the same
-// payload sent twice does not duplicate work. Local paths are used as-is.
-func (s *Service) resolveFile(src string) (string, error) {
+// defaultMediaURLPolicy enforces SSRF protection (public hosts only) for
+// remote media fetches. Package tests may pass a custom URLPolicy via
+// resolveFileWithPolicy.
+var defaultMediaURLPolicy = netsec.URLPolicy{AllowPrivate: false}
+
+// resolveFile materialises any supported source into a local path and returns a
+// cleanup callback that removes any temporary file created for this call.
+// Caller-owned local files receive a no-op cleanup.
+func (s *Service) resolveFile(src string) (string, func(), error) {
+	return s.resolveFileWithPolicy(context.Background(), src, defaultMediaURLPolicy, netsec.LocalFilePolicy{AllowLocalFileAccess: true})
+}
+
+func (s *Service) resolveFileWithPolicy(ctx context.Context, src string, urlPolicy netsec.URLPolicy, localPolicy netsec.LocalFilePolicy) (string, func(), error) {
+	noop := func() {}
 	src = strings.TrimSpace(src)
+	if src == "" {
+		return "", noop, fmt.Errorf("empty source")
+	}
+	lower := strings.ToLower(src)
 	switch {
-	case src == "":
-		return "", fmt.Errorf("empty source")
-	case strings.HasPrefix(src, "base64://"):
-		b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(src, "base64://"))
+	case strings.HasPrefix(lower, "base64://"):
+		payload := src[len("base64://"):]
+		if int64(base64.StdEncoding.DecodedLen(len(payload))) > netsec.DefaultMaxBase64Bytes+4 {
+			return "", noop, fmt.Errorf("base64 payload exceeds limit %d bytes", netsec.DefaultMaxBase64Bytes)
+		}
+		b, err := base64.StdEncoding.DecodeString(payload)
 		if err != nil {
-			return "", err
+			return "", noop, err
+		}
+		if int64(len(b)) > netsec.DefaultMaxBase64Bytes {
+			return "", noop, fmt.Errorf("base64 payload exceeds limit %d bytes", netsec.DefaultMaxBase64Bytes)
 		}
 		return s.writeTemp(b)
-	case strings.HasPrefix(src, "data:"):
+	case strings.HasPrefix(lower, "data:"):
 		i := strings.Index(src, ",")
 		if i < 0 {
-			return "", fmt.Errorf("data uri without payload")
+			return "", noop, fmt.Errorf("data uri without payload")
 		}
-		b, err := base64.StdEncoding.DecodeString(src[i+1:])
+		payload := src[i+1:]
+		if int64(base64.StdEncoding.DecodedLen(len(payload))) > netsec.DefaultMaxBase64Bytes+4 {
+			return "", noop, fmt.Errorf("data uri payload exceeds limit %d bytes", netsec.DefaultMaxBase64Bytes)
+		}
+		b, err := base64.StdEncoding.DecodeString(payload)
 		if err != nil {
-			return "", err
+			return "", noop, err
+		}
+		if int64(len(b)) > netsec.DefaultMaxBase64Bytes {
+			return "", noop, fmt.Errorf("data uri payload exceeds limit %d bytes", netsec.DefaultMaxBase64Bytes)
 		}
 		return s.writeTemp(b)
-	case strings.HasPrefix(src, "http://"), strings.HasPrefix(src, "https://"):
-		b, err := httpGet(src)
+	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
+		return s.downloadTemp(ctx, src, urlPolicy)
+	case strings.HasPrefix(lower, "file://"):
+		resolved, err := netsec.ResolveSafeLocalFile(src, localPolicy)
 		if err != nil {
-			return "", err
+			return "", noop, err
 		}
-		return s.writeTemp(b)
-	case strings.HasPrefix(src, "file://"):
-		rest := strings.TrimPrefix(src, "file://")
-		rest = strings.TrimPrefix(rest, "/")
-		if _, err := os.Stat(rest); err != nil {
-			return "", err
-		}
-		return rest, nil
+		return resolved, noop, nil
 	default:
-		if !filepath.IsAbs(src) {
+		// Hard-check UNC/device prefixes and sensitive paths BEFORE resolving relative paths.
+		if strings.ContainsRune(src, 0) ||
+			(len(src) >= 2 && (src[0] == '\\' || src[0] == '/') && (src[1] == '\\' || src[1] == '/')) ||
+			netsec.IsSensitiveLocalPath(src) {
+			return "", noop, fmt.Errorf("local file blocked: %w", netsec.ErrPathBlocked)
+		}
+		candidate := src
+		if !filepath.IsAbs(candidate) {
 			root, err := dataRoot()
 			if err != nil {
-				return "", err
+				return "", noop, err
 			}
-			src = filepath.Join(root, src)
+			candidate = filepath.Join(root, candidate)
 		}
-		if _, err := os.Stat(src); err != nil {
-			return "", err
+		resolved, err := netsec.ResolveSafeLocalFile(candidate, localPolicy)
+		if err != nil {
+			return "", noop, err
 		}
-		return src, nil
+		return resolved, noop, nil
 	}
 }
 
-func httpGet(url string) ([]byte, error) {
-	c := &http.Client{Timeout: 60 * time.Second}
-	resp, err := c.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("http %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-}
-
-// writeTemp stores bytes under their hash; the extension is sniffed because
-// base64 payloads carry none.
-func (s *Service) writeTemp(b []byte) (string, error) {
+func (s *Service) downloadTemp(ctx context.Context, rawURL string, policy netsec.URLPolicy) (string, func(), error) {
+	noop := func() {}
 	if err := EnsurePaths(); err != nil {
-		return "", err
+		return "", noop, err
 	}
-	sum := md5.Sum(b)
-	path := filepath.Join(TempDir, hex.EncodeToString(sum[:])+sniffExt(b))
-	if _, err := os.Stat(path); err == nil {
-		return path, nil
+	stage, err := os.CreateTemp(TempDir, "send-dl-*")
+	if err != nil {
+		return "", noop, err
 	}
-	return path, os.WriteFile(path, b, 0o644)
+	stagePath := stage.Name()
+	_ = stage.Close()
+	_ = os.Remove(stagePath)
+
+	res, err := netsec.SafeDownloadToFile(ctx, rawURL, stagePath, netsec.DownloadOptions{
+		Policy:   policy,
+		Timeout:  netsec.DefaultDownloadTimeout,
+		MaxBytes: netsec.DefaultMaxRemoteBytes,
+	})
+	if err != nil {
+		_ = os.Remove(stagePath)
+		return "", noop, err
+	}
+
+	ext := netsec.SniffImageExt(res.HeaderBytes)
+	if ext == "" {
+		ext = safeURLExt(res.FinalURL)
+	}
+	if ext == "" {
+		ext = ".bin"
+	}
+	finalPath := stagePath + ext
+	if err := os.Rename(stagePath, finalPath); err != nil {
+		_ = os.Remove(stagePath)
+		return "", noop, err
+	}
+	return finalPath, func() { _ = os.Remove(finalPath) }, nil
+}
+
+func safeURLExt(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	ext := strings.ToLower(filepath.Ext(u.Path))
+	if len(ext) < 2 || len(ext) > 9 || ext[0] != '.' {
+		return ""
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return ""
+		}
+	}
+	return ext
+}
+
+// writeTemp stores bytes in an isolated per-call temp file (mode 0600) with a
+// sniffed extension and returns a cleanup callback to remove it once staged.
+func (s *Service) writeTemp(b []byte) (string, func(), error) {
+	noop := func() {}
+	if err := EnsurePaths(); err != nil {
+		return "", noop, err
+	}
+	ext := sniffExt(b)
+	f, err := os.CreateTemp(TempDir, "send-*"+ext)
+	if err != nil {
+		return "", noop, err
+	}
+	path := f.Name()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", noop, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", noop, err
+	}
+	return path, func() { _ = os.Remove(path) }, nil
+}
+
+// CleanTempDir removes stale temporary staging files under TempDir older than
+// maxAge (or all regular staging files when maxAge <= 0).
+func CleanTempDir(maxAge time.Duration) (int, error) {
+	if TempDir == "" {
+		if err := EnsurePaths(); err != nil {
+			return 0, err
+		}
+	}
+	entries, err := os.ReadDir(TempDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	cutoff := time.Now().Add(-maxAge)
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, ierr := entry.Info()
+		if ierr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if maxAge > 0 && info.ModTime().After(cutoff) {
+			continue
+		}
+		if os.Remove(filepath.Join(TempDir, entry.Name())) == nil {
+			removed++
+		}
+	}
+	return removed, nil
 }
 
 func sniffExt(b []byte) string {
-	switch {
-	case bytes.HasPrefix(b, []byte("\x89PNG")):
-		return ".png"
-	case bytes.HasPrefix(b, []byte("GIF8")):
-		return ".gif"
-	default:
-		return ".jpg"
+	if ext := netsec.SniffImageExt(b); ext != "" {
+		return ext
 	}
+	return ".bin"
 }
 
 func firstNonEmptyStr(vals ...string) string {

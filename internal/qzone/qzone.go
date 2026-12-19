@@ -108,6 +108,8 @@ func DecodeJSONP(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	// Some responses contain multiple callback calls; inspect the last call.
+	// Scan closing ')' from the end so payloads containing ')' inside string
+	// values (e.g. emoticons or parenthetical text) are not truncated early.
 	for _, name := range []string{"_Callback", "back", "callback"} {
 		prefix := []byte(name + "(")
 		start := bytes.LastIndex(body, prefix)
@@ -115,7 +117,7 @@ func DecodeJSONP(body []byte) ([]byte, error) {
 			continue
 		}
 		payload := body[start+len(prefix):]
-		if end := bytes.IndexByte(payload, ')'); end >= 0 {
+		for end := bytes.LastIndexByte(payload, ')'); end >= 0; end = bytes.LastIndexByte(payload[:end], ')') {
 			candidate := bytes.TrimSpace(payload[:end])
 			if json.Valid(candidate) {
 				return candidate, nil
@@ -124,11 +126,12 @@ func DecodeJSONP(body []byte) ([]byte, error) {
 	}
 	end := bytes.LastIndexByte(body, '}')
 	if end >= 0 {
-		start := bytes.LastIndexByte(body[:end+1], '{')
-		if start >= 0 {
-			candidate := body[start : end+1]
-			if json.Valid(candidate) {
-				return candidate, nil
+		for _, start := range []int{bytes.IndexByte(body[:end+1], '{'), bytes.LastIndexByte(body[:end+1], '{')} {
+			if start >= 0 {
+				candidate := body[start : end+1]
+				if json.Valid(candidate) {
+					return candidate, nil
+				}
 			}
 		}
 	}
@@ -198,7 +201,7 @@ func (c *Client) doAt(baseURL, method, path string, form url.Values, query url.V
 		return Response{}, err
 	}
 	defer resp.Body.Close()
-	payload, err := io.ReadAll(resp.Body)
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return Response{}, err
 	}

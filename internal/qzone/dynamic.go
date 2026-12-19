@@ -3,6 +3,7 @@ package qzone
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,17 +13,23 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"obrt/internal/netsec"
 )
+
+const qzoneMaxImageBytes = 16 << 20
 
 // DynamicClient refreshes QQ credentials before the short-lived CGI client is used.
 type DynamicClient struct {
-	source     CredentialSource
-	httpClient *http.Client
-	baseURL    string
-	ttl        time.Duration
-	mu         sync.Mutex
-	cred       Credential
-	expires    time.Time
+	source         CredentialSource
+	httpClient     *http.Client
+	imageURLPolicy netsec.URLPolicy
+	imageClient    *http.Client
+	baseURL        string
+	ttl            time.Duration
+	mu             sync.Mutex
+	cred           Credential
+	expires        time.Time
 }
 
 func NewDynamic(source CredentialSource, httpClient *http.Client, baseURL string, ttl time.Duration) *DynamicClient {
@@ -198,41 +205,65 @@ func (d *DynamicClient) PublishFull(ctx context.Context, x string, r int, a, v [
 	return d.call(ctx, func(c *Client) (Response, error) { return c.PublishFull(x, r, a, v) })
 }
 func (d *DynamicClient) UploadImage(ctx context.Context, source string) (Response, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return Response{}, fmt.Errorf("qzone: image source is required")
+	}
 	var data []byte
 	var err error
-	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
-		if reqErr != nil {
-			return Response{}, reqErr
+	lower := strings.ToLower(source)
+	switch {
+	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
+		data, _, err = netsec.SafeGetBytes(ctx, source, netsec.DownloadOptions{
+			Policy:   d.imageURLPolicy,
+			Timeout:  30 * time.Second,
+			MaxBytes: qzoneMaxImageBytes,
+			Client:   d.imageClient,
+		})
+	case strings.HasPrefix(lower, "data:"):
+		parts := strings.SplitN(source, ",", 2)
+		if len(parts) != 2 {
+			return Response{}, fmt.Errorf("qzone: invalid image data URI")
 		}
-		resp, getErr := d.httpClient.Do(req)
-		if getErr != nil {
-			return Response{}, getErr
+		if base64.StdEncoding.DecodedLen(len(parts[1])) > qzoneMaxImageBytes+4 {
+			return Response{}, fmt.Errorf("qzone: image size must be between 1 and %d bytes", qzoneMaxImageBytes)
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return Response{}, fmt.Errorf("qzone: image HTTP %s", resp.Status)
+		data, err = base64.StdEncoding.DecodeString(parts[1])
+	case strings.HasPrefix(lower, "base64://"):
+		payload := source[len("base64://"):]
+		if base64.StdEncoding.DecodedLen(len(payload)) > qzoneMaxImageBytes+4 {
+			return Response{}, fmt.Errorf("qzone: image size must be between 1 and %d bytes", qzoneMaxImageBytes)
 		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	} else {
-		data, err = os.ReadFile(source)
-		if err != nil {
-			if strings.HasPrefix(source, "data:") {
-				parts := strings.SplitN(source, ",", 2)
-				if len(parts) != 2 {
-					return Response{}, err
-				}
-				data, err = base64.StdEncoding.DecodeString(parts[1])
-			} else {
-				data, err = base64.StdEncoding.DecodeString(source)
+		data, err = base64.StdEncoding.DecodeString(payload)
+	case strings.HasPrefix(lower, "file://"):
+		var safePath string
+		safePath, err = netsec.ResolveSafeLocalFile(source, netsec.LocalFilePolicy{
+			AllowLocalFileAccess: true,
+			MaxBytes:             qzoneMaxImageBytes,
+		})
+		if err == nil {
+			data, err = os.ReadFile(safePath)
+		}
+	default:
+		var safePath string
+		safePath, err = netsec.ResolveSafeLocalFile(source, netsec.LocalFilePolicy{
+			AllowLocalFileAccess: true,
+			MaxBytes:             qzoneMaxImageBytes,
+		})
+		if err == nil {
+			data, err = os.ReadFile(safePath)
+		} else if !errors.Is(err, netsec.ErrPathBlocked) && errors.Is(err, os.ErrNotExist) {
+			if base64.StdEncoding.DecodedLen(len(source)) > qzoneMaxImageBytes+4 {
+				return Response{}, fmt.Errorf("qzone: image size must be between 1 and %d bytes", qzoneMaxImageBytes)
 			}
+			data, err = base64.StdEncoding.DecodeString(source)
 		}
 	}
 	if err != nil {
 		return Response{}, err
 	}
-	if len(data) == 0 || len(data) > 16<<20 {
-		return Response{}, fmt.Errorf("qzone: image size must be between 1 and 16777216 bytes")
+	if len(data) == 0 || len(data) > qzoneMaxImageBytes {
+		return Response{}, fmt.Errorf("qzone: image size must be between 1 and %d bytes", qzoneMaxImageBytes)
 	}
 	return d.call(ctx, func(c *Client) (Response, error) { return c.UploadImageBytes(data) })
 }
