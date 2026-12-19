@@ -9,6 +9,11 @@ import (
 	"obrt/internal/model"
 )
 
+const (
+	maxMessageStringBytes = 4 << 20 // 4 MiB
+	maxMessageSegments    = 4096
+)
+
 func ParseMessage(raw json.RawMessage, autoEscape bool) ([]model.Element, error) {
 	s := strings.TrimSpace(string(raw))
 	if s == "" || s == "null" {
@@ -20,8 +25,14 @@ func ParseMessage(raw json.RawMessage, autoEscape bool) ([]model.Element, error)
 		if err := json.Unmarshal(raw, &text); err != nil {
 			return nil, fmt.Errorf("message: %w", err)
 		}
-		if autoEscape || !strings.Contains(text, "[CQ:") {
+		if len(text) > maxMessageStringBytes {
+			return nil, fmt.Errorf("message string exceeds %d bytes", maxMessageStringBytes)
+		}
+		if autoEscape {
 			return []model.Element{{Type: model.ElemText, Text: text}}, nil
+		}
+		if !strings.Contains(text, "[CQ:") {
+			return []model.Element{{Type: model.ElemText, Text: UnescapeText(text)}}, nil
 		}
 		return fromCQ(text), nil
 	case '{':
@@ -41,6 +52,9 @@ func ParseMessage(raw json.RawMessage, autoEscape bool) ([]model.Element, error)
 		var many []rawSegment
 		if err := json.Unmarshal(raw, &many); err != nil {
 			return nil, fmt.Errorf("message array: %w", err)
+		}
+		if len(many) > maxMessageSegments {
+			return nil, fmt.Errorf("message array exceeds %d segments", maxMessageSegments)
 		}
 		out := make([]model.Element, 0, len(many))
 		for _, seg := range many {
@@ -149,7 +163,7 @@ func fromCQ(text string) []model.Element {
 	segs := ParseCQ(text)
 	out := make([]model.Element, 0, len(segs))
 	for _, seg := range segs {
-		if seg.Type == "" {
+		if seg.Type == "" || seg.Type == "text" {
 			out = append(out, model.Element{Type: model.ElemText, Text: seg.Data["text"]})
 			continue
 		}
@@ -159,7 +173,7 @@ func fromCQ(text string) []model.Element {
 		}
 		el, ok, err := fromSegment(rawSegment{Type: seg.Type, Data: rawData})
 		if err != nil || !ok {
-			out = append(out, model.Element{Type: model.ElemText, Text: "[CQ:" + seg.Type + "]"})
+			out = append(out, model.Element{Type: model.ElemText, Text: FormatCQSegment(seg)})
 			continue
 		}
 		out = append(out, el)

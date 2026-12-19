@@ -229,7 +229,14 @@ function ser(v) {
     for (var i = 0; i < list.length; i++) {
       var g = list[i];
       if (!g) continue;
-      out.push({ groupCode: String(g.groupCode || ''), groupName: String(g.groupName || '') });
+      var memberCount = Number(g.memberCount || g.memberNum || 0);
+      var maxMember = Number(g.maxMember || g.maxMemberCount || g.maxMemberNum || 0);
+      out.push({
+        groupCode: String(g.groupCode || ''),
+        groupName: String(g.groupName || ''),
+        memberCount: isFinite(memberCount) && memberCount > 0 ? Math.floor(memberCount) : 0,
+        maxMember: isFinite(maxMember) && maxMember > 0 ? Math.floor(maxMember) : 0
+      });
     }
     return out;
   }
@@ -779,13 +786,18 @@ function ser(v) {
       });
       return out;
     },
-    qzoneCookies: function () {
+    qzoneCookies: function (domain) {
       var rq = __rq;
       var electron = null;
       try { electron = rq('electron'); } catch (e) {}
       var base = electron && electron.session;
       if (!base || !base.defaultSession) throw new Error('electron cookie store unavailable');
       var urls = ['https://qzone.qq.com', 'https://user.qzone.qq.com', 'https://h5.qzone.qq.com', 'https://ssl.ptlogin2.qq.com'];
+      var targetDomain = String(domain || '').trim();
+      if (targetDomain && /^[a-zA-Z0-9.-]+$/.test(targetDomain)) {
+        var extraUrl = 'https://' + targetDomain;
+        if (urls.indexOf(extraUrl) < 0) urls.unshift(extraUrl);
+      }
       var stores = [base.defaultSession];
       // QQ NT commonly keeps login cookies in a persistent partition instead
       // of Electron defaultSession. Probe known partition names and merge only
@@ -822,16 +834,17 @@ function ser(v) {
         req.on('error', reject);
       });
     },
-    qzonePSkey: function () {
+    qzonePSkey: function (domain) {
+      var targetDomain = String(domain || '').trim() || 'qzone.qq.com';
       var s = sess();
       if (!s || typeof s.getTipOffService !== 'function') throw new Error('tip-off service unavailable');
       var svc = s.getTipOffService();
       if (!svc || typeof svc.getPskey !== 'function') throw new Error('pskey unavailable');
-      var r = svc.getPskey(['qzone.qq.com'], true);
+      var r = svc.getPskey([targetDomain], true);
       var pick = function (v) {
         var m = v && (v.domainPskeyMap || v.pskeyMap || v);
         if (!m) return '';
-        var x = (typeof m.get === 'function') ? m.get('qzone.qq.com') : m['qzone.qq.com'];
+        var x = (typeof m.get === 'function') ? m.get(targetDomain) : m[targetDomain];
         return String(x || '');
       };
       return r && typeof r.then === 'function' ? r.then(pick) : pick(r);

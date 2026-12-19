@@ -22,8 +22,10 @@ type Friend struct {
 
 // Group is one entry of the group list.
 type Group struct {
-	Code int64
-	Name string
+	Code        int64
+	Name        string
+	MemberCount int32
+	MaxMember   int32
 }
 
 // GroupMember is one member as the group service reports it.
@@ -153,8 +155,10 @@ func (s *Service) profileNames(ctx context.Context, uids []string) map[string]pr
 func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 	var reply struct {
 		Groups []struct {
-			GroupCode string `json:"groupCode"`
-			GroupName string `json:"groupName"`
+			GroupCode   string `json:"groupCode"`
+			GroupName   string `json:"groupName"`
+			MemberCount int32  `json:"memberCount"`
+			MaxMember   int32  `json:"maxMember"`
 		} `json:"groups"`
 		Err string `json:"err"`
 	}
@@ -166,7 +170,12 @@ func (s *Service) Groups(ctx context.Context, force bool) ([]Group, error) {
 	}
 	out := make([]Group, 0, len(reply.Groups))
 	for _, g := range reply.Groups {
-		out = append(out, Group{Code: parseNumericID(g.GroupCode), Name: g.GroupName})
+		out = append(out, Group{
+			Code:        parseNumericID(g.GroupCode),
+			Name:        g.GroupName,
+			MemberCount: g.MemberCount,
+			MaxMember:   g.MaxMember,
+		})
 	}
 	return out, nil
 }

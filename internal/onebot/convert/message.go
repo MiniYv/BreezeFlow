@@ -44,6 +44,7 @@ func (p *Projector) message(ev model.Event) (map[string]any, error) {
 	// different namespace than this event (private sent vs received), so each
 	// candidate is verified against the store when a lookup is wired.
 	elems := ev.Elements
+	cloned := false
 	for i, el := range elems {
 		if el.Type != model.ElemReply || el.ReplyMsgID != 0 || el.ReplySeq <= 0 {
 			continue
@@ -53,6 +54,10 @@ func (p *Projector) message(ev model.Event) (map[string]any, error) {
 			id := model.MessageID(el.ReplySeq, session, ns)
 			if p.replyLookup != nil && !p.replyLookup(id) {
 				continue
+			}
+			if !cloned {
+				elems = append([]model.Element(nil), elems...)
+				cloned = true
 			}
 			elems[i].ReplyMsgID = id
 			break

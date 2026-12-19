@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Server answers MCP requests. It holds no tool list: every tools/list call asks
@@ -108,13 +109,13 @@ func mustMarshal(v any) []byte {
 // ErrUnknownTool is returned by a host that does not know the requested name.
 var ErrUnknownTool = errors.New("unknown tool")
 
-// SchemaFromParams builds a JSON schema from a flat parameter list. Every entry
-// is a primitive or an array, which is all OneBot actions use.
+// SchemaFromParams builds a JSON schema from a flat parameter list.
+// Supports primitive types, typed arrays (e.g. "string[]"), and union types (e.g. "string|array").
 func SchemaFromParams(params []Param) map[string]any {
 	props := map[string]any{}
 	required := make([]string, 0, len(params))
 	for _, p := range params {
-		prop := map[string]any{"type": jsonType(p.Type)}
+		prop := schemaForType(p.Type)
 		if p.Desc != "" {
 			prop["description"] = p.Desc
 		}
@@ -138,11 +139,49 @@ type Param struct {
 	Desc     string
 }
 
+func schemaForType(raw string) map[string]any {
+	t := strings.TrimSpace(raw)
+	if strings.Contains(t, "|") {
+		parts := strings.Split(t, "|")
+		branches := make([]map[string]any, 0, len(parts))
+		seen := make(map[string]bool, len(parts))
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			sub := schemaForType(part)
+			key, _ := json.Marshal(sub)
+			if seen[string(key)] {
+				continue
+			}
+			seen[string(key)] = true
+			branches = append(branches, sub)
+		}
+		if len(branches) == 1 {
+			return branches[0]
+		}
+		if len(branches) > 1 {
+			return map[string]any{"anyOf": branches}
+		}
+	}
+	if strings.HasSuffix(t, "[]") {
+		elem := strings.TrimSpace(strings.TrimSuffix(t, "[]"))
+		return map[string]any{
+			"type":  "array",
+			"items": schemaForType(elem),
+		}
+	}
+	return map[string]any{"type": jsonType(t)}
+}
+
 // jsonType folds the action layer's loose type words onto JSON schema types.
 func jsonType(t string) string {
-	switch t {
-	case "integer", "number":
-		return t
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "integer", "int", "int32", "int64":
+		return "integer"
+	case "number", "float", "float64":
+		return "number"
 	case "boolean", "bool":
 		return "boolean"
 	case "array":

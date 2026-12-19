@@ -22,7 +22,17 @@ func (e *Engine) registerActions() {
 
 func (e *Engine) Execute(ctx context.Context, req model.ActionRequest) (res model.ActionResult) {
 	e.actionsIn.Add(1)
-	entry, ok := e.registry.Resolve(req.Action)
+	if req.Action == "" {
+		e.actionsFail.Add(1)
+		e.noteFailure("", model.RetBadRequest, "action is required")
+		return model.Fail(model.RetBadRequest, "action is required").WithEcho(req.Echo)
+	}
+	if len(req.Action) > maxActionNameLen {
+		e.actionsFail.Add(1)
+		e.noteFailure(req.Action[:maxActionNameLen], model.RetBadRequest, "action name too long")
+		return model.Fail(model.RetBadRequest, "action name exceeds %d characters", maxActionNameLen).WithEcho(req.Echo)
+	}
+	entry, _, async, ok := e.resolveAction(req.Action)
 	if !ok {
 		e.actionsFail.Add(1)
 		e.noteFailure(req.Action, model.RetUnknownAction, "unknown action")
@@ -33,6 +43,17 @@ func (e *Engine) Execute(ctx context.Context, req model.ActionRequest) (res mode
 				req.Action, model.RetUnknownAction, "unknown action")
 		}
 		return model.Fail(model.RetUnknownAction, "unknown action: %s", req.Action).WithEcho(req.Echo)
+	}
+	if async {
+		if !e.dispatchAsync(ctx, req.Action, entry, req.Params) {
+			e.actionsFail.Add(1)
+			e.noteFailure(req.Action, model.RetFailed, "async action queue full")
+			if e.log != nil {
+				e.log.Warnf("action %s rejected: async capacity (%d) saturated", req.Action, maxAsyncConcurrency)
+			}
+			return model.Fail(model.RetFailed, "async action queue full").WithEcho(req.Echo)
+		}
+		return model.Async().WithEcho(req.Echo)
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -67,9 +88,9 @@ func (e *Engine) MessageFormat() string { return e.cfg.MessageFormat }
 // and leave through the real pipe, so no second client competes for the pipe.
 func (e *Engine) InjectEvent(ev model.Event) { e.Event(ev) }
 
-// HasAction reports whether the registry knows this action name (or an alias).
+// HasAction reports whether the registry knows this action name (or an alias / suffix).
 func (e *Engine) HasAction(name string) bool {
-	_, ok := e.registry.Resolve(name)
+	_, _, _, ok := e.resolveAction(name)
 	return ok
 }
 
@@ -301,10 +322,18 @@ func (e *Engine) projectWith(ev model.Event, format string) (map[string]any, err
 func (e *Engine) ExecuteJSON(ctx context.Context, raw []byte) model.ActionResult {
 	var req model.ActionRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return model.Fail(model.RetBadRequest, "invalid json: %v", err)
+		var partial struct {
+			Echo json.RawMessage `json:"echo"`
+		}
+		_ = json.Unmarshal(raw, &partial)
+		return model.Fail(model.RetBadRequest, "invalid json: %v", err).WithEcho(partial.Echo)
 	}
+	req.Action = strings.TrimSpace(req.Action)
 	if req.Action == "" {
-		return model.Fail(model.RetBadRequest, "action is required")
+		return model.Fail(model.RetBadRequest, "action is required").WithEcho(req.Echo)
+	}
+	if len(req.Action) > maxActionNameLen {
+		return model.Fail(model.RetBadRequest, "action name exceeds %d characters", maxActionNameLen).WithEcho(req.Echo)
 	}
 	return e.Execute(ctx, req)
 }

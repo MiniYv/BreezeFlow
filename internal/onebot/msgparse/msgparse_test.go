@@ -2,8 +2,10 @@ package msgparse
 
 import (
 	"encoding/json"
+	"math/rand"
 	"strings"
 	"testing"
+	"time"
 
 	"obrt/internal/model"
 )
@@ -144,5 +146,178 @@ func TestToSegmentsSkipsUnknown(t *testing.T) {
 	}
 	if segs[0]["type"] != "text" {
 		t.Fatalf("segment: %+v", segs[0])
+	}
+}
+
+func TestEscapeTextDoesNotEscapeComma(t *testing.T) {
+	if got := EscapeText("a,b&[c]"); got != "a,b&amp;&#91;c&#93;" {
+		t.Fatalf("EscapeText mismatch: got %q", got)
+	}
+	if got := EscapeValue("a,b&[c]"); got != "a&#44;b&amp;&#91;c&#93;" {
+		t.Fatalf("EscapeValue mismatch: got %q", got)
+	}
+}
+
+func TestUnescapeSinglePassNoDoubleUnescape(t *testing.T) {
+	if got := UnescapeText("&amp;#91;c&#93;&amp;amp;"); got != "&#91;c]&amp;" {
+		t.Fatalf("UnescapeText double-unescaped: got %q", got)
+	}
+	if got := UnescapeText("a,b &#44; &amp;#91;x&#93;"); got != "a,b &#44; &#91;x]" {
+		t.Fatalf("UnescapeText comma/entity mismatch: got %q", got)
+	}
+	if got := UnescapeValue("&amp;#44;&amp;#91;&#44;&#91;&#93;"); got != "&#44;&#91;,[]" {
+		t.Fatalf("UnescapeValue double-unescaped: got %q", got)
+	}
+}
+
+func TestParseMessageUnescapesPlainTextWithoutCQ(t *testing.T) {
+	elems, err := ParseMessage(json.RawMessage(`"a,b &amp;#91;c&#93;"`), false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(elems) != 1 || elems[0].Type != model.ElemText || elems[0].Text != "a,b &#91;c]" {
+		t.Fatalf("plain text without [CQ: must still be unescaped in single pass: %+v", elems)
+	}
+
+	literal, err := ParseMessage(json.RawMessage(`"a,b &amp;#91;c&#93;"`), true)
+	if err != nil {
+		t.Fatalf("parse autoEscape: %v", err)
+	}
+	if len(literal) != 1 || literal[0].Text != "a,b &amp;#91;c&#93;" {
+		t.Fatalf("auto_escape=true must preserve literal text: %+v", literal)
+	}
+}
+
+func TestParseCQUnknownTypePreservesParamsAndSkipsDangerousKeys(t *testing.T) {
+	raw := "[CQ:custom_x,foo=a&#44;b,bar=1,__proto__=polluted,constructor=bad,prototype=evil]"
+	segs := ParseCQ(raw)
+	if len(segs) != 1 {
+		t.Fatalf("want 1 segment, got %d: %+v", len(segs), segs)
+	}
+	if segs[0].Type != "custom_x" {
+		t.Fatalf("want type custom_x, got %q", segs[0].Type)
+	}
+	if len(segs[0].Data) != 2 || segs[0].Data["foo"] != "a,b" || segs[0].Data["bar"] != "1" {
+		t.Fatalf("unexpected data map: %+v", segs[0].Data)
+	}
+
+	elems, err := ParseMessage(json.RawMessage(`"`+raw+`"`), false)
+	if err != nil {
+		t.Fatalf("ParseMessage: %v", err)
+	}
+	if len(elems) != 1 || elems[0].Type != model.ElemText {
+		t.Fatalf("unexpected elems: %+v", elems)
+	}
+	wantText := "[CQ:custom_x,foo=a&#44;b,bar=1]"
+	if elems[0].Text != wantText {
+		t.Fatalf("unknown CQ params lost:\n got %q\nwant %q", elems[0].Text, wantText)
+	}
+}
+
+func TestRenderCQPreservesCommasInTextAndEscapesInValues(t *testing.T) {
+	elems := []model.Element{
+		{Type: model.ElemText, Text: "hello, world & [ok]"},
+		{Type: model.ElemFile, FileID: "dir/a,b.pdf", Name: "report,1.pdf"},
+		{Type: model.ElemJSON, Text: `{"a":1,"b":2}`},
+	}
+	rendered := RenderCQ(elems)
+	want := `hello, world &amp; &#91;ok&#93;[CQ:file,file=dir/a&#44;b.pdf,name=report&#44;1.pdf][CQ:json,data={"a":1&#44;"b":2}]`
+	if rendered != want {
+		t.Fatalf("RenderCQ mismatch:\n got %q\nwant %q", rendered, want)
+	}
+
+	quoted, err := json.Marshal(rendered)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	back, err := ParseMessage(quoted, false)
+	if err != nil {
+		t.Fatalf("re-parse: %v", err)
+	}
+	if len(back) != 3 ||
+		back[0].Text != "hello, world & [ok]" ||
+		back[1].FileID != "dir/a,b.pdf" || back[1].Name != "report,1.pdf" ||
+		back[2].Text != `{"a":1,"b":2}` {
+		t.Fatalf("round-trip mismatch: %+v", back)
+	}
+}
+
+func TestParseCQMalformedThenValidTag(t *testing.T) {
+	segs := ParseCQ("[CQ:a,bad[CQ:at,qq=42]tail")
+	if len(segs) != 3 {
+		t.Fatalf("want 3 segs, got %d: %+v", len(segs), segs)
+	}
+	if segs[0].Type != "text" || segs[0].Data["text"] != "[CQ:a,bad" {
+		t.Fatalf("seg0: %+v", segs[0])
+	}
+	if segs[1].Type != "at" || segs[1].Data["qq"] != "42" {
+		t.Fatalf("seg1: %+v", segs[1])
+	}
+	if segs[2].Type != "text" || segs[2].Data["text"] != "tail" {
+		t.Fatalf("seg2: %+v", segs[2])
+	}
+}
+
+func TestParseCQLinearTimeStress(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"unclosed-55k", "[CQ:image,file=" + strings.Repeat("a", 55000)},
+		{"repeated-unclosed-3600", strings.Repeat("[CQ:at,qq=12345", 3600)},
+		{"malformed-tail-13k", "[CQ:record" + strings.Repeat(",k=v", 13000) + ",!malformed]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			segs := ParseCQ(tc.input)
+			elapsed := time.Since(start)
+			if len(segs) != 1 || segs[0].Type != "text" {
+				t.Fatalf("expected 1 text segment, got %d: %+v", len(segs), segs)
+			}
+			if elapsed >= 50*time.Millisecond {
+				t.Fatalf("ParseCQ took %v (>= 50ms) on %s", elapsed, tc.name)
+			}
+		})
+	}
+}
+
+func TestParseMessageLimits(t *testing.T) {
+	oversized := `"` + strings.Repeat("x", maxMessageStringBytes+1) + `"`
+	if _, err := ParseMessage(json.RawMessage(oversized), false); err == nil {
+		t.Fatal("oversized string message must be rejected")
+	}
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := 0; i <= maxMessageSegments; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"type":"text","data":{"text":"a"}}`)
+	}
+	b.WriteByte(']')
+	if _, err := ParseMessage(json.RawMessage(b.String()), false); err == nil {
+		t.Fatal("oversized segment array must be rejected")
+	}
+}
+
+func TestEscapeUnescapeProperty(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261219))
+	tokens := []string{"a", ",", "[", "]", "&", "&amp;", "&#91;", "&#93;", "&#44;", "[CQ:", "=", "!"}
+	for iter := 0; iter < 500; iter++ {
+		var b strings.Builder
+		n := rng.Intn(32)
+		for i := 0; i < n; i++ {
+			b.WriteString(tokens[rng.Intn(len(tokens))])
+		}
+		s := b.String()
+		if got := UnescapeText(EscapeText(s)); got != s {
+			t.Fatalf("text round-trip failed for %q: got %q", s, got)
+		}
+		if got := UnescapeValue(EscapeValue(s)); got != s {
+			t.Fatalf("value round-trip failed for %q: got %q", s, got)
+		}
+		// ParseCQ must never panic on arbitrary adversarial token mixes.
+		_ = ParseCQ(s)
 	}
 }

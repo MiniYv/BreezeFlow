@@ -46,16 +46,19 @@ func messageActions(deps Deps) []def {
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
 				userID, _ := b.Int("user_id", actionkit.Positive())
+				if !b.Has("user_id") {
+					b.Required("user_id")
+				}
 				groupID := b.IntDefault("group_id", 0, actionkit.NonNegative())
 				elements, ok := parseMessageField(b, p)
+				autoEscape := b.BoolDefault("auto_escape", false)
 				if b.Failed() {
 					return model.Fail(model.RetBadRequest, "%s", b.Error())
 				}
 				if !ok {
 					return model.Fail(model.RetBadRequest, "message is required")
 				}
-				req := model.SendRequest{PeerID: userID, Elements: elements,
-					AutoEscape: b.BoolDefault("auto_escape", false)}
+				req := model.SendRequest{PeerID: userID, Elements: elements, AutoEscape: autoEscape}
 				if groupID > 0 {
 					req.TempGroupID = groupID
 				}
@@ -131,9 +134,12 @@ func messageActions(deps Deps) []def {
 				Summary: "获取群历史消息",
 				Params: []ParamDoc{
 					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
-					{Name: "count", Type: "integer", Required: false, Desc: "条数，默认 20，上限 200"},
+					{Name: "count", Type: "integer", Required: false, Desc: "条数，默认 20，范围 1..200"},
+					{Name: "message_seq", Type: "integer", Required: false, Desc: "起始消息序号（可选）"},
+					{Name: "message_id", Type: "integer", Required: false, Desc: "起始消息 ID（可选）"},
+					{Name: "reverse_order", Type: "boolean", Required: false, Desc: "是否倒序返回（兼容 reverseOrder）"},
 				},
-				Returns: "{\"messages\": [消息对象...]}（最新在前，与实时事件同格式）",
+				Returns: "{\"messages\": [消息对象...]}（默认最新在前，与实时事件同格式）",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				return runGroupHistory(ctx, deps, p)
@@ -145,9 +151,12 @@ func messageActions(deps Deps) []def {
 				Summary: "获取私聊历史消息",
 				Params: []ParamDoc{
 					{Name: "user_id", Type: "integer", Required: true, Desc: "QQ 号"},
-					{Name: "count", Type: "integer", Required: false, Desc: "条数，默认 20，上限 200"},
+					{Name: "count", Type: "integer", Required: false, Desc: "条数，默认 20，范围 1..200"},
+					{Name: "message_seq", Type: "integer", Required: false, Desc: "起始消息序号（可选）"},
+					{Name: "message_id", Type: "integer", Required: false, Desc: "起始消息 ID（可选）"},
+					{Name: "reverse_order", Type: "boolean", Required: false, Desc: "是否倒序返回（兼容 reverseOrder）"},
 				},
-				Returns: "{\"messages\": [消息对象...]}（最新在前，与实时事件同格式）",
+				Returns: "{\"messages\": [消息对象...]}（默认最新在前，与实时事件同格式）",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				return runPrivateHistory(ctx, deps, p)
@@ -278,27 +287,123 @@ func hostFailure(err error) model.ActionResult {
 	}
 }
 
+const (
+	historyDefaultCount = 20
+	historyMinCount     = 1
+	historyMaxCount     = 200
+)
+
+type historyQuery struct {
+	count        int
+	anchorSeq    int64
+	anchorMsgID  int32
+	hasAnchorID  bool
+	reverseOrder bool
+}
+
+func parseHistoryQuery(b *actionkit.Builder, deps Deps) historyQuery {
+	n := historyDefaultCount
+	if b.Has("count") {
+		c, _ := b.Int("count", actionkit.AllowNegative())
+		if c < historyMinCount {
+			n = historyMinCount
+		} else if c > historyMaxCount {
+			n = historyMaxCount
+		} else {
+			n = int(c)
+		}
+	}
+	seq := b.IntDefault("message_seq", 0, actionkit.NonNegative())
+	msgID, hasMsgID := b.Int("message_id", actionkit.AllowNegative())
+	reverseOrder := false
+	if b.Has("reverse_order") {
+		reverseOrder = b.BoolDefault("reverse_order", false)
+	} else if b.Has("reverseOrder") {
+		reverseOrder = b.BoolDefault("reverseOrder", false)
+	}
+	if seq == 0 && hasMsgID && msgID != 0 {
+		if rec, ok := deps.Lookup(int32(msgID)); ok && rec.Seq > 0 {
+			seq = rec.Seq
+		}
+	}
+	return historyQuery{
+		count:        n,
+		anchorSeq:    seq,
+		anchorMsgID:  int32(msgID),
+		hasAnchorID:  hasMsgID && msgID != 0,
+		reverseOrder: reverseOrder,
+	}
+}
+
+func (q historyQuery) fetchCount() int {
+	if q.anchorSeq > 0 || q.hasAnchorID {
+		return historyMaxCount
+	}
+	return q.count
+}
+
+func applyHistoryQuery(list []map[string]any, q historyQuery) []map[string]any {
+	if q.anchorSeq > 0 {
+		filtered := make([]map[string]any, 0, min(len(list), q.count))
+		for _, m := range list {
+			if seq, ok := jsonInt64(m["message_seq"]); ok && seq > 0 && seq > q.anchorSeq {
+				continue
+			}
+			filtered = append(filtered, m)
+			if len(filtered) >= q.count {
+				break
+			}
+		}
+		list = filtered
+	} else if q.hasAnchorID {
+		for idx, m := range list {
+			if id, ok := jsonInt64(m["message_id"]); ok && int32(id) == q.anchorMsgID {
+				list = list[idx:]
+				break
+			}
+		}
+		if len(list) > q.count {
+			list = list[:q.count]
+		}
+	}
+	if q.reverseOrder && len(list) > 1 {
+		for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+			list[i], list[j] = list[j], list[i]
+		}
+	}
+	return list
+}
+
+func jsonInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	default:
+		return 0, false
+	}
+}
+
 // runGroupHistory answers a history request with the newest messages of a group.
 //
-// History is addressed by group plus a count, not by message id: a consumer pages
-// backwards from "now", which is the only way history is ever asked for. The
-// elements come back projected exactly like live messages, so an @ stays an at
-// segment and get_msg on any returned id answers with the real body.
+// History is addressed by group plus a bounded count (1..200), with optional
+// message_seq/message_id anchor and reverse_order/reverseOrder sorting.
 func runGroupHistory(ctx context.Context, deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	b := actionkit.New(p)
-	groupID, _ := b.Int("group_id")
-	count, _ := b.Int("count")
+	groupID, _ := b.Int("group_id", actionkit.Positive())
+	if !b.Has("group_id") {
+		b.Required("group_id")
+	}
+	q := parseHistoryQuery(b, deps)
 	if b.Failed() {
 		return model.Fail(model.RetBadRequest, "%s", b.Error())
 	}
-	if groupID <= 0 {
-		return model.Fail(model.RetBadRequest, "group_id: is required")
-	}
-	n := int(count)
-	if n <= 0 {
-		n = 20
-	}
-	msgs, err := deps.History(ctx, groupID, n)
+	msgs, err := deps.History(ctx, groupID, q.fetchCount())
 	if err != nil {
 		return model.Fail(model.RetFailed, "history: %v", err)
 	}
@@ -306,6 +411,7 @@ func runGroupHistory(ctx context.Context, deps Deps, p map[string]json.RawMessag
 	if err != nil {
 		return model.Fail(model.RetInternal, "history: %v", err)
 	}
+	list = applyHistoryQuery(list, q)
 	return model.OK(map[string]any{"messages": list})
 }
 
@@ -395,6 +501,9 @@ func minimalMsgPayload(rec model.MessageRecord) map[string]any {
 func runDeleteMsg(ctx context.Context, deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	b := actionkit.New(p)
 	id, _ := b.Int("message_id", actionkit.AllowNegative())
+	if !b.Has("message_id") {
+		b.Required("message_id")
+	}
 	if b.Failed() {
 		return model.Fail(model.RetBadRequest, "%s", b.Error())
 	}
@@ -438,19 +547,15 @@ func historyList(msgs any) ([]map[string]any, error) {
 
 func runPrivateHistory(ctx context.Context, deps Deps, p map[string]json.RawMessage) model.ActionResult {
 	b := actionkit.New(p)
-	userID, _ := b.Int("user_id")
-	count, _ := b.Int("count")
+	userID, _ := b.Int("user_id", actionkit.Positive())
+	if !b.Has("user_id") {
+		b.Required("user_id")
+	}
+	q := parseHistoryQuery(b, deps)
 	if b.Failed() {
 		return model.Fail(model.RetBadRequest, "%s", b.Error())
 	}
-	if userID <= 0 {
-		return model.Fail(model.RetBadRequest, "user_id: is required")
-	}
-	n := int(count)
-	if n <= 0 {
-		n = 20
-	}
-	msgs, err := deps.PrivateHistory(ctx, userID, n)
+	msgs, err := deps.PrivateHistory(ctx, userID, q.fetchCount())
 	if err != nil {
 		return model.Fail(model.RetFailed, "history: %v", err)
 	}
@@ -458,6 +563,7 @@ func runPrivateHistory(ctx context.Context, deps Deps, p map[string]json.RawMess
 	if err != nil {
 		return model.Fail(model.RetInternal, "history: %v", err)
 	}
+	list = applyHistoryQuery(list, q)
 	return model.OK(map[string]any{"messages": list})
 }
 

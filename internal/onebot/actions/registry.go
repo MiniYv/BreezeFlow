@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"sync"
 
 	"obrt/internal/model"
 )
@@ -85,6 +86,9 @@ func Build(deps Deps) *Registry {
 	r.addAll(groupActions(deps))
 	r.addAll(qzoneActions(deps))
 	r.addAll(profileActions(deps))
+	r.addAll(credentialActions(deps))
+	r.addAll(mediaActions(deps))
+	r.addAll(quickOperationActions(deps))
 	sort.Slice(r.docs, func(i, j int) bool { return r.docs[i].Name < r.docs[j].Name })
 	return r
 }
@@ -119,11 +123,22 @@ func (r *Registry) Names() []string {
 	return out
 }
 
-// actionCatalog renders the registry as plain data an outer adapter can consume
-// without importing this package: name, category, summary, kind and parameters.
-func actionCatalog(deps Deps) []map[string]any {
-	r := Build(deps)
-	docs := r.Docs()
+var (
+	catalogOnce   sync.Once
+	cachedCatalog []map[string]any
+)
+
+// actionCatalog renders the static registry metadata once and caches it,
+// avoiding rebuilding the entire action table on every bf_list_actions call.
+func actionCatalog(_ Deps) []map[string]any {
+	catalogOnce.Do(func() {
+		r := Build(nil)
+		cachedCatalog = buildCatalog(r.Docs())
+	})
+	return cachedCatalog
+}
+
+func buildCatalog(docs []Doc) []map[string]any {
 	out := make([]map[string]any, 0, len(docs))
 	for _, d := range docs {
 		params := make([]map[string]any, 0, len(d.Params))
@@ -139,6 +154,11 @@ func actionCatalog(deps Deps) []map[string]any {
 		})
 	}
 	return out
+}
+
+// Catalog returns the cached action catalog for this registry.
+func (r *Registry) Catalog() []map[string]any {
+	return actionCatalog(r.deps)
 }
 
 func (r *Registry) Docs() []Doc { return r.docs }
@@ -166,6 +186,7 @@ var standardOneBot = map[string]bool{
 	"get_status":              true,
 	"get_version_info":        true,
 	"get_friend_list":         true,
+	"get_group_info":          true,
 	"get_group_list":          true,
 	"get_group_member_info":   true,
 	"get_group_member_list":   true,
@@ -182,10 +203,12 @@ var standardOneBot = map[string]bool{
 	"get_credentials":         true,
 	"get_record":              true,
 	"get_image":               true,
+	"get_file":                true,
 	"can_send_image":          true,
 	"can_send_record":         true,
 	"set_restart":             true,
 	"clean_cache":             true,
+	".handle_quick_operation": true,
 }
 
 // IsStandard reports whether an action name belongs to the OneBot v11 core.

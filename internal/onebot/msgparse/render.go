@@ -25,7 +25,7 @@ func RenderCQ(elems []model.Element) string {
 			b.WriteString(fmt.Sprintf("[CQ:reply,id=%d]", el.ReplyMsgID))
 			if el.ReplyMsgID == 0 && el.Text != "" {
 				b.WriteString("[CQ:text,text=")
-				b.WriteString(EscapeText(el.Text))
+				b.WriteString(EscapeValue(el.Text))
 				b.WriteString("]")
 			}
 		case model.ElemImage:
@@ -36,17 +36,17 @@ func RenderCQ(elems []model.Element) string {
 			writeFileSeg(&b, "video", el)
 		case model.ElemFile:
 			b.WriteString(fmt.Sprintf("[CQ:file,file=%s,name=%s]",
-				EscapeText(el.FileID), EscapeText(el.Name)))
+				EscapeValue(el.FileID), EscapeValue(el.Name)))
 		case model.ElemForward:
-			b.WriteString(fmt.Sprintf("[CQ:forward,id=%s]", EscapeText(el.FileID)))
+			b.WriteString(fmt.Sprintf("[CQ:forward,id=%s]", EscapeValue(el.FileID)))
 		case model.ElemJSON:
-			b.WriteString(fmt.Sprintf("[CQ:json,data=%s]", EscapeText(el.Text)))
+			b.WriteString(fmt.Sprintf("[CQ:json,data=%s]", EscapeValue(el.Text)))
 		case model.ElemXML:
-			b.WriteString(fmt.Sprintf("[CQ:xml,data=%s]", EscapeText(el.Text)))
+			b.WriteString(fmt.Sprintf("[CQ:xml,data=%s]", EscapeValue(el.Text)))
 		case model.ElemMarkdown:
-			b.WriteString(fmt.Sprintf("[CQ:markdown,content=%s]", EscapeText(el.Text)))
+			b.WriteString(fmt.Sprintf("[CQ:markdown,content=%s]", EscapeValue(el.Text)))
 		case model.ElemMface:
-			b.WriteString(fmt.Sprintf("[CQ:mface,emoji_id=%s]", EscapeText(el.EmojiID)))
+			b.WriteString(fmt.Sprintf("[CQ:mface,emoji_id=%s]", EscapeValue(el.EmojiID)))
 		case model.ElemPoke:
 			b.WriteString("[CQ:poke]")
 		}
@@ -62,7 +62,7 @@ func writeFileSeg(b *strings.Builder, kind string, el model.Element) {
 	if file == "" {
 		file = el.Name
 	}
-	fmt.Fprintf(b, "[CQ:%s,file=%s]", kind, EscapeText(file))
+	fmt.Fprintf(b, "[CQ:%s,file=%s]", kind, EscapeValue(file))
 }
 
 func ToSegments(elems []model.Element) []map[string]any {

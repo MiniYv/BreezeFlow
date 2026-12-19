@@ -2,7 +2,9 @@ package unit
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -102,13 +104,54 @@ func TestParseEmpty(t *testing.T) {
 func TestRenderCQRoundTrip(t *testing.T) {
 	t.Parallel()
 	elems := []model.Element{
-		{Type: model.ElemText, Text: "hello"},
+		{Type: model.ElemText, Text: "hello, world"},
 		{Type: model.ElemAt, UIN: 456},
 		{Type: model.ElemText, Text: "world"},
 	}
 	cq := msgparse.RenderCQ(elems)
+	assert.Contains(t, cq, "hello, world", "plain text commas must not be escaped")
 	parsed, err := msgparse.ParseMessage(json.RawMessage(`"`+cq+`"`), false)
 	require.NoError(t, err)
 	diff := cmp.Diff(elems, parsed)
 	assert.Empty(t, diff, "round-trip mismatch")
+}
+
+func TestPlainTextUnescapeAndNoDoubleUnescape(t *testing.T) {
+	t.Parallel()
+	raw := json.RawMessage(`"a,b &amp;#91;c&#93;"`)
+	elems, err := msgparse.ParseMessage(raw, false)
+	require.NoError(t, err)
+	require.Len(t, elems, 1)
+	assert.Equal(t, "a,b &#91;c]", elems[0].Text)
+}
+
+func TestUnknownCQPreservesParameters(t *testing.T) {
+	t.Parallel()
+	segs := msgparse.ParseCQ("[CQ:custom_x,foo=a&#44;b,bar=1]")
+	require.Len(t, segs, 1)
+	assert.Equal(t, "custom_x", segs[0].Type)
+	assert.Equal(t, map[string]string{"foo": "a,b", "bar": "1"}, segs[0].Data)
+}
+
+func TestParseCQStressLinearTime(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"unclosed-55k", "[CQ:image,file=" + strings.Repeat("a", 55000)},
+		{"repeated-unclosed-3600", strings.Repeat("[CQ:at,qq=12345", 3600)},
+		{"malformed-tail-13k", "[CQ:record" + strings.Repeat(",k=v", 13000) + ",!malformed]"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			segs := msgparse.ParseCQ(tc.in)
+			assert.Less(t, time.Since(start), 50*time.Millisecond)
+			require.Len(t, segs, 1)
+			assert.Equal(t, "text", segs[0].Type)
+		})
+	}
 }

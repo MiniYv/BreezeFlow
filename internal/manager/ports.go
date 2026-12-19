@@ -843,7 +843,7 @@ func (l *qqLink) Groups(ctx context.Context, force bool) ([]model.Group, error) 
 	}
 	out := make([]model.Group, 0, len(list))
 	for _, g := range list {
-		out = append(out, model.Group{Code: g.Code, Name: g.Name})
+		out = append(out, model.Group{Code: g.Code, Name: g.Name, MemberCount: g.MemberCount, MaxMember: g.MaxMember})
 	}
 	return out, nil
 }

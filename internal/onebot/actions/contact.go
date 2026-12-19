@@ -36,22 +36,65 @@ func contactActions(deps Deps) []def {
 			doc: Doc{
 				Name: "get_group_list", Category: "账号",
 				Summary: "群列表",
-				Returns: "[{ group_id, group_name }]",
+				Params:  []ParamDoc{{Name: "no_cache", Type: "boolean", Desc: "不使用缓存"}},
+				Returns: "[{ group_id, group_name, member_count, max_member_count }]",
 			},
 			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
 				b := actionkit.New(p)
 				force := b.BoolDefault("no_cache", false)
+				if b.Failed() {
+					return model.Fail(model.RetBadRequest, "%s", b.Error())
+				}
 				list, err := deps.Groups(ctx, force)
 				if err != nil {
 					return hostFailure(err)
 				}
 				out := make([]map[string]any, 0, len(list))
 				for _, g := range list {
-					out = append(out, map[string]any{
-						"group_id": g.Code, "group_name": g.Name,
-					})
+					out = append(out, groupPayload(g))
 				}
 				return model.OK(out)
+			},
+		},
+		{
+			doc: Doc{
+				Name: "get_group_info", Category: "账号",
+				Summary: "群信息",
+				Params: []ParamDoc{
+					{Name: "group_id", Type: "integer", Required: true, Desc: "群号"},
+					{Name: "no_cache", Type: "boolean", Desc: "不使用缓存"},
+				},
+				Returns: "{ group_id, group_name, member_count, max_member_count }",
+			},
+			run: func(ctx context.Context, p map[string]json.RawMessage) model.ActionResult {
+				b := actionkit.New(p)
+				groupID, _ := b.Int("group_id", actionkit.Positive())
+				if !b.Has("group_id") {
+					b.Required("group_id")
+				}
+				force := b.BoolDefault("no_cache", false)
+				if b.Failed() {
+					return model.Fail(model.RetBadRequest, "%s", b.Error())
+				}
+				list, err := deps.Groups(ctx, force)
+				if err != nil {
+					return hostFailure(err)
+				}
+				for _, g := range list {
+					if g.Code == groupID {
+						return model.OK(groupPayload(g))
+					}
+				}
+				if !force {
+					if refreshed, rerr := deps.Groups(ctx, true); rerr == nil {
+						for _, g := range refreshed {
+							if g.Code == groupID {
+								return model.OK(groupPayload(g))
+							}
+						}
+					}
+				}
+				return model.Fail(model.RetFailed, "group not found: %d", groupID)
 			},
 		},
 		{
@@ -124,6 +167,16 @@ func contactActions(deps Deps) []def {
 				return model.OK(memberPayload(groupID, m))
 			},
 		},
+	}
+}
+
+// groupPayload projects one group into the OneBot v11 shape.
+func groupPayload(g model.Group) map[string]any {
+	return map[string]any{
+		"group_id":         g.Code,
+		"group_name":       g.Name,
+		"member_count":     g.MemberCount,
+		"max_member_count": g.MaxMember,
 	}
 }
 

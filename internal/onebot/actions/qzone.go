@@ -15,40 +15,60 @@ type qzoneDeps interface{ QzoneProvider() qzone.Provider }
 
 func qzoneActions(deps Deps) []def {
 	run := func(ctx context.Context, p map[string]json.RawMessage, action string) model.ActionResult {
-		b := actionkit.New(p)
-		str := func(k string, required bool) string {
-			v, _ := b.Str(k)
-			if required && v == "" {
-				b.Required(k)
-			}
-			return strings.TrimSpace(v)
+		qd, ok := deps.(qzoneDeps)
+		if !ok || qd.QzoneProvider() == nil {
+			return model.Fail(model.RetFailed, "qzone disabled or QQ session offline")
 		}
-		integer := func(k string, d int64) int64 {
+		q := qd.QzoneProvider()
+
+		b := actionkit.New(p)
+		var paramErr string
+		noteErr := func(msg string) {
+			if paramErr == "" {
+				paramErr = msg
+			}
+		}
+		str := func(k string, required bool) string {
+			v, present := b.Str(k)
+			v = strings.TrimSpace(v)
+			if required && v == "" {
+				if !present {
+					b.Required(k)
+				} else {
+					noteErr(k + ": is required")
+				}
+			}
+			return v
+		}
+		integer := func(k string, d int64, opts ...actionkit.Opt) int64 {
 			if !b.Has(k) {
 				return d
 			}
-			v, _ := b.Int(k)
+			v, _ := b.Int(k, opts...)
 			return v
 		}
 		list := func(k string) []string {
 			var v []string
 			if b.Has(k) {
 				if err := json.Unmarshal(p[k], &v); err != nil {
-					b.Required(k)
+					noteErr(k + ": must be a string array")
 				}
 			}
 			return v
 		}
+		checkFailed := func() (model.ActionResult, bool) {
+			if b.Failed() {
+				return model.Fail(model.RetBadRequest, "%s", b.Error()), true
+			}
+			if paramErr != "" {
+				return model.Fail(model.RetBadRequest, "%s", paramErr), true
+			}
+			return model.ActionResult{}, false
+		}
+
 		uin, _ := deps.Identity()
 		self := strconvFormat(uin)
-		if b.Failed() {
-			return model.Fail(model.RetBadRequest, "%s", b.Error())
-		}
-		qd, ok := deps.(qzoneDeps)
-		if !ok || qd.QzoneProvider() == nil {
-			return model.Fail(model.RetFailed, "qzone disabled or QQ session offline")
-		}
-		q := qd.QzoneProvider()
+
 		var res qzone.Response
 		var err error
 		switch action {
@@ -57,8 +77,11 @@ func qzoneActions(deps Deps) []def {
 			if u == "" {
 				u = self
 			}
-			pos := int(integer("pos", 0))
-			n := int(integer("num", 20))
+			pos := int(integer("pos", 0, actionkit.AllowNegative()))
+			n := int(integer("num", 20, actionkit.AllowNegative()))
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
 			if pos < 0 || n < 1 || n > 100 {
 				return model.Fail(model.RetBadRequest, "pos must be non-negative and num in 1..100")
 			}
@@ -69,26 +92,48 @@ func qzoneActions(deps Deps) []def {
 				u = self
 			}
 			tid := str("tid", true)
-			res, err = q.Detail(ctx, u, tid, int(integer("num", 20)))
+			n := int(integer("num", 20, actionkit.Positive()))
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
+			res, err = q.Detail(ctx, u, tid, n)
 		case "get_qzone_profile":
 			u := str("uin", false)
 			if u == "" {
 				u = self
 			}
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
 			res, err = q.Profile(ctx, u)
 		case "send_qzone_msg":
 			content := str("content", true)
 			right := int(integer("ugc_right", 64))
-			res, err = q.PublishText(ctx, content, right, list("target_uins"))
+			targets := list("target_uins")
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
+			res, err = q.PublishText(ctx, content, right, targets)
 		case "send_qzone_msg_full":
 			content := str("content", true)
 			right := int(integer("ugc_right", 64))
-			res, err = q.PublishFull(ctx, content, right, list("target_uins"), list("richvals"))
+			targets := list("target_uins")
+			richvals := list("richvals")
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
+			res, err = q.PublishFull(ctx, content, right, targets, richvals)
 		case "upload_qzone_image":
 			file := str("file", true)
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
 			res, err = q.UploadImage(ctx, file)
 		case "delete_qzone_msg":
 			tid := str("tid", true)
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
 			res, err = q.Delete(ctx, tid)
 		case "set_qzone_like":
 			u := str("target_uin", true)
@@ -98,12 +143,18 @@ func qzoneActions(deps Deps) []def {
 			if b.Has("like") {
 				like = b.BoolDefault("like", true)
 			}
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
 			res, err = q.Like(ctx, u, tid, abstime, !like)
 		case "comment_qzone":
 			u := str("host_uin", true)
 			tid := str("tid", true)
 			content := str("content", true)
 			rv := str("richval", false)
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
 			res, err = q.Comment(ctx, u, tid, content, rv)
 		case "reply_qzone_comment":
 			u := str("host_uin", true)
@@ -116,16 +167,25 @@ func qzoneActions(deps Deps) []def {
 				Name string `json:"name"`
 			}
 			if b.Has("reply_to") {
-				_ = json.Unmarshal(p["reply_to"], &to)
+				if uerr := json.Unmarshal(p["reply_to"], &to); uerr != nil {
+					noteErr("reply_to: must be a JSON object")
+				}
+			}
+			if fail, bad := checkFailed(); bad {
+				return fail
 			}
 			res, err = q.Reply(ctx, u, tid, content, cid, cu, to.Name)
 		case "set_qzone_msg_right":
 			tid := str("tid", true)
+			if !b.Has("ugc_right") {
+				b.Required("ugc_right")
+			}
 			right := int(integer("ugc_right", 1))
-			res, err = q.Rights(ctx, tid, right, list("target_uins"))
-		}
-		if b.Failed() {
-			return model.Fail(model.RetBadRequest, "%s", b.Error())
+			targets := list("target_uins")
+			if fail, bad := checkFailed(); bad {
+				return fail
+			}
+			res, err = q.Rights(ctx, tid, right, targets)
 		}
 		if err != nil {
 			return model.Fail(model.RetFailed, "qzone %s: %v", action, err)

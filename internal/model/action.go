@@ -13,6 +13,7 @@ var (
 
 const (
 	RetOK            = 0
+	RetAsync         = 1
 	RetFailed        = 100
 	RetInternal      = 1200
 	RetBadRequest    = 1400
@@ -41,6 +42,10 @@ func OK(data any) ActionResult {
 	return ActionResult{Status: "ok", Retcode: RetOK, Data: data}
 }
 
+func Async() ActionResult {
+	return ActionResult{Status: "async", Retcode: RetAsync, Data: nil}
+}
+
 func Fail(code int, format string, args ...any) ActionResult {
 	wording := format
 	if len(args) > 0 {
@@ -49,7 +54,12 @@ func Fail(code int, format string, args ...any) ActionResult {
 	return ActionResult{Status: "failed", Retcode: code, Data: nil, Wording: wording}
 }
 
-func (r ActionResult) Failed() bool { return r.Status != "ok" || r.Retcode != 0 }
+func (r ActionResult) Failed() bool {
+	if r.Status == "async" && r.Retcode == RetAsync {
+		return false
+	}
+	return r.Status != "ok" || r.Retcode != 0
+}
 
 func (r ActionResult) WithEcho(echo json.RawMessage) ActionResult {
 	if len(echo) > 0 {
@@ -126,8 +136,10 @@ type Friend struct {
 
 // Group is one entry of the group list.
 type Group struct {
-	Code int64
-	Name string
+	Code        int64
+	Name        string
+	MemberCount int32
+	MaxMember   int32
 }
 
 type MessageRecord struct {
