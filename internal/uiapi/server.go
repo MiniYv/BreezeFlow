@@ -9,15 +9,19 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"obrt/internal/mcp"
+	"obrt/internal/netsec"
 	"obrt/internal/obs"
+	"obrt/internal/ratelimit"
 	"obrt/internal/ui"
 )
 
@@ -25,8 +29,12 @@ type Config struct {
 	Host    string
 	Port    int
 	Token   string
-	Version string
-	DataDir string
+	// TokenPermanent explicitly marks whether Token is an operator-chosen
+	// permanent secret (true) or a generated temporary token (false). When nil,
+	// New infers temporary mode only for generated 64-char lowercase hex tokens.
+	TokenPermanent *bool
+	Version        string
+	DataDir        string
 	// ConfigPath lets the settings page persist a permanent token.
 	ConfigPath string
 	// SetToken replaces the panel secret at runtime; a nil means read-only.
@@ -35,23 +43,46 @@ type Config struct {
 	MCPToken      string
 	SetMCPEnabled func(enabled bool) error
 	SetMCPToken   func(token string) error
+	// LoginLimiter overrides the per-IP rate limiter for POST /api/login.
+	// When nil, defaults to 5 failed attempts per 60s per client IP.
+	LoginLimiter *ratelimit.Limiter
+}
+
+type tokenModeState struct {
+	permanent bool
 }
 
 type Server struct {
-	cfg        Config
-	host       ui.Host
-	log        *obs.Logger
-	srv        *http.Server
-	ln         net.Listener
-	mu         sync.RWMutex
-	status     string
-	detail     string
-	started    time.Time
-	sess       *sessionStore
-	assets     fs.FS
-	dataDir    string
-	mcpEnabled bool
-	mcpToken   string
+	cfg              Config
+	host             ui.Host
+	log              *obs.Logger
+	srv              *http.Server
+	ln               net.Listener
+	mu               sync.RWMutex
+	status           string
+	detail           string
+	started          time.Time
+	sess             *sessionStore
+	tokenMode        tokenModeState
+	loginLimiter     *ratelimit.Limiter
+	ownsLoginLimiter bool
+	assets           fs.FS
+	dataDir          string
+	mcpEnabled       bool
+	mcpToken         string
+}
+
+func isGeneratedHexToken(tok string) bool {
+	if len(tok) != 64 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func New(cfg Config, host ui.Host, log *obs.Logger) *Server {
@@ -61,16 +92,42 @@ func New(cfg Config, host ui.Host, log *obs.Logger) *Server {
 	if log != nil {
 		log = log.Scope("webui")
 	}
+	sess := newSessionStore(cfg.Token)
+	generated := cfg.Token == ""
+	if generated {
+		cfg.Token = sess.currentToken()
+	}
+	permanent := false
+	if cfg.TokenPermanent != nil {
+		permanent = *cfg.TokenPermanent
+	} else if !generated {
+		permanent = !isGeneratedHexToken(cfg.Token)
+	}
+	limiter := cfg.LoginLimiter
+	ownsLimiter := false
+	if limiter == nil {
+		limiter = ratelimit.New(ratelimit.Options{
+			RatePerSecond: 5.0 / 60.0,
+			BurstCapacity: 5,
+			Jitter:        0,
+			MaxBuckets:    2048,
+			IdleTTL:       10 * time.Minute,
+		})
+		ownsLimiter = true
+	}
 	// Prime the cpu counters so the card's first paint is a real number.
 	go warmCPU()
 	return &Server{
 		cfg: cfg, host: host, log: log, status: "disabled",
-		started:    time.Now(),
-		sess:       newSessionStore(cfg.Token),
-		assets:     ui.Assets(),
-		dataDir:    cfg.DataDir,
-		mcpEnabled: cfg.MCPEnabled,
-		mcpToken:   cfg.MCPToken,
+		started:          time.Now(),
+		sess:             sess,
+		tokenMode:        tokenModeState{permanent: permanent},
+		loginLimiter:     limiter,
+		ownsLoginLimiter: ownsLimiter,
+		assets:           ui.Assets(),
+		dataDir:          cfg.DataDir,
+		mcpEnabled:       cfg.MCPEnabled,
+		mcpToken:         cfg.MCPToken,
 	}
 }
 
@@ -120,18 +177,25 @@ func (s *Server) Token() string {
 	return s.cfg.Token
 }
 
-// AdoptToken swaps the live secret and restarts the session store, so the new
-// value takes effect without a restart. An empty value asks the next start for a
-// freshly generated temporary token; the current one stays valid until then.
+// AdoptToken swaps the live secret and invalidates existing sessions atomically,
+// so the new value takes effect without a restart. An empty value marks the
+// panel to mint a temporary token on next start; the current token stays valid
+// until then.
 func (s *Server) AdoptToken(token string) {
+	s.AdoptTokenWithMode(token, token != "")
+}
+
+// AdoptTokenWithMode updates the live token and explicitly sets whether it is permanent.
+func (s *Server) AdoptTokenWithMode(token string, permanent bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	old := s.cfg.Token
+	s.tokenMode.permanent = permanent
 	if token != "" {
 		s.cfg.Token = token
-	}
-	s.mu.Unlock()
-	if token != "" && token != old {
-		s.sess = newSessionStore(token)
+		if !netsec.ConstantTimeTokenEqual(token, old) {
+			s.sess.rotateToken(token)
+		}
 	}
 }
 
@@ -139,8 +203,7 @@ func (s *Server) AdoptToken(token string) {
 func (s *Server) TokenMode() (permanent bool, preview string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	// A generated token is a long hex string; a chosen one is short by comparison.
-	permanent = len(s.cfg.Token) < 48
+	permanent = s.tokenMode.permanent
 	p := s.cfg.Token
 	if len(p) > 4 {
 		preview = "..." + p[len(p)-4:]
@@ -150,10 +213,14 @@ func (s *Server) TokenMode() (permanent bool, preview string) {
 
 func (s *Server) Stop(ctx context.Context) error {
 	s.setStatus("disabled", "stopped")
-	if s.srv == nil {
-		return nil
+	var err error
+	if s.srv != nil {
+		err = s.srv.Shutdown(ctx)
 	}
-	return s.srv.Shutdown(ctx)
+	if s.ownsLoginLimiter && s.loginLimiter != nil {
+		s.loginLimiter.Close()
+	}
+	return err
 }
 
 func (s *Server) Status() (string, string) {
@@ -223,7 +290,7 @@ func (s *Server) guard(next http.HandlerFunc, write bool) http.HandlerFunc {
 			return
 		}
 		if write {
-			if r.Header.Get("X-OBRT-Token") != sess {
+			if !netsec.ConstantTimeTokenEqual(r.Header.Get("X-OBRT-Token"), sess) {
 				writeErr(w, http.StatusForbidden, "missing or invalid X-OBRT-Token", "")
 				return
 			}
@@ -244,7 +311,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func clientIPFromRequest(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	clientIP := clientIPFromRequest(r)
+	if s.loginLimiter != nil && !s.loginLimiter.TryAcquire(clientIP, 1) {
+		retrySec := int(math.Ceil(s.loginLimiter.RetryAfter(clientIP, 1).Seconds()))
+		if retrySec < 1 {
+			retrySec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+		writeErr(w, http.StatusTooManyRequests, "too many login attempts", fmt.Sprintf("retry after %ds", retrySec))
+		return
+	}
 	var body struct {
 		Token string `json:"token"`
 	}
@@ -256,6 +341,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "invalid token", "")
 		return
+	}
+	if s.loginLimiter != nil {
+		s.loginLimiter.Refund(clientIP, 1)
 	}
 	http.SetCookie(w, &http.Cookie{
 		// HttpOnly is off on purpose: the panel reads the session back as its CSRF

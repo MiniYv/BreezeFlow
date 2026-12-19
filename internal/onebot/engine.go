@@ -13,6 +13,7 @@ import (
 	"obrt/internal/obs"
 	"obrt/internal/onebot/actions"
 	"obrt/internal/qzone"
+	"obrt/internal/ratelimit"
 	"obrt/internal/store"
 )
 
@@ -95,10 +96,11 @@ type subscriber struct {
 }
 
 type Engine struct {
-	cfg  Config
-	host Host
-	st   store.Store
-	log  *obs.Logger
+	cfg     Config
+	host    Host
+	rawHost Host
+	st      store.Store
+	log     *obs.Logger
 
 	mu       sync.RWMutex
 	login    LoginInfo
@@ -127,6 +129,7 @@ type Engine struct {
 	pendingEcho map[convKey][]int64
 	qzoneMu     sync.RWMutex
 	qzone       qzone.Provider
+	sendLimiter atomic.Pointer[ratelimit.Limiter]
 }
 
 func New(cfg Config, host Host, st store.Store, log *obs.Logger) *Engine {
@@ -141,13 +144,16 @@ func New(cfg Config, host Host, st store.Store, log *obs.Logger) *Engine {
 	}
 	e := &Engine{
 		cfg:            cfg,
-		host:           host,
+		rawHost:        host,
 		st:             st,
 		log:            log,
 		started:        time.Now(),
 		subs:           make(map[int64]*subscriber),
 		syntheticSends: make(map[int32]sentMemo),
 		pendingEcho:    make(map[convKey][]int64),
+	}
+	if host != nil {
+		e.host = &sendLimitHost{Host: host, limiter: &e.sendLimiter}
 	}
 	e.registerActions()
 	return e
@@ -169,13 +175,20 @@ func (e *Engine) QzoneProvider() qzone.Provider {
 
 // SetQQAvatar delegates to QQ hosts that support profile mutation.
 func (e *Engine) SetQQAvatar(ctx context.Context, path string) error {
-	h, ok := e.host.(interface {
+	h, ok := e.unwrapHost().(interface {
 		SetQQAvatar(context.Context, string) error
 	})
 	if !ok {
 		return fmt.Errorf("QQ avatar update is unsupported by this source")
 	}
 	return h.SetQQAvatar(ctx, path)
+}
+
+func (e *Engine) unwrapHost() Host {
+	if e.rawHost != nil {
+		return e.rawHost
+	}
+	return e.host
 }
 
 func (e *Engine) Start() {

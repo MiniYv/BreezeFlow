@@ -25,7 +25,7 @@ func main() {
 		return
 	}
 	for _, v := range vs {
-		fmt.Fprintln(os.Stderr, "LAYOUT:", v)
+		fmt.Fprintln(os.Stderr, "LAYOUT:", v.String())
 	}
 	os.Exit(1)
 }

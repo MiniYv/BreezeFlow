@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"obrt/internal/bridge/qqsrc"
+	"obrt/internal/host/qq"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/onebot"
@@ -181,6 +182,8 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 		sharedCache = inst.qqlnk.cache
 	}
 	inst.eng.SetMediaURL(newMediaURLResolver(sharedCache))
+	inst.eng.SetMediaInfo(newMediaInfoResolver(sharedCache))
+	inst.eng.SetCacheCleaner(newCacheCleaner(sharedCache, qq.TempDir))
 	if cfg.Qzone.Enabled && inst.qqlnk != nil {
 		inst.eng.SetQzoneProvider(qzone.NewDynamic(&qzoneQQSource{link: inst.qqlnk, uin: cfg.UIN}, nil, "", cfg.Qzone.CredentialTTL))
 	}
@@ -277,8 +280,15 @@ func (i *instance) Start(parent context.Context) error {
 	// Extra user adapters from the config start here; AddServer/UpdateServer
 	// handle their own start for runtime changes. Primary http/ws entries carry
 	// their live server in the entry itself and are started above — skip them.
-	for _, entry := range i.servers {
-		if entry.spec.Enabled && entry.status == "stopped" && entry.http == nil && entry.ws == nil && entry.wsClient == nil {
+	i.mu.RLock()
+	extraServers := append([]*serverEntry(nil), i.servers...)
+	i.mu.RUnlock()
+	for _, entry := range extraServers {
+		i.mu.RLock()
+		shouldStart := entry.spec.Enabled && entry.status == "stopped" &&
+			entry.http == nil && entry.ws == nil && entry.wsClient == nil && entry.webhook == nil
+		i.mu.RUnlock()
+		if shouldStart {
 			if err := startServer(i, entry); err != nil {
 				i.recordError(err)
 				i.log.Warnf("adapter %s down: %v", entry.spec.ID, err)
@@ -478,6 +488,7 @@ func (i *instance) Stop(ctx context.Context) error {
 	cancel := i.cancel
 	captureCancel := i.captureCancel
 	i.captureCancel = nil
+	servers := append([]*serverEntry(nil), i.servers...)
 	i.mu.Unlock()
 
 	if captureCancel != nil {
@@ -487,10 +498,22 @@ func (i *instance) Stop(ctx context.Context) error {
 		cancel()
 	}
 	i.eng.Stop()
-	if i.http != nil {
+	var stoppedPrimaryHTTP, stoppedPrimaryWS bool
+	for _, entry := range servers {
+		i.mu.RLock()
+		if i.http != nil && entry.http == i.http {
+			stoppedPrimaryHTTP = true
+		}
+		if i.ws != nil && entry.ws == i.ws {
+			stoppedPrimaryWS = true
+		}
+		i.mu.RUnlock()
+		stopServer(i, entry)
+	}
+	if i.http != nil && !stoppedPrimaryHTTP {
 		_ = i.http.Stop(ctx)
 	}
-	if i.ws != nil {
+	if i.ws != nil && !stoppedPrimaryWS {
 		_ = i.ws.Stop(ctx)
 	}
 	if i.ep != nil {
@@ -639,11 +662,7 @@ func (i *instance) view() ui.InstanceView {
 	}
 	i.mu.RLock()
 	for _, entry := range i.servers {
-		status, detail := entry.status, entry.detail
-		if entry.wsClient != nil {
-			live := entry.wsClient.Status()
-			status, detail = live.Status, live.Detail
-		}
+		status, detail := entryLiveStatus(entry)
 		addAdapter(ui.AdapterView{Kind: entry.spec.Kind, Name: entry.spec.Name, Status: status, Detail: detail})
 	}
 	errs := append([]string(nil), i.errs...)

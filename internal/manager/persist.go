@@ -6,11 +6,18 @@ package manager
 // rather than only on exit. A failed save is reported, never silently dropped.
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"syscall"
+	"time"
 )
 
 var persistMu sync.Mutex
@@ -146,6 +153,20 @@ func readConfigMapAt(path string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		// Self-heal a 0-byte config file from its backup if valid.
+		bakPath := path + ".bak"
+		bak, bakErr := os.ReadFile(bakPath)
+		if bakErr != nil || len(bytes.TrimSpace(bak)) == 0 {
+			return nil, fmt.Errorf("persist: config %s is empty and backup unavailable", path)
+		}
+		var recovered map[string]any
+		if uerr := json.Unmarshal(bak, &recovered); uerr != nil || recovered == nil {
+			return nil, fmt.Errorf("persist: config %s is empty and backup invalid: %w", path, uerr)
+		}
+		_ = atomicWriteConfigFile(path, bak)
+		return recovered, nil
+	}
 	var raw map[string]any
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err
@@ -153,23 +174,132 @@ func readConfigMapAt(path string) (map[string]any, error) {
 	return raw, nil
 }
 
-// writeConfigMap replaces the file atomically: a half written config would make
-// the next start fail to parse.
+// writeConfigMapAt replaces the file atomically with fsync, Windows transient
+// lock retries, Docker EXDEV/EBUSY fallback, and .bak backup preservation.
+// (Implemented locally because internal/manager cannot import internal/boot.)
 func writeConfigMapAt(path string, raw map[string]any) error {
 	b, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if dir := filepath.Dir(path); dir != "" {
+	bakPath := path + ".bak"
+	if existing, rerr := os.ReadFile(path); rerr == nil && isValidJSONObj(existing) {
+		if berr := atomicWriteConfigFile(bakPath, existing); berr != nil {
+			return berr
+		}
+	}
+	if err := atomicWriteConfigFile(path, b); err != nil {
+		return err
+	}
+	if _, err := os.Stat(bakPath); os.IsNotExist(err) {
+		_ = atomicWriteConfigFile(bakPath, b)
+	}
+	return nil
+}
+
+func isValidJSONObj(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(trimmed, &obj) == nil && obj != nil
+}
+
+var persistRenameDelays = []time.Duration{
+	15 * time.Millisecond,
+	35 * time.Millisecond,
+	75 * time.Millisecond,
+	140 * time.Millisecond,
+}
+
+func isPersistRetryableRename(err error) bool {
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EBUSY) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			return errno == 5 || errno == 32 || errno == 33
+		}
+	}
+	return false
+}
+
+func atomicWriteConfigFile(target string, data []byte) error {
+	if dir := filepath.Dir(target); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	var tmp string
+	var f *os.File
+	var openErr error
+	pid := os.Getpid()
+	for attempt := 0; attempt < 5; attempt++ {
+		buf := make([]byte, 8)
+		_, _ = rand.Read(buf)
+		tmp = fmt.Sprintf("%s.tmp-%d-%s", target, pid, hex.EncodeToString(buf))
+		f, openErr = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if openErr == nil {
+			break
+		}
+		if !os.IsExist(openErr) {
+			return openErr
+		}
+	}
+	if openErr != nil {
+		return openErr
+	}
+	cleanup := true
+	defer func() {
+		if cleanup && tmp != "" {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	var renameErr error
+	for attempt := 0; attempt <= len(persistRenameDelays); attempt++ {
+		renameErr = os.Rename(tmp, target)
+		if renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if errors.Is(renameErr, syscall.EXDEV) {
+			break
+		}
+		if attempt < len(persistRenameDelays) && isPersistRetryableRename(renameErr) {
+			time.Sleep(persistRenameDelays[attempt])
+			continue
+		}
+		break
+	}
+	if errors.Is(renameErr, syscall.EXDEV) || errors.Is(renameErr, syscall.EBUSY) {
+		of, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := of.Write(data); err != nil {
+			_ = of.Close()
+			return err
+		}
+		if err := of.Sync(); err != nil {
+			_ = of.Close()
+			return err
+		}
+		return of.Close()
+	}
+	return renameErr
 }
 
 func persistInstanceConfig(path string, cfg Config, remove bool) error {

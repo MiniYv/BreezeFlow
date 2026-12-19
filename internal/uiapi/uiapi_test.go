@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"obrt/internal/ratelimit"
 	"obrt/internal/ui"
 )
 
@@ -274,5 +279,291 @@ func TestActionNamesCarryTypesAndParams(t *testing.T) {
 				t.Fatal("params missing for send_group_msg")
 			}
 		}
+	}
+}
+
+func TestAuthorizationHeaderRequiresBearerPrefix(t *testing.T) {
+	store := newSessionStore("secret")
+	sess, ok := store.login("secret")
+	if !ok {
+		t.Fatal("login failed")
+	}
+
+	cases := []struct {
+		header string
+		want   bool
+	}{
+		{"Bearer " + sess, true},
+		{"bearer " + sess, true},
+		{"Bearer\t" + sess, true},
+		{"Basic " + sess, false},
+		{"XXXXXXX" + sess, false},
+		{"Bearer" + sess, false},
+		{"Bearer ", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+		if tc.header != "" {
+			req.Header.Set("Authorization", tc.header)
+		}
+		_, got := store.validate(req)
+		if got != tc.want {
+			t.Fatalf("Authorization=%q: validate=%v, want %v", tc.header, got, tc.want)
+		}
+	}
+
+	// Non-Bearer Authorization must NOT log out the session.
+	badLogout := httptest.NewRequest(http.MethodPost, "/api/logout", nil)
+	badLogout.Header.Set("Authorization", "Basic  "+sess)
+	store.logout(badLogout)
+	check := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	check.Header.Set("Authorization", "Bearer "+sess)
+	if _, ok := store.validate(check); !ok {
+		t.Fatal("non-Bearer logout unexpectedly revoked session")
+	}
+
+	// Proper Bearer logout must revoke the session.
+	goodLogout := httptest.NewRequest(http.MethodPost, "/api/logout", nil)
+	goodLogout.Header.Set("Authorization", "Bearer "+sess)
+	store.logout(goodLogout)
+	if _, ok := store.validate(check); ok {
+		t.Fatal("Bearer logout did not revoke session")
+	}
+}
+
+func TestSessionStoreExpiryAndBoundedCapacity(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	const maxCap = 4
+	store := newSessionStoreWithOptions("tok", time.Minute, maxCap, clock)
+
+	var issued []string
+	for i := 0; i < 6; i++ {
+		advance(time.Second)
+		s, ok := store.login("tok")
+		if !ok {
+			t.Fatalf("login %d failed", i)
+		}
+		issued = append(issued, s)
+		if store.len() > maxCap {
+			t.Fatalf("session count %d exceeded cap %d", store.len(), maxCap)
+		}
+	}
+
+	// Oldest two sessions must have been evicted; newest four remain valid.
+	for i, s := range issued {
+		req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+		req.Header.Set("Authorization", "Bearer "+s)
+		_, ok := store.validate(req)
+		if i < 2 && ok {
+			t.Fatalf("oldest session %d should have been evicted", i)
+		}
+		if i >= 2 && !ok {
+			t.Fatalf("recent session %d should still be valid", i)
+		}
+	}
+
+	// Advance past TTL: all sessions expire and are pruned.
+	advance(2 * time.Minute)
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Header.Set("Authorization", "Bearer "+issued[len(issued)-1])
+	if _, ok := store.validate(req); ok {
+		t.Fatal("expired session should not validate")
+	}
+	if store.len() != 0 {
+		t.Fatalf("expired sessions not cleaned up: len=%d", store.len())
+	}
+}
+
+func TestTokenModeExplicitFlagNotLengthHeuristic(t *testing.T) {
+	stub := ui.NewStub("test")
+	longPermanent := "Permanent-Secret-Exceeding-48-Chars-ABCDEFGHIJKLMNOPQRSTUVWXYZ!99"
+	if len(longPermanent) < 48 {
+		t.Fatalf("test fixture too short: %d", len(longPermanent))
+	}
+
+	// Explicit permanent=true on a >=48-char token.
+	permTrue := true
+	s1 := New(Config{Token: longPermanent, TokenPermanent: &permTrue}, stub, nil)
+	t.Cleanup(func() { _ = s1.Stop(context.Background()) })
+	if permanent, preview := s1.TokenMode(); !permanent || preview != "...Z!99" {
+		t.Fatalf("explicit permanent=true: permanent=%v preview=%q", permanent, preview)
+	}
+
+	// Explicit permanent=false on a short token.
+	permFalse := false
+	s2 := New(Config{Token: "short-temp", TokenPermanent: &permFalse}, stub, nil)
+	t.Cleanup(func() { _ = s2.Stop(context.Background()) })
+	if permanent, _ := s2.TokenMode(); permanent {
+		t.Fatal("explicit permanent=false must not report permanent")
+	}
+
+	// AdoptToken with a >=48-char operator secret sets permanent=true and rotates sessions.
+	s2.AdoptToken(longPermanent)
+	if permanent, preview := s2.TokenMode(); !permanent || preview != "...Z!99" {
+		t.Fatalf("post-AdoptToken: permanent=%v preview=%q", permanent, preview)
+	}
+
+	// Generated empty token starts temporary.
+	s3 := New(Config{Token: ""}, stub, nil)
+	t.Cleanup(func() { _ = s3.Stop(context.Background()) })
+	if permanent, _ := s3.TokenMode(); permanent {
+		t.Fatal("auto-generated token must start temporary")
+	}
+}
+
+func TestAdoptTokenConcurrentNoRaceAndInvalidatesOldSessions(t *testing.T) {
+	_, _, base := startServer(t)
+	c := login(t, base, "tok")
+	if code, _ := c.do(http.MethodGet, "/api/state", nil, false); code != http.StatusOK {
+		t.Fatalf("pre-rotate state: %d", code)
+	}
+
+	// Direct server instance test for concurrent AdoptToken + validate/login.
+	stub := ui.NewStub("test")
+	srv := New(Config{Token: "initial-tok"}, stub, nil)
+	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
+	oldSess, ok := srv.sess.login("initial-tok")
+	if !ok {
+		t.Fatal("initial login failed")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 30; i++ {
+				srv.AdoptToken(fmt.Sprintf("Rotated-Token-%d-%d-Long-Enough-To-Exceed-48-Characters!", id, i))
+				req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+				req.Header.Set("Authorization", "Bearer "+oldSess)
+				_, _ = srv.sess.validate(req)
+				_, _ = srv.TokenMode()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Final AdoptToken establishes known token; old session is invalid, new token logs in.
+	finalTok := "Final-Permanent-Secret-Token-Over-48-Characters-Long!2026"
+	srv.AdoptToken(finalTok)
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Header.Set("Authorization", "Bearer "+oldSess)
+	if _, ok := srv.sess.validate(req); ok {
+		t.Fatal("old session must be invalid after AdoptToken")
+	}
+	if _, ok := srv.sess.login(finalTok); !ok {
+		t.Fatal("login with newly adopted token failed")
+	}
+}
+
+func TestLoginRateLimitPerIP(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	lim := ratelimit.New(ratelimit.Options{
+		RatePerSecond: 5.0 / 60.0,
+		BurstCapacity: 5,
+		Jitter:        0,
+		NowFunc:       clock,
+	})
+	defer lim.Close()
+
+	stub := ui.NewStub("test")
+	srv := New(Config{Token: "good-secret", LoginLimiter: lim}, stub, nil)
+	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
+
+	mux := http.NewServeMux()
+	srv.routes(mux)
+
+	postLogin := func(remoteAddr, tok string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"token": tok})
+		req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Repeated valid logins from the same IP are refunded and never hit 429.
+	for i := 0; i < 10; i++ {
+		rec := postLogin("10.0.0.1:1234", "good-secret")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid login %d failed: %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5 failed logins from 10.0.0.2 return 401; 6th returns 429 + Retry-After.
+	for i := 0; i < 5; i++ {
+		rec := postLogin("10.0.0.2:4321", "wrong")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failed login %d: got %d, want 401", i+1, rec.Code)
+		}
+	}
+	rec := postLogin("10.0.0.2:5555", "good-secret")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("6th attempt after 5 failures: got %d, want 429", rec.Code)
+	}
+	ra := rec.Header().Get("Retry-After")
+	sec, err := strconv.Atoi(ra)
+	if err != nil || sec < 1 {
+		t.Fatalf("expected positive Retry-After header, got %q (err=%v)", ra, err)
+	}
+
+	// Independent IP 10.0.0.3 is unaffected.
+	if rec3 := postLogin("10.0.0.3:9999", "good-secret"); rec3.Code != http.StatusOK {
+		t.Fatalf("other IP should still log in, got %d", rec3.Code)
+	}
+
+	// After 15s (> 12s per token refill), 10.0.0.2 recovers.
+	advance(15 * time.Second)
+	if recRecover := postLogin("10.0.0.2:6666", "good-secret"); recRecover.Code != http.StatusOK {
+		t.Fatalf("expected recovery after refill, got %d", recRecover.Code)
+	}
+}
+
+func TestStopShutsDownServerBeforeClosingLoginLimiter(t *testing.T) {
+	stub := ui.NewStub("test")
+	srv := New(Config{Host: "127.0.0.1", Port: freePort(t), Token: "tok", Version: "test"}, stub, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	wait(t, srv.Addr())
+
+	// Before Stop, login succeeds and owned limiter is open.
+	c := login(t, "http://"+srv.Addr(), "tok")
+	if c.session == "" {
+		t.Fatal("expected session before stop")
+	}
+
+	if err := srv.Stop(context.Background()); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	// After Stop returns, owned loginLimiter must be closed.
+	if srv.loginLimiter.TryAcquire("127.0.0.1", 1) {
+		t.Fatal("owned loginLimiter should be closed after Stop completes")
 	}
 }

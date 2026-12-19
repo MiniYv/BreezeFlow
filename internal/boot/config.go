@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -16,7 +15,7 @@ type WebUIConfig struct {
 	// Token is a permanent operator-chosen secret (min 8 chars, mixed classes).
 	// Empty means a generated temporary token, stored in data/webui-token.
 	Token           string `json:"token"`
-	TokenCustom     bool
+	TokenCustom     bool   `json:"-"`
 	TokenPersistent bool   `json:"-"`
 	Host            string `json:"host"`
 	Port            int    `json:"port"`
@@ -275,15 +274,39 @@ func webuiEnabled(raw []byte) bool {
 }
 
 func Load(path string) (*FileConfig, error) {
-	raw, err := os.ReadFile(path)
+	res, err := LoadConfigWithRecovery(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			c := Default()
-			applyEnv(c)
-			return c, nil
-		}
-		return nil, fmt.Errorf("boot: read %s: %w", path, err)
+		return nil, err
 	}
+	if res.Missing {
+		c := Default()
+		applyEnv(c)
+		return c, nil
+	}
+	return parseConfigBytes(path, res.Raw)
+}
+
+// InspectReadOnly loads and validates path in read-only diagnostic mode without
+// modifying any 0-byte or corrupted file on disk. The bool reports whether the
+// configuration was recovered from <path>.bak.
+func InspectReadOnly(path string) (*FileConfig, bool, error) {
+	res, err := InspectConfigReadOnly(path)
+	if err != nil {
+		return nil, false, err
+	}
+	if res.Missing {
+		c := Default()
+		applyEnv(c)
+		return c, false, nil
+	}
+	c, err := parseConfigBytes(path, res.Raw)
+	if err != nil {
+		return nil, res.RecoveredFromBackup, err
+	}
+	return c, res.RecoveredFromBackup, nil
+}
+
+func parseConfigBytes(path string, raw []byte) (*FileConfig, error) {
 	c := &FileConfig{}
 	if err := json.Unmarshal(raw, c); err != nil {
 		return nil, fmt.Errorf("boot: parse %s: %w", path, err)
@@ -319,7 +342,6 @@ func (c *FileConfig) Validate() error {
 		return fmt.Errorf("boot: webui.host %q is not loopback and the token is too short", c.WebUI.Host)
 	}
 	seenID := map[string]bool{}
-	seenPort := map[int]string{}
 	for _, inst := range c.Instances {
 		if inst.ID == "" {
 			return fmt.Errorf("boot: instance id is required")
@@ -338,10 +360,11 @@ func (c *FileConfig) Validate() error {
 			if p.port < 0 || p.port > 65535 {
 				return fmt.Errorf("boot: instance %s %s.port out of range: %d", inst.ID, p.name, p.port)
 			}
-			if owner, ok := seenPort[p.port]; ok {
-				return fmt.Errorf("boot: port %d used by both %s and %s", p.port, owner, inst.ID)
+		}
+		for _, srv := range inst.OneBot.Servers {
+			if srv.Port < 0 || srv.Port > 65535 {
+				return fmt.Errorf("boot: instance %s server %s port out of range: %d", inst.ID, srv.ID, srv.Port)
 			}
-			seenPort[p.port] = inst.ID
 		}
 		if inst.Qzone.RequestTimeoutMs < 100 || inst.Qzone.RequestTimeoutMs > 120000 {
 			return fmt.Errorf("boot: instance %s qzone.requestTimeoutMs out of range", inst.ID)
@@ -352,6 +375,9 @@ func (c *FileConfig) Validate() error {
 		if inst.Qzone.PollIntervalSec < 10 || inst.Qzone.PollIntervalSec > 86400 {
 			return fmt.Errorf("boot: instance %s qzone.pollIntervalSec out of range", inst.ID)
 		}
+	}
+	if conflicts := DetectConfigPortConflicts(c); len(conflicts) > 0 {
+		return fmt.Errorf("boot: %s", conflicts[0].String())
 	}
 	return nil
 }
@@ -375,20 +401,7 @@ func (c *FileConfig) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("boot: marshal config: %w", err)
 	}
-	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("boot: create config dir: %w", err)
-		}
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return fmt.Errorf("boot: write temp config: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("boot: replace config: %w", err)
-	}
-	return nil
+	return WriteConfigWithBackup(path, raw)
 }
 
 func applyEnv(c *FileConfig) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ type Logger struct {
 
 type core struct {
 	mu      sync.RWMutex
+	outMu   sync.Mutex
 	level   int32
 	ring    *ring
 	out     io.Writer
@@ -119,20 +121,33 @@ func (l *Logger) Raw(line string) {
 	if int32(Info) < atomic.LoadInt32(&l.core.level) {
 		return
 	}
-	e := Entry{Time: time.Now().UnixMilli(), Level: Info, Scope: "feed", Fields: l.fields, Msg: line,
-		Line: StripANSI(line)}
-	// writePlain takes the read lock internally, so the write lock must not be
-	// held here: add to the ring first, unlock, then write.
-	l.core.mu.Lock()
+	clean := MaskSensitiveText(line)
+	var fields map[string]string
+	if len(l.fields) > 0 {
+		fields = maskFields(l.fields)
+	}
+	e := Entry{Time: time.Now().UnixMilli(), Level: Info, Scope: "feed", Fields: fields, Msg: clean,
+		Line: clean}
 	saved := l.core.ring.add(e)
-	l.core.mu.Unlock()
 	consoleEntry := saved
 	if PlainConsole() {
-		consoleEntry.Msg = StripConsoleMarks(StripANSI(consoleEntry.Msg))
+		consoleEntry.Msg = StripConsoleMarks(consoleEntry.Msg)
 	}
 	l.core.writePlain(consoleEntry)
 	l.core.writeFile(saved)
 	l.core.fanout(saved, Info)
+}
+
+func maskFields(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if isSensitiveKey(k, false) || strings.EqualFold(k, "authorization") {
+			out[k] = redactSecretToken(MaskSensitiveText(v))
+		} else {
+			out[k] = MaskSensitiveText(v)
+		}
+	}
+	return out
 }
 
 func (l *Logger) logf(level Level, format string, args ...any) {
@@ -143,12 +158,10 @@ func (l *Logger) logf(level Level, format string, args ...any) {
 	if len(args) > 0 {
 		msg = fmt.Sprintf(format, args...)
 	}
+	msg = MaskSensitiveText(msg)
 	e := Entry{Time: time.Now().UnixMilli(), Level: level, Scope: l.scope, Msg: msg}
 	if len(l.fields) > 0 {
-		e.Fields = make(map[string]string, len(l.fields))
-		for k, v := range l.fields {
-			e.Fields[k] = v
-		}
+		e.Fields = maskFields(l.fields)
 	}
 	l.core.emit(e, l.Level())
 }
@@ -157,7 +170,9 @@ func (c *core) emit(e Entry, threshold Level) {
 	c.cnt.inc(e.Level)
 	// The plain line is what the WebUI shows; console colouring is separate.
 	if e.Line == "" {
-		e.Line = systemText(e)
+		e.Line = MaskSensitiveText(systemText(e))
+	} else {
+		e.Line = MaskSensitiveText(e.Line)
 	}
 	saved := c.ring.add(e)
 	c.writeConsole(saved)
@@ -190,11 +205,13 @@ func (c *core) writeFile(e Entry) {
 // writePlain writes a pre-formatted feed line with no extra prefix: the line
 // already carries its own timestamp and level tag.
 func (c *core) writePlain(e Entry) {
-	c.mu.RLock()
-	out := c.out
-	c.mu.RUnlock()
-	_, _ = io.WriteString(out, e.Msg)
-	_, _ = io.WriteString(out, "\n")
+	out := c.consoleOut()
+	if out == nil {
+		return
+	}
+	c.outMu.Lock()
+	_, _ = io.WriteString(out, e.Msg+"\n")
+	c.outMu.Unlock()
 }
 
 // writeConsole routes system lines through the shared feed renderer.
@@ -203,8 +220,13 @@ func (c *core) writeConsole(e Entry) {
 	if PlainConsole() {
 		line = StripConsoleMarks(StripANSI(line))
 	}
-	_, _ = io.WriteString(c.consoleOut(), line)
-	_, _ = io.WriteString(c.consoleOut(), "\n")
+	out := c.consoleOut()
+	if out == nil {
+		return
+	}
+	c.outMu.Lock()
+	_, _ = io.WriteString(out, line+"\n")
+	c.outMu.Unlock()
 }
 
 // consoleOut returns the writer under lock.
