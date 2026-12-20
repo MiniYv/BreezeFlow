@@ -9,10 +9,10 @@ import (
 )
 
 const loginEncSample = `{
-  "account": 100001,
+  "account": "100001",
   "loginList": [
-    {"uin": 100001, "nickname": "alpha", "facePath": "/p/1.png", "isAutoLogin": true, "isUserLogin": true},
-    {"uin": 200002, "nickname": "beta", "facePath": "/p/2.png", "isAutoLogin": false, "isUserLogin": true}
+    {"uin": "100001", "nickname": "alpha", "facePath": "/p/1.png", "isAutoLogin": true, "isUserLogin": true},
+    {"uin": "200002", "nickname": "beta", "facePath": "/p/2.png", "isAutoLogin": false, "isUserLogin": true}
   ]
 }`
 
@@ -32,17 +32,17 @@ func TestParseLoginFileSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if f.Account != 100001 || len(f.LoginList) != 2 {
+	if f.Account != "100001" || len(f.LoginList) != 2 {
 		t.Fatalf("login file = %+v", f)
 	}
 	if f.LoginList[0].Nickname != "alpha" || !f.LoginList[0].IsAutoLogin || !f.LoginList[0].IsUserLogin {
 		t.Fatalf("first entry = %+v", f.LoginList[0])
 	}
-	if f.LoginList[1].UIN != 200002 || f.LoginList[1].IsAutoLogin {
+	if f.LoginList[1].UIN != "200002" || f.LoginList[1].IsAutoLogin {
 		t.Fatalf("second entry = %+v", f.LoginList[1])
 	}
 	acc, ok := f.Current()
-	if !ok || acc.UIN != 100001 || acc.Nickname != "alpha" {
+	if !ok || acc.UIN != "100001" || acc.Nickname != "alpha" {
 		t.Fatalf("current = %+v ok=%v", acc, ok)
 	}
 }
@@ -71,7 +71,7 @@ func TestDiscoverAccountCorrupt(t *testing.T) {
 
 func TestDiscoverAccountEmptyList(t *testing.T) {
 	dir := t.TempDir()
-	writeLoginEnc(t, dir, `{"account": 100001, "loginList": []}`)
+	writeLoginEnc(t, dir, `{"account": "100001", "loginList": []}`)
 	_, err := DiscoverAccount(dir)
 	if !errors.Is(err, ErrNoAccount) {
 		t.Fatalf("err = %v, want ErrNoAccount", err)
@@ -85,19 +85,19 @@ func TestDiscoverAccountCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discover: %v", err)
 	}
-	if acc.UIN != 100001 || acc.Nickname != "alpha" {
+	if acc.UIN != "100001" || acc.Nickname != "alpha" {
 		t.Fatalf("account = %+v", acc)
 	}
 }
 
 func TestDiscoverAccountFallsBackToFirstWhenZero(t *testing.T) {
 	dir := t.TempDir()
-	writeLoginEnc(t, dir, `{"account": 0, "loginList": [{"uin": 999999999, "nickname": "fallback"}]}`)
+	writeLoginEnc(t, dir, `{"account": "0", "loginList": [{"uin": "999999999", "nickname": "fallback"}]}`)
 	acc, err := DiscoverAccount(dir)
 	if err != nil {
 		t.Fatalf("discover: %v", err)
 	}
-	if acc.UIN != 999999999 || acc.Nickname != "fallback" {
+	if acc.UIN != "999999999" || acc.Nickname != "fallback" {
 		t.Fatalf("account = %+v", acc)
 	}
 }
@@ -140,7 +140,7 @@ func TestDefaultProfileDirPlatform(t *testing.T) {
 	switch runtime.GOOS {
 	case "windows":
 		t.Setenv("APPDATA", `C:\fake`)
-		if got := DefaultProfileDir(); got != `C:\fake\Roaming\QQ` {
+		if got := DefaultProfileDir(); got != `C:\fake\QQ` {
 			t.Fatalf("windows default = %q", got)
 		}
 	case "linux":

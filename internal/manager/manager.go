@@ -37,6 +37,11 @@ type Manager struct {
 
 	// evf is the hot-swapped message-event drop policy.
 	evf eventFilterAtomic
+
+	// goq watcher binds pending goq connections (hello uin=0) once login.enc
+	// reveals the account; it runs only while a qq-kind instance exists.
+	goqWatchOnce sync.Once
+	goqWatchDone chan struct{}
 }
 
 func New(root *obs.Logger, dataDir, version string) *Manager {
@@ -157,6 +162,10 @@ func (m *Manager) releasePorts(id string, ports ...int) {
 }
 
 func (m *Manager) StopAll(ctx context.Context) {
+	if m.goqWatchDone != nil {
+		close(m.goqWatchDone)
+		m.goqWatchDone = nil
+	}
 	m.mu.RLock()
 	ids := append([]string(nil), m.order...)
 	m.mu.RUnlock()

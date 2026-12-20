@@ -63,6 +63,60 @@ func (m *Manager) installGoqBinder() {
 		}
 		return ""
 	})
+	// A goq hello before login carries uin=0 and stays pending; the watcher
+	// reads login.enc off the default profile and binds the connection by pid
+	// once the account is known, so a freshly injected QQ becomes ready without
+	// any operator step.
+	m.goqWatchOnce.Do(func() {
+		m.goqWatchDone = make(chan struct{})
+		go m.watchGoqPending()
+	})
+}
+
+// watchGoqPending periodically resolves the default-profile account and binds
+// any pending goq connection by pid. It exits when the manager stops.
+func (m *Manager) watchGoqPending() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.goqWatchDone:
+			return
+		case <-ticker.C:
+			m.bindPendingByDefaultProfile()
+		}
+	}
+}
+
+// bindPendingByDefaultProfile binds a pending goq connection to the account in
+// the platform default QQ profile. It is the single-account fast path; multi-
+// account discovery adds per-user-data-dir resolution on top later.
+func (m *Manager) bindPendingByDefaultProfile() {
+	dir := qq.DefaultProfileDir()
+	if dir == "" {
+		return
+	}
+	acc, err := qq.DiscoverAccount(dir)
+	if err != nil {
+		m.log.Debugf("goq pending bind: discover %s err=%v", dir, err)
+		return
+	}
+	uin, perr := strconv.ParseInt(acc.UIN, 10, 64)
+	if perr != nil || uin <= 0 {
+		m.log.Debugf("goq pending bind: uin %q invalid: %v", acc.UIN, perr)
+		return
+	}
+	main, err := qq.MainProcess(qq.ProcessName())
+	if err != nil {
+		m.log.Debugf("goq pending bind: main process err=%v", err)
+		return
+	}
+	inst, berr := qq.StartGoqServer().BindByPID(main.PID, uin)
+	if berr != nil {
+		m.log.Debugf("goq pending bind: pid=%d uin=%d err=%v", main.PID, uin, berr)
+		return
+	}
+	m.log.Infof("goq pending bound: pid=%d uin=%d instance=%s", main.PID, uin, inst)
 }
 
 func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {

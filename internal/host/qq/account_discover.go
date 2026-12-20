@@ -20,9 +20,11 @@ import (
 // as a failure.
 var ErrNoAccount = errors.New("qq: no account in login.enc")
 
-// Account is one remembered login entry inside login.enc.
+// Account is one remembered login entry inside login.enc. UIN is kept as the
+// string the file spells (login.enc writes "uin":"1000000001"), so the JSON
+// decodes verbatim; callers that need a number parse it themselves.
 type Account struct {
-	UIN         int64  `json:"uin"`
+	UIN         string `json:"uin"`
 	Nickname    string `json:"nickname"`
 	FacePath    string `json:"facePath"`
 	IsAutoLogin bool   `json:"isAutoLogin"`
@@ -31,7 +33,7 @@ type Account struct {
 
 // LoginFile is the decoded auth/login.enc content.
 type LoginFile struct {
-	Account   int64     `json:"account"`
+	Account   string    `json:"account"`
 	LoginList []Account `json:"loginList"`
 }
 
@@ -65,7 +67,8 @@ func (f *LoginFile) Current() (Account, bool) {
 	if f == nil {
 		return Account{}, false
 	}
-	if f.Account > 0 {
+	// account is a string in the file; "0" means logged out, same as empty.
+	if f.Account != "" && f.Account != "0" {
 		for _, a := range f.LoginList {
 			if a.UIN == f.Account {
 				return a, true
@@ -130,7 +133,8 @@ func DefaultProfileDir() string {
 		if appData == "" {
 			return ""
 		}
-		return filepath.Join(appData, "Roaming", "QQ")
+		// APPDATA already resolves to ...\AppData\Roaming on Windows.
+		return filepath.Join(appData, "QQ")
 	case "linux":
 		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 			return filepath.Join(xdg, "QQ")
