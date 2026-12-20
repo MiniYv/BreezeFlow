@@ -117,6 +117,15 @@ func (m *Manager) bindPendingByDefaultProfile() {
 		return
 	}
 	m.log.Infof("goq pending bound: pid=%d uin=%d instance=%s", main.PID, uin, inst)
+	// Discovery registers the account too: a freshly logged-in QQ lands in the
+	// registry with autoInject=false, so the panel shows it without any manual
+	// config edit. The composition root supplies the registrar because the
+	// config files belong to it, not to the manager.
+	if m.registerAccount != nil {
+		if uerr := m.registerAccount(uin, acc.Nickname, dir); uerr != nil {
+			m.log.Debugf("goq register account uin=%d: %v", uin, uerr)
+		}
+	}
 }
 
 func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {

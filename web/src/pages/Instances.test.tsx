@@ -22,6 +22,9 @@ const mocks = vi.hoisted(() => ({
   deleteServer: vi.fn(),
   restartInstance: vi.fn(),
   permissionActions: vi.fn(),
+  registryAccounts: vi.fn(),
+  addRegistryAccount: vi.fn(),
+  setRegistryAutoInject: vi.fn(),
 }));
 
 vi.mock("@/api/client", () => ({ api: mocks, setCsrfToken: vi.fn() }));
@@ -110,6 +113,15 @@ beforeEach(() => {
   });
   mocks.instances.mockResolvedValue({ instances: [INSTANCE] });
   mocks.servers.mockResolvedValue({ servers: [BASE_SERVER] });
+  mocks.registryAccounts.mockResolvedValue({ accounts: [] });
+  mocks.addRegistryAccount.mockResolvedValue({
+    account: { uin: 999999999, instanceId: "qq-999999999", autoInject: false },
+  });
+  mocks.setRegistryAutoInject.mockImplementation((uin: number, autoInject: boolean) =>
+    Promise.resolve({
+      account: { uin, instanceId: `qq-${uin}`, autoInject },
+    }),
+  );
   mocks.patchInstance.mockResolvedValue(INSTANCE);
   mocks.createServer.mockResolvedValue({ servers: [BASE_SERVER] });
   mocks.updateServer.mockResolvedValue({ servers: [BASE_SERVER] });

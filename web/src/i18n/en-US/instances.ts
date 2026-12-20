@@ -1,5 +1,6 @@
 export default {
-  title: "Instances",
+
+  account: { title: "Accounts", hint: "Logged-in QQ accounts register automatically; with autoInject on, the next start launches and injects them.", add: "Add manually", uinPlaceholder: "QQ number", invalidUin: "Enter a valid QQ number", added: "Registered", none: "No registered accounts", autoInject: "Auto inject" },  title: "Instances",
   subtitle: "Enable, disable and configure adapters",
   columns: {
     id: "ID",

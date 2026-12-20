@@ -193,3 +193,11 @@ export type EventFilterState = {
   entries: EventFilterEntry[];
   counts?: Record<string, number>;
 };
+
+export type RegistryAccount = {
+  uin: number;
+  instanceId: string;
+  profileDir?: string;
+  autoInject: boolean;
+  nickname?: string;
+};

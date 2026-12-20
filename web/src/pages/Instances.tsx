@@ -12,7 +12,7 @@ import { errorMessage } from "@/api/errors";
 import { useLocale } from "@/i18n";
 import { generateStrongToken } from "@/lib/token";
 import { usePolling } from "@/hooks/usePolling";
-import type { ConcurrencyLimit, InstanceView, PermissionGroup, ServerView } from "@/api/types";
+import type { ConcurrencyLimit, InstanceView, PermissionGroup, RegistryAccount, ServerView } from "@/api/types";
 import {
   INSTANCE_CONCURRENCY,
   SERVER_CONCURRENCY,
@@ -45,6 +45,9 @@ export default function Instances() {
   const [busy, setBusy] = useState(false);
   const [permissionGroups, setPermissionGroups] = useState<PermissionGroup[]>([]);
   const [concurrencyDrafts, setConcurrencyDrafts] = useState<Record<string, ConcurrencyLimit>>({});
+  const [registry, setRegistry] = useState<RegistryAccount[]>([]);
+  const [addUin, setAddUin] = useState("");
+  const [registryBusy, setRegistryBusy] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -58,6 +61,46 @@ export default function Instances() {
       alive = false;
     };
   }, []);
+
+  const loadRegistry = useCallback(async () => (await api.registryAccounts()).accounts, []);
+  const regPoll = usePolling<RegistryAccount[]>(loadRegistry, 4000);
+
+  useEffect(() => {
+    if (regPoll.data) setRegistry(regPoll.data);
+  }, [regPoll.data]);
+
+  const addAccount = async () => {
+    const uin = Number(addUin.trim());
+    if (!Number.isInteger(uin) || uin <= 0) {
+      toast.show(t("instances.account.invalidUin"), "bad");
+      return;
+    }
+    setRegistryBusy(true);
+    try {
+      const reply = await api.addRegistryAccount(uin, "");
+      setRegistry((current) => {
+        const rest = current.filter((a) => a.uin !== reply.account.uin);
+        return [...rest, reply.account];
+      });
+      setAddUin("");
+      toast.show(t("instances.account.added"));
+    } catch (err) {
+      toast.show(errorMessage(err), "bad");
+    } finally {
+      setRegistryBusy(false);
+    }
+  };
+
+  const toggleAutoInject = async (uin: number, autoInject: boolean) => {
+    try {
+      const reply = await api.setRegistryAutoInject(uin, autoInject);
+      setRegistry((current) =>
+        current.map((a) => (a.uin === uin ? reply.account : a)),
+      );
+    } catch (err) {
+      toast.show(errorMessage(err), "bad");
+    }
+  };
 
   const loadInstances = useCallback(async () => (await api.instances()).instances, []);
   const instPoll = usePolling<InstanceView[]>(loadInstances, 2500);
@@ -224,6 +267,59 @@ export default function Instances() {
           </Card>
         ))}
       </div>
+
+      <Card className="mb-6">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold">{t("instances.account.title")}</h2>
+            <p className="mt-1 text-xs text-flow-mute">{t("instances.account.hint")}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              data-testid="registry-add-uin"
+              value={addUin}
+              onChange={(event) => setAddUin(event.target.value)}
+              placeholder={t("instances.account.uinPlaceholder")}
+              className="w-40 rounded-lg border border-black/10 bg-white px-3 py-2 text-sm outline-none focus:border-flow-teal"
+            />
+            <Button size="sm" onClick={() => void addAccount()} disabled={registryBusy}>
+              <Plus className="h-3.5 w-3.5" />
+              {t("instances.account.add")}
+            </Button>
+          </div>
+        </div>
+        {registry.length === 0 ? (
+          <p className="text-sm text-flow-mute">{t("instances.account.none")}</p>
+        ) : (
+          <ul className="flex flex-col gap-1.5">
+            {registry.map((acc) => (
+              <li
+                key={acc.uin}
+                data-testid={`registry-account-${acc.uin}`}
+                className="flex flex-wrap items-center gap-3 rounded-xl bg-black/[0.02] px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">
+                    {acc.nickname || acc.uin}
+                    {acc.instanceId ? (
+                      <span className="ml-2 font-mono text-xs text-flow-mute">{acc.instanceId}</span>
+                    ) : null}
+                  </p>
+                  {acc.profileDir ? (
+                    <p className="truncate text-xs text-flow-mute">{acc.profileDir}</p>
+                  ) : null}
+                </div>
+                <Toggle
+                  checked={acc.autoInject}
+                  label={t("instances.account.autoInject")}
+                  testId={`registry-auto-${acc.uin}`}
+                  onChange={(next) => void toggleAutoInject(acc.uin, next)}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
 
       {rows.length > 0 ? (
         <Card className="mb-6">

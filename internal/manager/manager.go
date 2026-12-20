@@ -42,6 +42,10 @@ type Manager struct {
 	// reveals the account; it runs only while a qq-kind instance exists.
 	goqWatchOnce sync.Once
 	goqWatchDone chan struct{}
+
+	// registerAccount persists a discovered account; set by the composition
+	// root (manager must not import config).
+	registerAccount func(uin int64, nickname, profileDir string) error
 }
 
 func New(root *obs.Logger, dataDir, version string) *Manager {
@@ -55,6 +59,12 @@ func New(root *obs.Logger, dataDir, version string) *Manager {
 	}
 	m.perm = svc
 	return m
+}
+
+// SetAccountRegistrar installs the account registrar supplied by the
+// composition root. It persists a discovered account into config/instances/.
+func (m *Manager) SetAccountRegistrar(fn func(uin int64, nickname, profileDir string) error) {
+	m.registerAccount = fn
 }
 
 func (m *Manager) SetConfigPath(path string) {

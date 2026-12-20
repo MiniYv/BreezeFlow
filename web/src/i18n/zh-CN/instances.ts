@@ -1,5 +1,6 @@
 export default {
-  title: "实例管理",
+
+  account: { title: "账号登记", hint: "登录过的 QQ 号会自动登记；勾选自动注入后，下次启动会拉起并注入该号。", add: "手动添加", uinPlaceholder: "QQ 号", invalidUin: "请输入有效的 QQ 号", added: "已登记", none: "暂无登记账号", autoInject: "自动注入" },  title: "实例管理",
   subtitle: "启用、停用与端口配置",
   columns: {
     id: "标识",

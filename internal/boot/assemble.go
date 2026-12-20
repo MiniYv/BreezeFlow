@@ -125,6 +125,12 @@ func Assemble(opts Options) (*App, error) {
 
 	mgr := manager.New(log, dataDir, version)
 	mgr.SetConfigPath(cfgPath)
+	// The manager discovers accounts but must not own the config files; hand it
+	// the registrar so a found account lands in config/instances/.
+	mgr.SetAccountRegistrar(func(uin int64, nickname, profileDir string) error {
+		_, _, err := config.UpsertAccount(paths, uin, nickname, profileDir)
+		return err
+	})
 	// config/obrt.json owns the MCP group binding; sync it into the runtime store.
 	if err := mgr.SetMCPPermissionGroup(cfg.WebUI.MCPPermissionGroupID); err != nil {
 		log.Warnf("mcp permission group %q rejected: %v", cfg.WebUI.MCPPermissionGroupID, err)

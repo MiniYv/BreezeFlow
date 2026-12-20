@@ -2,6 +2,7 @@ import type {
   ActionEnvelope,
   EventFilterKind,
   EventFilterState,
+  RegistryAccount,
   InjectResult,
   InstanceView,
   LogEntry,
@@ -194,6 +195,16 @@ export const api = {
       "POST",
       "/api/event-filter/refresh",
       { kind, uin },
+    ),
+  registryAccounts: () =>
+    request<{ accounts: RegistryAccount[] }>("GET", "/api/registry/accounts"),
+  addRegistryAccount: (uin: number, nickname: string) =>
+    request<{ account: RegistryAccount }>("POST", "/api/registry/accounts", { uin, nickname }),
+  setRegistryAutoInject: (uin: number, autoInject: boolean) =>
+    request<{ account: RegistryAccount }>(
+      "PATCH",
+      `/api/registry/accounts/${uin}`,
+      { autoInject },
     ),
   setMCPPermissionGroup: (permissionGroupId: string) =>
     request<{ enabled: boolean; permissionGroupId: string }>("POST", "/api/settings/mcp", {

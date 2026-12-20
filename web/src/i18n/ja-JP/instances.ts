@@ -1,5 +1,6 @@
 export default {
-  title: "インスタンス",
+
+  account: { title: "アカウント登録", hint: "ログインした QQ アカウントは自動登録されます。自動注入をオンにすると次回起動時に起動して注入します。", add: "手動追加", uinPlaceholder: "QQ 番号", invalidUin: "有効な QQ 番号を入力してください", added: "登録しました", none: "登録アカウントなし", autoInject: "自動注入" },  title: "インスタンス",
   subtitle: "有効化、無効化、アダプタ設定",
   columns: {
     id: "ID",

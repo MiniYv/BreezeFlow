@@ -283,8 +283,7 @@ func (s *Stub) EventFilter() model.EventFilter {
 	return out
 }
 
-func (s *Stub) SaveEventFilter(policy model.EventFilter) error {
-	policy.Normalize()
+func (s *Stub) SaveEventFilter(policy model.EventFilter) error {	policy.Normalize()
 	if err := policy.Validate(); err != nil {
 		return err
 	}
