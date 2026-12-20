@@ -12,6 +12,7 @@ require (
 	github.com/stretchr/testify v1.9.0
 	github.com/yoshino-s/silk-go v0.1.0
 	golang.org/x/crypto v0.59.0
+	golang.org/x/image v0.27.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/tools v0.52.0
 	modernc.org/sqlite v1.62.0

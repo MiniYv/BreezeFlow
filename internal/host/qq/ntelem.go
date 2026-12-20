@@ -14,6 +14,10 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	// WebP is the format QQ's sticker packs ship in (VP8X, often with alpha);
+	// registering the decoder lets picElement measure those images instead of
+	// failing with "image: unknown format".
+	_ "golang.org/x/image/webp"
 	"io"
 	"net/http"
 	"os"

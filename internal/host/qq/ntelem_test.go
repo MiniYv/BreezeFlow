@@ -3,7 +3,13 @@ package qq
 // ntelem_test.go checks the NT element builders against the field contract;
 // no QQ process is involved.
 
-import "testing"
+import (
+	"bytes"
+	"image"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func newBuilderService() *Service {
 	return NewService(nil)
@@ -135,5 +141,21 @@ func TestSniffExt(t *testing.T) {
 	}
 	if got := sniffExt([]byte("\xff\xd8\xff")); got != ".jpg" {
 		t.Fatalf("jpeg: %q", got)
+	}
+}
+
+// TestWebPDecodeConfig guards the webp decoder registration: a real sticker
+// pack ships WebP (VP8X with alpha), which used to fail "image: unknown format".
+func TestWebPDecodeConfig(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "sample.webp"))
+	if err != nil {
+		t.Fatalf("read sample.webp: %v", err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("webp DecodeConfig: %v", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		t.Fatalf("webp dimensions = %dx%d, want positive", cfg.Width, cfg.Height)
 	}
 }
