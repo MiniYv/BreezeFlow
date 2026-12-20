@@ -1,5 +1,5 @@
 import { fileURLToPath, URL } from "node:url";
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
@@ -21,9 +21,15 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: "http://127.0.0.1:9420",
-        changeOrigin: true,
+        // Keep the browser Host so the backend same-origin guard accepts dev traffic.
+        changeOrigin: false,
       },
     },
+  },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["./src/test/setup.ts"],
+    css: false,
   },
 });
 

@@ -13,6 +13,7 @@ type Server struct {
 	host    Host
 	name    string
 	version string
+	guard   Guard
 }
 
 // New builds a server bound to one host adapter.
@@ -52,6 +53,15 @@ func (s *Server) Handle(ctx context.Context, raw []byte) []byte {
 		if err != nil {
 			return s.fail(req, CodeInternalError, err.Error())
 		}
+		if s.guard != nil && len(tools) > 0 {
+			filtered := make([]Tool, 0, len(tools))
+			for _, tool := range tools {
+				if s.guard.Visible(ctx, tool.Name) {
+					filtered = append(filtered, tool)
+				}
+			}
+			tools = filtered
+		}
 		if tools == nil {
 			tools = []Tool{}
 		}
@@ -77,6 +87,11 @@ func (s *Server) callTool(ctx context.Context, req Request) []byte {
 	if body.Name == "" {
 		return s.fail(req, CodeInvalidParams, "name is required")
 	}
+	if s.guard != nil {
+		if err := s.guard.Authorize(ctx, body.Name); err != nil {
+			return s.reply(req, ToolResult{Content: textContent(guardFailure(err)), IsError: true})
+		}
+	}
 	out, err := s.host.Call(ctx, body.Name, body.Arguments)
 	if err != nil {
 		// A failed tool is a result, not a protocol error: the model needs to
@@ -85,6 +100,9 @@ func (s *Server) callTool(ctx context.Context, req Request) []byte {
 			Content: textContent(map[string]any{"status": "failed", "wording": err.Error()}),
 			IsError: true,
 		})
+	}
+	if actionFailed(out) {
+		return s.reply(req, ToolResult{Content: textContent(out), IsError: true})
 	}
 	return s.reply(req, ToolResult{Content: textContent(out)})
 }

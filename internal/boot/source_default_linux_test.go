@@ -9,8 +9,11 @@ func TestDefaultSourceLinux(t *testing.T) {
 		t.Fatalf("defaultSourceKind() = %q, want qq", got)
 	}
 	s := defaultSource()
-	if s.Kind != "qq" || s.InjectMode != "auto" || !s.AutoInject || s.ProcessName != "qq" {
-		t.Fatalf("defaultSource() = %+v, want qq/auto/autoInject/qq", s)
+	if s.Kind != "qq" || s.InjectMode != "auto" || !s.AutoInject || s.ProcessName != "QQ" {
+		t.Fatalf("defaultSource() = %+v, want qq/auto/autoInject/QQ", s)
+	}
+	if s.PipeName != "breezeflow24" {
+		t.Fatalf("defaultSource() pipeName = %q, want breezeflow24", s.PipeName)
 	}
 	if got := defaultInjectMode("qq"); got != "auto" {
 		t.Fatalf("defaultInjectMode(qq) = %q, want auto", got)

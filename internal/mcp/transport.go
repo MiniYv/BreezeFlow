@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/subtle"
 	"io"
 	"net/http"
 	"strings"
@@ -88,13 +89,21 @@ func (h *Handler) authorized(r *http.Request) bool {
 		return true
 	}
 	v := r.Header.Get("Authorization")
-	if strings.HasPrefix(v, "Bearer ") && strings.TrimPrefix(v, "Bearer ") == h.token {
+	if strings.HasPrefix(v, "Bearer ") && secureEqual(strings.TrimPrefix(v, "Bearer "), h.token) {
 		return true
 	}
-	if r.Header.Get("X-OBRT-Token") == h.token {
+	if secureEqual(r.Header.Get("X-OBRT-Token"), h.token) {
 		return true
 	}
 	// Some hosted agents cannot set request headers; a query token keeps them
 	// usable. It travels inside TLS, and the endpoint is opt-in.
-	return r.URL.Query().Get("token") == h.token
+	return secureEqual(r.URL.Query().Get("token"), h.token)
+}
+
+// secureEqual compares secrets without leaking their length mismatch timing.
+func secureEqual(got, want string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }

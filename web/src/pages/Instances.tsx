@@ -1,37 +1,34 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Pencil, Plus, Power, RotateCcw, Trash2 } from "lucide-react";
 import { AppShell, PageHeader } from "@/components/layout/AppShell";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Badge, Dot } from "@/components/ui/Badge";
+import { Toggle } from "@/components/ui/Toggle";
 import { useToast } from "@/components/ui/Toast";
+import { RateControls } from "@/components/permissions/RateControls";
 import { api } from "@/api/client";
+import { errorMessage } from "@/api/errors";
 import { useLocale } from "@/i18n";
+import { generateStrongToken } from "@/lib/token";
 import { usePolling } from "@/hooks/usePolling";
-import type { InstanceView, ServerSpec, ServerView } from "@/api/types";
+import type { ConcurrencyLimit, InstanceView, PermissionGroup, ServerView } from "@/api/types";
+import {
+  INSTANCE_CONCURRENCY,
+  SERVER_CONCURRENCY,
+  blankServerForm,
+  clampInt,
+  clampRate,
+  normalizeConcurrency,
+  rateLabel,
+  serverFormFromView,
+  serverSpecFromForm,
+  withCountSuffix,
+  type ServerFormState,
+} from "@/lib/permissions";
 
 const KINDS = ["http", "ws-server", "ws-client", "http-client"] as const;
 type Kind = (typeof KINDS)[number];
-
-const blank = (): ServerSpec => ({
-  id: "",
-  kind: "http",
-  role: "Universal",
-  name: "",
-  host: "127.0.0.1",
-  port: 3000,
-  path: "/",
-  token: "",
-  suffix: "",
-  enabled: false,
-  target: "",
-  retrySecond: 0,
-  messageFormat: "array",
-  report: false,
-  reportUrl: "",
-  maxPayload: 1048576,
-  maxBody: 4194304,
-});
 
 function statusTone(status: string): "ok" | "bad" | "warn" | "mute" {
   if (status === "ok") return "ok";
@@ -43,9 +40,24 @@ function statusTone(status: string): "ok" | "bad" | "warn" | "mute" {
 export default function Instances() {
   const { t } = useLocale();
   const toast = useToast();
-  const [form, setForm] = useState<ServerSpec | null>(null);
+  const [form, setForm] = useState<ServerFormState | null>(null);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [permissionGroups, setPermissionGroups] = useState<PermissionGroup[]>([]);
+  const [concurrencyDrafts, setConcurrencyDrafts] = useState<Record<string, ConcurrencyLimit>>({});
+
+  useEffect(() => {
+    let alive = true;
+    void api
+      .permissionGroups()
+      .then((reply) => {
+        if (alive) setPermissionGroups(reply.groups);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const loadInstances = useCallback(async () => (await api.instances()).instances, []);
   const instPoll = usePolling<InstanceView[]>(loadInstances, 2500);
@@ -71,12 +83,12 @@ export default function Instances() {
 
   const openCreate = () => {
     setEditing(false);
-    setForm({ ...blank(), port: freePort() });
+    setForm(blankServerForm(freePort()));
   };
 
   const openEdit = (spec: ServerView) => {
     setEditing(true);
-    setForm({ ...spec });
+    setForm(serverFormFromView(spec));
   };
 
   const closeForm = () => {
@@ -92,13 +104,14 @@ export default function Instances() {
     }
     setBusy(true);
     try {
-      if (editing) await api.updateServer(instance.id, form.id, form);
-      else await api.createServer(instance.id, form);
+      const payload = serverSpecFromForm(form);
+      if (editing) await api.updateServer(instance.id, form.id, payload);
+      else await api.createServer(instance.id, payload);
       toast.show(editing ? t("instances.updated") : t("instances.added"));
       closeForm();
       srvPoll.reload();
     } catch (err) {
-      toast.show(String(err), "bad");
+      toast.show(errorMessage(err), "bad");
     } finally {
       setBusy(false);
     }
@@ -111,7 +124,7 @@ export default function Instances() {
       toast.show(t("instances.removed"));
       srvPoll.reload();
     } catch (err) {
-      toast.show(String(err), "bad");
+      toast.show(errorMessage(err), "bad");
     }
   };
 
@@ -122,7 +135,7 @@ export default function Instances() {
       toast.show(t("instances.updated"));
       instPoll.reload();
     } catch (err) {
-      toast.show(String(err), "bad");
+      toast.show(errorMessage(err), "bad");
     }
   };
 
@@ -132,8 +145,36 @@ export default function Instances() {
       toast.show(t("instances.restarted"));
       instPoll.reload();
     } catch (err) {
-      toast.show(String(err), "bad");
+      toast.show(errorMessage(err), "bad");
     }
+  };
+
+  const concurrencyOf = (row: InstanceView): ConcurrencyLimit =>
+    concurrencyDrafts[row.id] ?? normalizeConcurrency(row.instanceConcurrency, INSTANCE_CONCURRENCY);
+
+  const updateInstanceConcurrency = async (row: InstanceView, next: ConcurrencyLimit) => {
+    const previous = concurrencyOf(row);
+    const clamped: ConcurrencyLimit = {
+      enabled: next.enabled,
+      max: clampInt(next.max, INSTANCE_CONCURRENCY.min, INSTANCE_CONCURRENCY.max, INSTANCE_CONCURRENCY.fallback),
+    };
+    setConcurrencyDrafts((current) => ({ ...current, [row.id]: clamped }));
+    try {
+      await api.patchInstance(row.id, { instanceConcurrency: clamped });
+      toast.show(t("instances.server.instanceConcurrencySaved"));
+      instPoll.reload();
+    } catch (err) {
+      setConcurrencyDrafts((current) => ({ ...current, [row.id]: previous }));
+      toast.show(
+        `${t("instances.server.instanceConcurrencyFailed")}: ${errorMessage(err)}`,
+        "bad",
+      );
+    }
+  };
+
+  const groupName = (id?: string) => {
+    const key = id && id !== "" ? id : "default";
+    return permissionGroups.find((group) => group.id === key)?.name ?? key;
   };
 
   const field = (label: string, node: React.ReactNode) => (
@@ -145,6 +186,10 @@ export default function Instances() {
 
   const inputClass =
     "w-full rounded-lg border border-black/10 bg-white px-3 py-2 text-sm outline-none focus:border-flow-teal";
+
+  const selectedGroup = form?.permissionGroupId || "default";
+  const selectedGroupMissing =
+    Boolean(form) && !permissionGroups.some((group) => group.id === selectedGroup);
 
   return (
     <AppShell>
@@ -180,6 +225,67 @@ export default function Instances() {
         ))}
       </div>
 
+      {rows.length > 0 ? (
+        <Card className="mb-6">
+          <h2 className="text-base font-semibold">{t("instances.server.instanceConcurrencyTitle")}</h2>
+          <p className="mt-1 text-xs text-flow-mute">
+            {t("instances.server.instanceConcurrencyHint")} · {t("instances.server.concurrencyWait")}
+          </p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            {rows.map((row) => {
+              const limit = concurrencyOf(row);
+              return (
+                <div
+                  key={row.id}
+                  data-testid={`instance-concurrency-${row.id}`}
+                  className="rounded-xl bg-black/[0.02] px-4 py-3"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="font-mono text-xs text-flow-mute">
+                      {row.id} · {row.uin || "-"}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Toggle
+                        checked={limit.enabled}
+                        label={t("instances.server.instanceConcurrencyEnable")}
+                        testId={`instance-concurrency-enabled-${row.id}`}
+                        onChange={(next) =>
+                          void updateInstanceConcurrency(row, { ...limit, enabled: next })
+                        }
+                      />
+                      <span className="text-xs text-flow-mute">
+                        {limit.enabled
+                          ? withCountSuffix(t("permissions.concurrency.value"), limit.max)
+                          : t("instances.server.instanceConcurrencyUnlimited")}
+                      </span>
+                    </div>
+                  </div>
+                  <div className={`mt-2 flex items-center gap-2 ${limit.enabled ? "" : "opacity-50"}`}>
+                    <input
+                      type="range"
+                      aria-label={t("instances.server.instanceConcurrencyTitle")}
+                      data-testid={`instance-concurrency-slider-${row.id}`}
+                      min={INSTANCE_CONCURRENCY.min}
+                      max={INSTANCE_CONCURRENCY.max}
+                      step={1}
+                      value={limit.max}
+                      disabled={!limit.enabled}
+                      onChange={(event) =>
+                        void updateInstanceConcurrency(row, {
+                          ...limit,
+                          max: Number(event.target.value),
+                        })
+                      }
+                      className="h-2 flex-1 accent-flow-teal disabled:cursor-not-allowed"
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      ) : null}
+
       <Card padded={false}>
         <div className="flex items-center justify-between border-b border-black/5 px-6 py-4">
           <div>
@@ -207,6 +313,12 @@ export default function Instances() {
                     {spec.kind === "http" || spec.kind === "ws-server"
                       ? `${spec.host}:${spec.port}${spec.path}`
                       : spec.target}
+                  </p>
+                  <p
+                    data-testid={`server-group-${spec.id}`}
+                    className="text-xs text-flow-mute"
+                  >
+                    {t("instances.server.boundGroup")}: {groupName(spec.permissionGroupId)}
                   </p>
                 </div>
                 <Badge tone={statusTone(spec.status)}>
@@ -283,19 +395,49 @@ export default function Instances() {
                   />,
                 )}
               {field(t("instances.server.token"),
-                <input
-                  value={form.token}
-                  onChange={(event) => setForm({ ...form, token: event.target.value })}
-                  placeholder={t("instances.server.tokenPlaceholder")}
+                <div className="flex gap-2">
+                  <input
+                    data-testid="server-token"
+                    value={form.token}
+                    onChange={(event) => setForm({ ...form, token: event.target.value })}
+                    placeholder={t("instances.server.tokenPlaceholder")}
+                    className={inputClass}
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setForm({ ...form, token: generateStrongToken() })}
+                    data-testid="server-token-generate"
+                  >
+                    {t("common.generateToken")}
+                  </Button>
+                </div>,
+              )}
+              {field(t("instances.server.permissionGroup"),
+                <select
+                  data-testid="server-permission-group"
+                  value={selectedGroup}
+                  onChange={(event) =>
+                    setForm({ ...form, permissionGroupId: event.target.value })
+                  }
                   className={inputClass}
-                />,
+                >
+                  {permissionGroups.length === 0 || selectedGroupMissing ? (
+                    <option value={selectedGroup}>{selectedGroup}</option>
+                  ) : null}
+                  {permissionGroups.map((group) => (
+                    <option key={group.id} value={group.id}>
+                      {group.name}
+                    </option>
+                  ))}
+                </select>,
               )}
               {form.kind === "ws-server" || form.kind === "ws-client"
                 ? field(t("instances.server.role"),
                     <select
                       value={form.role}
                       onChange={(event) =>
-                        setForm({ ...form, role: event.target.value as ServerSpec["role"] })
+                        setForm({ ...form, role: event.target.value as ServerSpecRole })
                       }
                       className={inputClass}
                     >
@@ -342,6 +484,111 @@ export default function Instances() {
                 : null}
             </div>
 
+            <div className="mb-4 grid gap-4 rounded-xl bg-black/[0.02] p-4 sm:grid-cols-2">
+              <div>
+                <div className="mb-2 flex items-center gap-3">
+                  <span className="text-xs font-medium text-flow-mute">
+                    {t("instances.server.rateOverride")}
+                  </span>
+                  <Toggle
+                    checked={form.rateOverrideOn}
+                    label={t("instances.server.rateOverride")}
+                    testId="server-rate-override"
+                    onChange={(next) => setForm({ ...form, rateOverrideOn: next })}
+                  />
+                </div>
+                {form.rateOverrideOn ? (
+                  <>
+                    <div className="mb-2 flex items-center gap-3">
+                      <Toggle
+                        checked={form.rateLimitEnabled}
+                        label={t("instances.server.rateOverrideEnable")}
+                        testId="server-rate-limit-enabled"
+                        onChange={(next) => setForm({ ...form, rateLimitEnabled: next })}
+                      />
+                      <span className="text-xs text-flow-mute">
+                        {form.rateLimitEnabled
+                          ? rateLabel(clampRate(form.rateLimit), t)
+                          : t("instances.server.rateLimitUnlimited")}
+                      </span>
+                    </div>
+                    <RateControls
+                      limit={form.rateLimit}
+                      disabled={!form.rateLimitEnabled}
+                      testPrefix="server-rate"
+                      onChange={(next) => setForm({ ...form, rateLimit: next })}
+                    />
+                    <p className="mt-1 text-xs text-flow-mute">
+                      {t("instances.server.rateOverrideHint")}
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-xs text-flow-mute">{t("instances.server.rateOverrideHint")}</p>
+                )}
+              </div>
+              <div>
+                <div className="mb-2 flex items-center gap-3">
+                  <span className="text-xs font-medium text-flow-mute">
+                    {t("instances.server.concurrencyOverride")}
+                  </span>
+                  <Toggle
+                    checked={form.concurrencyOverrideOn}
+                    label={t("instances.server.concurrencyOverride")}
+                    testId="server-concurrency-override"
+                    onChange={(next) => setForm({ ...form, concurrencyOverrideOn: next })}
+                  />
+                </div>
+                {form.concurrencyOverrideOn ? (
+                  <>
+                    <div className="mb-2 flex items-center gap-3">
+                      <Toggle
+                        checked={form.concurrencyEnabled}
+                        label={t("instances.server.concurrencyOverrideEnable")}
+                        testId="server-concurrency-enabled"
+                        onChange={(next) => setForm({ ...form, concurrencyEnabled: next })}
+                      />
+                      <span className="text-xs text-flow-mute">
+                        {form.concurrencyEnabled
+                          ? withCountSuffix(t("permissions.concurrency.value"), form.concurrencyMax)
+                          : t("instances.server.concurrencyUnlimited")}
+                      </span>
+                    </div>
+                    <div className={`flex items-center gap-2 ${form.concurrencyEnabled ? "" : "opacity-50"}`}>
+                      <input
+                        type="range"
+                        aria-label={t("instances.server.concurrencyMax")}
+                        data-testid="server-concurrency-max"
+                        min={SERVER_CONCURRENCY.min}
+                        max={SERVER_CONCURRENCY.max}
+                        step={1}
+                        value={form.concurrencyMax}
+                        disabled={!form.concurrencyEnabled}
+                        onChange={(event) =>
+                          setForm({
+                            ...form,
+                            concurrencyMax: clampInt(
+                              Number(event.target.value),
+                              SERVER_CONCURRENCY.min,
+                              SERVER_CONCURRENCY.max,
+                              SERVER_CONCURRENCY.fallback,
+                            ),
+                          })
+                        }
+                        className="h-2 flex-1 accent-flow-teal disabled:cursor-not-allowed"
+                      />
+                    </div>
+                    <p className="mt-1 text-xs text-flow-mute">
+                      {t("instances.server.concurrencyOverrideHint")} · {t("instances.server.concurrencyWait")}
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-xs text-flow-mute">
+                    {t("instances.server.concurrencyOverrideHint")}
+                  </p>
+                )}
+              </div>
+            </div>
+
             <div className="mb-4 flex items-center gap-3">
               <span className="text-xs font-medium text-flow-mute">
                 {t("instances.server.enabled")}
@@ -366,6 +613,10 @@ export default function Instances() {
               <span className="text-sm">{form.enabled ? t("instances.server.on") : t("instances.server.off")}</span>
             </div>
 
+            <p className="mb-4 text-xs text-flow-mute">
+              {t("instances.server.permissionGroupHint")} · {t("instances.server.concurrencyWait")}
+            </p>
+
             <div className="flex gap-2">
               <Button onClick={() => void save()} disabled={busy}>
                 {busy ? t("common.loading") : t("common.save")}
@@ -380,3 +631,5 @@ export default function Instances() {
     </AppShell>
   );
 }
+
+type ServerSpecRole = ServerView["role"];

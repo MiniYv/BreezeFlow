@@ -1,15 +1,25 @@
 import type {
   ActionEnvelope,
+  EventFilterKind,
+  EventFilterState,
   InjectResult,
   InstanceView,
   LogEntry,
   LoginReply,
+  PermissionAction,
+  PermissionBindings,
+  PermissionGroup,
   QQScan,
   ServerSpec,
   ServerView,
   StateView,
   SystemStat,
 } from "./types";
+
+export type PermissionSnapshot = {
+  group: PermissionGroup;
+  bindings: PermissionBindings;
+};
 
 export class ApiError extends Error {
   readonly status: number;
@@ -134,10 +144,59 @@ export const api = {
   token: () => request<{ permanent: boolean; preview: string }>("GET", "/api/settings/token"),
   setToken: (token: string) =>
     request<{ permanent: boolean; preview: string }>("POST", "/api/settings/token", { token }),
-  mcp: () => request<{ enabled: boolean }>("GET", "/api/settings/mcp"),
+  mcp: () => request<{ enabled: boolean; permissionGroupId: string }>("GET", "/api/settings/mcp"),
   setMCP: (enabled: boolean) =>
-    request<{ enabled: boolean }>("POST", "/api/settings/mcp", { enabled }),
+    request<{ enabled: boolean; permissionGroupId: string }>("POST", "/api/settings/mcp", { enabled }),
   mcpToken: () => request<{ configured: boolean; preview: string }>("GET", "/api/settings/mcp-token"),
   setMCPToken: (token: string) =>
     request<{ configured: boolean; preview: string }>("POST", "/api/settings/mcp-token", { token }),
+
+  permissionActions: () =>
+    request<{ actions: PermissionAction[] }>("GET", "/api/permissions/actions"),
+  permissionGroups: () =>
+    request<{ groups: PermissionGroup[]; bindings: PermissionBindings }>(
+      "GET",
+      "/api/permissions/groups",
+    ),
+  permissionGroup: (id: string) =>
+    request<{ group: PermissionGroup }>(
+      "GET",
+      `/api/permissions/groups/${encodeURIComponent(id)}`,
+    ),
+  createPermissionGroup: (name: string, description: string, protocol: "onebot" | "mcp" = "onebot") =>
+    request<PermissionSnapshot>("POST", "/api/permissions/groups", { name, description, protocol }),
+  updatePermissionGroup: (id: string, group: PermissionGroup) =>
+    request<PermissionSnapshot>(
+      "PATCH",
+      `/api/permissions/groups/${encodeURIComponent(id)}`,
+      group,
+    ),
+  deletePermissionGroup: (id: string, force = false) =>
+    request<{ ok: boolean; bindings: PermissionBindings }>(
+      "DELETE",
+      `/api/permissions/groups/${encodeURIComponent(id)}${force ? "?force=true" : ""}`,
+    ),
+  eventFilter: () => request<EventFilterState>("GET", "/api/event-filter"),
+  setEventFilter: (patch: { enabled?: boolean; mode?: string }) =>
+    request<EventFilterState>("PUT", "/api/event-filter", patch),
+  addEventFilterEntries: (kind: EventFilterKind, raw: string) =>
+    request<{ added: number[]; skipped: number[]; invalid: string[]; filter: EventFilterState }>(
+      "POST",
+      "/api/event-filter/entries",
+      { kind, raw },
+    ),
+  renameEventFilterEntry: (kind: EventFilterKind, uin: number, name: string) =>
+    request<EventFilterState>("PATCH", `/api/event-filter/entries/${kind}/${uin}`, { name }),
+  deleteEventFilterEntry: (kind: EventFilterKind, uin: number) =>
+    request<EventFilterState>("DELETE", `/api/event-filter/entries/${kind}/${uin}`),
+  refreshEventFilter: (kind?: EventFilterKind, uin?: number) =>
+    request<{ refreshed: number; failed: number; filter: EventFilterState }>(
+      "POST",
+      "/api/event-filter/refresh",
+      { kind, uin },
+    ),
+  setMCPPermissionGroup: (permissionGroupId: string) =>
+    request<{ enabled: boolean; permissionGroupId: string }>("POST", "/api/settings/mcp", {
+      permissionGroupId,
+    }),
 };

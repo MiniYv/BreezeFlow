@@ -56,7 +56,7 @@ func infoActions(deps Deps) []def {
 				Returns: "{ actions: [{name, category, summary, type, params, returns}] }",
 			},
 			run: func(_ context.Context, _ map[string]json.RawMessage) model.ActionResult {
-				return model.OK(map[string]any{"actions": actionCatalog(deps)})
+				return model.OK(map[string]any{"actions": annotateActionCatalog(actionCatalog(deps))})
 			},
 		},
 		{

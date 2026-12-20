@@ -1,5 +1,7 @@
 package ui
 
+import "obrt/internal/model"
+
 // ActionParam describes one action parameter for the panel's debugger.
 type ActionParam struct {
 	Name     string `json:"name"`
@@ -52,6 +54,8 @@ type InstanceView struct {
 	RecentErrors  []string `json:"recentErrors,omitempty"`
 	// FailedBy explains the failure counter: which action, how often, last wording.
 	FailedBy []ActionFailureView `json:"failedBy,omitempty"`
+	// InstanceConcurrency is the total external concurrency cap of this QQ instance.
+	InstanceConcurrency model.ConcurrencyLimit `json:"instanceConcurrency"`
 }
 
 // ActionFailureView is one row of the panel's failure breakdown.
@@ -118,6 +122,12 @@ type ServerSpec struct {
 	MessageFormat string `json:"messageFormat"`
 	MaxPayload    int64  `json:"maxPayload"`
 	MaxBody       int64  `json:"maxBody"`
+	// PermissionGroupID binds the endpoint; empty means the built-in default group.
+	PermissionGroupID string `json:"permissionGroupId,omitempty"`
+	// RateLimit overrides the group rate default; nil inherits, disabled is unlimited.
+	RateLimit *model.RateLimitOverride `json:"rateLimit,omitempty"`
+	// Concurrency overrides the group endpoint cap; nil inherits, disabled is unlimited.
+	Concurrency *model.ConcurrencyLimit `json:"concurrency,omitempty"`
 }
 
 // ServerView is a ServerSpec plus the state the runtime reports for it.
@@ -128,12 +138,13 @@ type ServerView struct {
 }
 
 type InstancePatch struct {
-	Enabled       *bool   `json:"enabled,omitempty"`
-	Source        *string `json:"source,omitempty"`
-	HTTPPort      *int    `json:"httpPort,omitempty"`
-	WSPort        *int    `json:"wsPort,omitempty"`
-	MessageFormat *string `json:"messageFormat,omitempty"`
-	ReportSelf    *bool   `json:"reportSelfMessage,omitempty"`
+	Enabled             *bool                    `json:"enabled,omitempty"`
+	Source              *string                  `json:"source,omitempty"`
+	HTTPPort            *int                     `json:"httpPort,omitempty"`
+	WSPort              *int                     `json:"wsPort,omitempty"`
+	MessageFormat       *string                  `json:"messageFormat,omitempty"`
+	ReportSelf          *bool                    `json:"reportSelfMessage,omitempty"`
+	InstanceConcurrency *model.ConcurrencyLimit `json:"instanceConcurrency,omitempty"`
 }
 
 type Host interface {
@@ -166,4 +177,24 @@ type Host interface {
 	Version() string
 	UptimeSec() int64
 	SetLogLevel(level string) error
+
+	// Permission management, backed by the hot-swapped runtime snapshot.
+	PermissionActions() ([]model.PermissionActionInfo, error)
+	PermissionGroups() []model.PermissionGroup
+	PermissionGroup(id string) (model.PermissionGroup, bool)
+	CreatePermissionGroup(name, desc string) (model.PermissionGroup, error)
+	CreatePermissionGroupFor(protocol, name, desc string) (model.PermissionGroup, error)
+	UpdatePermissionGroup(id string, g model.PermissionGroup) (model.PermissionGroup, error)
+	DeletePermissionGroup(id string, force bool) error
+	PermissionBindings() model.PermissionBindings
+	SetMCPPermissionGroup(groupID string) error
+
+	// Message-event drop policy: friends/groups listed here never reach any
+	// downstream bot. The policy is hot-swapped and persisted in config/.
+	EventFilter() model.EventFilter
+	SaveEventFilter(policy model.EventFilter) error
+	AddEventFilterEntries(kind string, uins []uint64) (added, skipped []uint64, err error)
+	RemoveEventFilterEntry(kind string, uin uint64) error
+	RenameEventFilterEntry(kind string, uin uint64, name string) error
+	RefreshEventFilter(kind string, uin uint64) (refreshed, failed int, err error)
 }

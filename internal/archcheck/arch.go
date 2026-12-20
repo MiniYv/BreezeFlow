@@ -23,6 +23,15 @@ type rule struct {
 	reason string
 }
 
+// allowEdges lists owner|import pairs that stay legal even though a forbid
+// prefix matches. A permission gate is shared policy, not an access layer, so
+// the facade and the entry adapters may use it directly; the gate itself is
+// kept dependency-free by its own rule below.
+var allowEdges = map[string]bool{
+	"internal/onebot|internal/manager/permission":    true,
+	"internal/transport|internal/manager/permission": true,
+}
+
 var rules = []rule{
 	{"internal/session", []string{"internal/protocol", "internal/onebot", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot"}, "access layer must not depend on protocol/onebot/consumers"},
 	{"internal/protocol", []string{"internal/onebot", "internal/session", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot"}, "decoder must not depend on adapters or access"},
@@ -32,6 +41,7 @@ var rules = []rule{
 	{"internal/onebot/actionkit", []string{"internal/session", "internal/protocol", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot", "internal/onebot/actions"}, "param parsing stays side-effect free"},
 	{"internal/onebot/msgparse", []string{"internal/session", "internal/transport", "internal/uiapi", "internal/manager", "internal/boot"}, "message parsing has no transport"},
 	{"internal/transport", []string{"internal/session", "internal/protocol", "internal/uiapi", "internal/manager"}, "entry adapters depend on the onebot facade"},
+	{"internal/manager/permission", []string{"internal/transport", "internal/mcp", "internal/uiapi", "internal/boot", "internal/manager", "internal/onebot"}, "permission gate is shared policy; it must not depend upward"},
 	{"internal/ui", []string{"internal/protocol", "internal/onebot", "internal/transport", "internal/uiapi", "internal/session", "internal/manager", "internal/boot"}, "UI talks only through Host"},
 	{"internal/uiapi", []string{"internal/protocol", "internal/onebot", "internal/session"}, "webui backend projects Host"},
 	{"internal/manager", []string{"internal/boot"}, "manager must not own the composition root"},
@@ -62,6 +72,9 @@ func LayeringViolations(root string) ([]string, error) {
 				continue
 			}
 			for _, imp := range imports {
+				if allowEdges[rel+"|"+strings.TrimPrefix(imp, ModulePrefix)] {
+					continue
+				}
 				for _, forbidden := range r.forbid {
 					if imp == ModulePrefix+forbidden || strings.HasPrefix(imp, ModulePrefix+forbidden+"/") {
 						out = append(out, fmt.Sprintf("%s imports %s (%s)", rel, strings.TrimPrefix(imp, ModulePrefix), r.reason))

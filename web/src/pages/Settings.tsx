@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/Button";
 import { useToast } from "@/components/ui/Toast";
 import { api } from "@/api/client";
 import { useLocale } from "@/i18n";
+import { generateStrongToken } from "@/lib/token";
 import { usePolling } from "@/hooks/usePolling";
 import type { Locale } from "@/i18n";
 import type { StateView } from "@/api/types";
@@ -215,6 +216,14 @@ export default function Settings() {
                 placeholder={t("settings.mcp.tokenPlaceholder")}
                 className="min-w-[180px] flex-1 rounded-lg border border-black/10 bg-white px-3 py-2 text-sm outline-none focus:border-flow-teal"
               />
+              <Button
+                variant="ghost"
+                onClick={() => setMcpTokenDraft(generateStrongToken())}
+                disabled={mcpTokenBusy}
+                data-testid="mcp-token-generate"
+              >
+                {t("common.generateToken")}
+              </Button>
               <Button onClick={() => void saveMCPToken()} disabled={mcpTokenBusy || !mcpTokenDraft}>
                 {mcpTokenBusy ? t("common.loading") : t("common.save")}
               </Button>

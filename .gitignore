@@ -104,3 +104,6 @@ obrt.json.bak.*
 /start.sh.gz
 /bin/*.bak
 /bin/*.bak-*
+
+# Runtime config (tokens, private ids, operator groups) is generated locally.
+/config/

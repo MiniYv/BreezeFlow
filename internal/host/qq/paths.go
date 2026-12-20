@@ -8,6 +8,7 @@ package qq
 // current directory, because a copied tree is often started from elsewhere.
 
 import (
+	"sync"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,9 @@ var (
 
 	configDataDir string
 	pathsReady    bool
+	// pathsMu serializes EnsurePaths: the capture bridge and the RPC client are
+	// started from different goroutines, and both resolve these globals.
+	pathsMu sync.Mutex
 )
 
 // InitPaths resolves and creates the runtime directories.
@@ -44,6 +48,8 @@ func InitPaths(dataDir string) error {
 // ensurePaths is idempotent, and the standalone tools rely on that: they never
 // call InitPaths and still need a usable RPC directory.
 func EnsurePaths() error {
+	pathsMu.Lock()
+	defer pathsMu.Unlock()
 	if pathsReady {
 		return nil
 	}
@@ -62,6 +68,14 @@ func EnsurePaths() error {
 	}
 	pathsReady = true
 	return nil
+}
+
+// uidCacheFile returns the resolved UID cache path under the paths lock so a
+// reader never observes the write EnsurePaths performs.
+func uidCacheFile() string {
+	pathsMu.Lock()
+	defer pathsMu.Unlock()
+	return UIDCachePath
 }
 
 // dataRoot applies the documented order.

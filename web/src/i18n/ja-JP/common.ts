@@ -16,6 +16,7 @@ export default {
   empty: "データなし",
   copy: "コピー",
   copied: "コピーしました",
+  generateToken: "強力なトークンを自動生成",
   optional: "任意",
   status: {
     online: "オンライン",

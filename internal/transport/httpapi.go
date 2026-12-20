@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"obrt/internal/manager/permission"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 )
@@ -22,6 +23,10 @@ type HTTPConfig struct {
 	Path        string
 	AccessToken string
 	MaxBody     int64
+	// Principal binding used for permission checks on every action.
+	InstanceID        string
+	ServerID          string
+	PermissionGroupID string
 }
 
 type HTTPServer struct {
@@ -42,6 +47,15 @@ func NewHTTP(cfg HTTPConfig, be Backend, log *obs.Logger) *HTTPServer {
 	if cfg.MaxBody <= 0 {
 		cfg.MaxBody = 4 << 20
 	}
+	if cfg.InstanceID == "" {
+		cfg.InstanceID = "default"
+	}
+	if cfg.ServerID == "" {
+		cfg.ServerID = "http"
+	}
+	if cfg.PermissionGroupID == "" {
+		cfg.PermissionGroupID = permission.DefaultGroupID
+	}
 	if log != nil {
 		log = log.Scope("onebot.http")
 	}
@@ -49,6 +63,30 @@ func NewHTTP(cfg HTTPConfig, be Backend, log *obs.Logger) *HTTPServer {
 }
 
 func (h *HTTPServer) Addr() string { return net.JoinHostPort(h.cfg.Host, fmt.Sprint(h.cfg.Port)) }
+
+func (h *HTTPServer) principal() model.Principal {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return endpointPrincipal(h.cfg.InstanceID, h.cfg.ServerID, h.cfg.PermissionGroupID)
+}
+
+// SetPermissionGroup rebinds this endpoint without restarting the listener; the
+// next request is checked against the new group.
+func (h *HTTPServer) SetPermissionGroup(groupID string) {
+	if groupID == "" {
+		groupID = permission.DefaultGroupID
+	}
+	h.mu.Lock()
+	h.cfg.PermissionGroupID = groupID
+	h.mu.Unlock()
+}
+
+// PermissionGroup reports the binding currently enforced on requests.
+func (h *HTTPServer) PermissionGroup() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.cfg.PermissionGroupID
+}
 
 func (h *HTTPServer) Start() error {
 	if h.cfg.Port == 0 {
@@ -108,6 +146,7 @@ func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, model.Fail(model.RetUnauthorized, "unauthorized"))
 		return
 	}
+	r = r.WithContext(model.WithPrincipal(r.Context(), h.principal()))
 	// Path-style OneBot: POST /get_status is the same call as POST / with an
 	// action field, and many clients (status cards, SDKs) only use this form.
 	pathAction := actionFromPath(r.URL.Path, h.cfg.Path)

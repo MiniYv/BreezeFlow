@@ -20,6 +20,11 @@ func avatarURL(uin int64) string {
 	return fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%d&s=100", uin)
 }
 
+// groupAvatarURL is the group avatar endpoint used by the event filter list.
+func groupAvatarURL(groupID int64) string {
+	return fmt.Sprintf("https://p.qlogo.cn/gh/%d/%d/100", groupID, groupID)
+}
+
 // avatarTTL is how long a cached picture is trusted before a re-fetch. Long
 // enough to avoid hammering the CDN, short enough that a changed avatar appears
 // without manual cache clearing.
@@ -43,6 +48,13 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cache := avatarPath(s.dataDir, uin)
+	url := avatarURL(uin)
+	if r.URL.Query().Get("kind") == "group" {
+		// Group avatars live in a separate cache file so a group id can never
+		// collide with a friend id.
+		cache = avatarPath(s.dataDir, -uin)
+		url = groupAvatarURL(uin)
+	}
 
 	// Refresh on a short TTL instead of caching forever: an account that changes
 	// its picture kept showing the old one until the cache file was deleted by
@@ -56,7 +68,7 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	// case where waiting out the TTL is pointless.
 	force := r.URL.Query().Get("refresh") != ""
 	if stale || force {
-		if err := downloadAvatar(avatarURL(uin), cache); err != nil {
+		if err := downloadAvatar(url, cache); err != nil {
 			// A stale file is better than a broken image, so serve the old bytes.
 			if _, statErr := os.Stat(cache); statErr != nil {
 				writeErr(w, http.StatusBadGateway, "fetch avatar failed", err.Error())

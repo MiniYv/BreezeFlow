@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a distributable archive: binaries, launch scripts and a config template.
+# Build a distributable archive: binaries, launch scripts and runtime pieces.
 # Source trees never enter the archive; the frontend bundle is compiled into the
 # binary by go:embed, so the web sources stay out too.
 #
@@ -11,7 +11,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 GO_BIN="${BF_GO_BIN:-go}"
 
-# Version precedence: $BF_VERSION, then the VERSION file, then obrt.json.
+# Version precedence: $BF_VERSION, then the VERSION file, then the runtime
+# config (config/obrt.json first, legacy root obrt.json last).
 # git describe is never used: it yields names like v1.6-win-session-2-g88cd91d3,
 # which nobody wants on a download page.
 VERSION="${BF_VERSION:-}"
@@ -19,7 +20,12 @@ if [ -z "$VERSION" ] && [ -f VERSION ]; then
   VERSION="$(head -1 VERSION | tr -d '[:space:]')"
 fi
 if [ -z "$VERSION" ]; then
-  VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' obrt.json 2>/dev/null | head -1)"
+  for cfg in config/obrt.json obrt.json; do
+    [ -f "$cfg" ] || continue
+    VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" 2>/dev/null | head -1)"
+    # The break must stay inside an if: a bare "&& break" returns 1 under set -e.
+    if [ -n "$VERSION" ]; then break; fi
+  done
 fi
 VERSION="${VERSION:-0.0.0}"
 if [ -n "${BF_GOARCH:-}" ]; then ARCH="$BF_GOARCH"; else ARCH="$($GO_BIN env GOARCH)"; fi
@@ -49,8 +55,8 @@ export GOCACHE="${GOCACHE:-$ROOT/.build/gocache}"
 export GOMODCACHE="${GOMODCACHE:-$ROOT/.build/gomod}"
 export GOFLAGS=-mod=mod
 # The version baked in here is what the panel and the OneBot version query
-# report, so it must match the archive name. The config template ships an
-# empty version, leaving this value in effect.
+# report, so it must match the archive name. Generated configs leave the
+# version empty, keeping this value in effect.
 if [ -n "${BF_PREBUILT:-}" ]; then
   cp "$BF_PREBUILT" "$OUT/bin/obrtd"
   echo "  bin/obrtd from explicit BF_PREBUILT"
@@ -116,78 +122,8 @@ fi
 cp "$ROOT/start.sh" "$OUT/start.sh"
 chmod +x "$OUT/start.sh" "$OUT/bin/obrtd"
 
-# Write a clean template: no operator data, no BOM, relative paths only.
-  # The daemon generates a temporary token on first start when token is empty.
-  cat > "$OUT/obrt.json" <<'JSON'
-{
-  "version": "",
-  "dataDir": "data",
-  "webui": {
-    "enabled": true,
-    "host": "0.0.0.0",
-    "port": 9420,
-    "openBrowser": false,
-    "token": "",
-    "mcpEnabled": true,
-    "mcpToken": ""
-  },
-  "log": {
-    "level": "info",
-    "ringSize": 2000
-  },
-  "instances": [
-    {
-      "id": "qq",
-      "enabled": true,
-      "identity": {
-        "uin": 0,
-        "nickname": ""
-      },
-      "source": {
-        "kind": "qq",
-        "autoInject": true,
-        "injectMode": "auto",
-        "processName": "QQ",
-        "dllPath": "__INJECT_SO__",
-        "pipeName": "breezeflow24",
-        "maxFrameBytes": 1048576
-      },
-      "onebot": {
-        "messageFormat": "array",
-        "reportSelfMessage": true,
-        "commandTimeoutMs": 90000,
-        "http": {
-          "enabled": true,
-          "host": "127.0.0.1",
-          "port": 3000,
-          "path": "/"
-        },
-        "ws": {
-          "enabled": true,
-          "host": "127.0.0.1",
-          "port": 3001,
-          "path": "/",
-          "role": "Universal"
-        },
-        "servers": []
-      },
-      "qzone": {
-        "enabled": true,
-        "credentialTtlSec": 300,
-        "pollEnabled": false,
-        "pollIntervalSec": 60,
-        "requestTimeoutMs": 15000
-      }
-    }
-  ]
-}
-JSON
-  if [ "$OS" = "linux" ]; then
-    sed -i "s|__INJECT_SO__|bin/breeze-linux-$ARCH.so|g" "$OUT/obrt.json"
-  else
-    sed -i "s|__INJECT_SO__|bin/breeze.so|g" "$OUT/obrt.json"
-  fi
-  echo "  obrt.json template written"
+# Runtime config files (config/obrt.json, permissions.json, cache.json) are
+# generated on first start by the daemon; the archive ships no JSON template.
 
 if [ -f "$ROOT/README.md" ]; then
   cp "$ROOT/README.md" "$OUT/README.md"

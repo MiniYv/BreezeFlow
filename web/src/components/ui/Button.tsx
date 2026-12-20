@@ -24,6 +24,7 @@ type Props = {
   disabled?: boolean;
   full?: boolean;
   type?: "button" | "submit";
+  testId?: string;
 };
 
 export function Button({
@@ -34,12 +35,14 @@ export function Button({
   disabled = false,
   full = false,
   type = "button",
+  testId,
 }: Props) {
   return (
     <button
       type={type}
       onClick={onClick}
       disabled={disabled}
+      data-testid={testId}
       className={`inline-flex items-center justify-center gap-2 rounded-xl font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
         variants[variant]
       } ${sizes[size]} ${full ? "w-full" : ""}`}

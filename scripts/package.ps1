@@ -1,4 +1,4 @@
-# Build a distributable archive for Windows: binary, launch script, config template.
+# Build a distributable archive for Windows: binary, launch script, runtime pieces.
 # Source trees never enter the archive; the frontend bundle is compiled into the
 # binary by go:embed.
 #
@@ -14,9 +14,14 @@ $version = if ($env:BF_VERSION) { $env:BF_VERSION } else { $null }
 if (-not $version -and (Test-Path (Join-Path $root "VERSION"))) {
     $version = (Get-Content (Join-Path $root "VERSION") -First 1).Trim()
 }
-if (-not $version -and (Test-Path (Join-Path $root "obrt.example.json"))) {
-    $json = Get-Content (Join-Path $root "obrt.example.json") -Raw | ConvertFrom-Json
-    $version = $json.version
+if (-not $version) {
+    # Runtime config moved under config/; the legacy root files stay as fallbacks.
+    foreach ($rel in @("config\obrt.json", "obrt.json", "obrt.example.json")) {
+        $candidate = Join-Path $root $rel
+        if (-not (Test-Path $candidate)) { continue }
+        $version = (Get-Content $candidate -Raw | ConvertFrom-Json).version
+        if ($version) { break }
+    }
 }
 if (-not $version) { $version = "0.0.0" }
 $suffix = if ($env:BF_PACKAGE_SUFFIX) { "-$($env:BF_PACKAGE_SUFFIX)" } else { "" }
@@ -49,7 +54,7 @@ go build -trimpath -ldflags "-s -w -X main.version=$version" -o (Join-Path $out 
 if ($LASTEXITCODE -ne 0) { throw "go build failed" }
 Write-Host ("  bin\obrtd.exe " + [math]::Round((Get-Item (Join-Path $out "bin\obrtd.exe")).Length / 1MB, 1) + " MB")
 
-Write-Host "[3/4] runtime pieces (winmm, start.bat, ffmpeg/ffprobe, config)"
+Write-Host "[3/4] runtime pieces (winmm, start.bat, ffmpeg/ffprobe)"
 # The injected module ships beside the daemon so the runtime finds it without
 # a path. Prefer the freshly built winmm (embeds goq); the old 60KB prebuilt
 # bridge has no goq and is not a valid runtime for this daemon.
@@ -93,74 +98,8 @@ foreach ($tool in @("ffmpeg.exe", "ffprobe.exe")) {
     Write-Host ("  bin\tools\$tool " + [math]::Round((Get-Item $p).Length / 1MB, 1) + " MB")
 }
 
-# Write a clean template: no operator data, no BOM, relative paths only.
-# The daemon generates a temporary token on first start when token is empty.
-$cfg = @'
-{
-  "version": "",
-  "dataDir": "data",
-  "webui": {
-    "enabled": true,
-    "host": "0.0.0.0",
-    "port": 9420,
-    "openBrowser": false,
-    "token": "",
-    "mcpEnabled": true,
-    "mcpToken": ""
-  },
-  "log": {
-    "level": "info",
-    "ringSize": 2000
-  },
-  "instances": [
-    {
-      "id": "qq",
-      "enabled": true,
-      "identity": {
-        "uin": 0,
-        "nickname": ""
-      },
-      "source": {
-        "kind": "qq",
-        "autoInject": false,
-        "injectMode": "auto",
-        "processName": "QQ.exe",
-        "dllPath": "bin\\winmm.dll",
-        "pipeName": "breezeflow24",
-        "maxFrameBytes": 1048576
-      },
-      "onebot": {
-        "messageFormat": "array",
-        "reportSelfMessage": true,
-        "commandTimeoutMs": 90000,
-        "http": {
-          "enabled": true,
-          "host": "127.0.0.1",
-          "port": 3000,
-          "path": "/"
-        },
-        "ws": {
-          "enabled": true,
-          "host": "127.0.0.1",
-          "port": 3001,
-          "path": "/",
-          "role": "Universal"
-        },
-        "servers": []
-      },
-      "qzone": {
-        "enabled": true,
-        "credentialTtlSec": 300,
-        "pollEnabled": false,
-        "pollIntervalSec": 60,
-        "requestTimeoutMs": 15000
-      }
-    }
-  ]
-}
-'@
-[System.IO.File]::WriteAllText((Join-Path $out "obrt.json"), $cfg, [System.Text.UTF8Encoding]::new($false))
-Write-Host "  obrt.json template written"
+# Runtime config files (config/obrt.json, permissions.json, cache.json) are
+# generated on first start by the daemon; the archive ships no JSON template.
 
 if (Test-Path (Join-Path $root "README.md")) {
     Copy-Item (Join-Path $root "README.md") (Join-Path $out "README.md")

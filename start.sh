@@ -27,10 +27,13 @@ if [ -z "$BIN" ]; then
   echo "no obrtd binary found; looked in bin/ and build/" >&2
   exit 1
 fi
-CONFIG="$ROOT/obrt.json"
-if [ ! -f "$CONFIG" ]; then
-  echo "config not found at $CONFIG" >&2
-  exit 1
+CONFIG="$ROOT/config/obrt.json"
+LEGACY_CONFIG="$ROOT/obrt.json"
+# No existence gate: the daemon migrates a legacy root obrt.json or generates
+# config/obrt.json on first start. Read injectMode from whichever exists now.
+READ_CONFIG="$CONFIG"
+if [ ! -f "$READ_CONFIG" ] && [ -f "$LEGACY_CONFIG" ]; then
+  READ_CONFIG="$LEGACY_CONFIG"
 fi
 
 # ---- operator arguments ------------------------------------------------
@@ -76,7 +79,7 @@ find_first() {
   return 1
 }
 
-# Read instances[].source.injectMode from obrt.json before touching QQ.
+# Read instances[].source.injectMode from config/obrt.json before touching QQ.
 read_inject_mode() {
   local cfg="$1"
   if ! command -v python3 >/dev/null 2>&1; then
@@ -97,7 +100,7 @@ except Exception:
 PY
 }
 
-INJECT_MODE=$(read_inject_mode "$CONFIG")
+INJECT_MODE=$(read_inject_mode "$READ_CONFIG")
 INJECT_MODE=${INJECT_MODE:-auto}
 case "$INJECT_MODE" in
   auto|external|preload|gdb) ;;
@@ -124,7 +127,7 @@ kill_daemon() {
     [ -r "/proc/$pid/cmdline" ] || continue
     args=$(tr '\000' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
     case "$args" in
-      *"-config $CONFIG"*) kill "$pid" 2>/dev/null || true ;;
+      *"-config $CONFIG"*|*"-config $LEGACY_CONFIG"*) kill "$pid" 2>/dev/null || true ;;
     esac
   done
 }

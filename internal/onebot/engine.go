@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"obrt/internal/manager/permission"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/onebot/actions"
@@ -51,6 +52,8 @@ type Config struct {
 	CommandTimeout      time.Duration
 	AppVersion          string
 	RuntimeInfo         func() RuntimeInfo
+	// Permission enforces group policy, rate limits and concurrency on every action.
+	Permission *permission.Service
 }
 
 type LoginInfo struct {
@@ -99,6 +102,7 @@ type Engine struct {
 	host Host
 	st   store.Store
 	log  *obs.Logger
+	perm *permission.Service
 
 	mu       sync.RWMutex
 	login    LoginInfo
@@ -146,6 +150,7 @@ func New(cfg Config, host Host, st store.Store, log *obs.Logger) *Engine {
 		host:           host,
 		st:             st,
 		log:            log,
+		perm:           cfg.Permission,
 		started:        time.Now(),
 		subs:           make(map[int64]*subscriber),
 		syntheticSends: make(map[int32]sentMemo),

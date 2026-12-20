@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"obrt/internal/model"
 	"obrt/internal/transport"
 	"obrt/internal/ui"
 )
@@ -62,6 +63,9 @@ func (m *Manager) CreateServer(instanceID string, spec ui.ServerSpec) error {
 	if spec.ID == "" {
 		spec.ID = nextServerID(inst)
 	}
+	if err := m.checkServerPermission(spec); err != nil {
+		return err
+	}
 
 	inst.mu.Lock()
 	for _, entry := range inst.servers {
@@ -73,6 +77,8 @@ func (m *Manager) CreateServer(instanceID string, spec ui.ServerSpec) error {
 	entry := &serverEntry{spec: spec, status: "stopped"}
 	inst.servers = append(inst.servers, entry)
 	inst.mu.Unlock()
+	m.registerServerPolicy(inst.cfg.ID, spec)
+	m.refreshInstanceBindings(inst)
 
 	if spec.Enabled {
 		if err := startServer(inst, entry); err != nil {
@@ -87,6 +93,8 @@ func (m *Manager) CreateServer(instanceID string, spec ui.ServerSpec) error {
 				}
 			}
 			inst.mu.Unlock()
+			m.removeServerPolicy(inst.cfg.ID, spec.ID)
+			m.refreshInstanceBindings(inst)
 			return err
 		}
 	}
@@ -102,6 +110,9 @@ func (m *Manager) UpdateServer(instanceID, serverID string, spec ui.ServerSpec) 
 	normaliseServer(&spec)
 	if spec.ID == "" {
 		spec.ID = serverID
+	}
+	if err := m.checkServerPermission(spec); err != nil {
+		return err
 	}
 
 	inst.mu.Lock()
@@ -125,6 +136,8 @@ func (m *Manager) UpdateServer(instanceID, serverID string, spec ui.ServerSpec) 
 	entry.status = "stopped"
 	entry.detail = ""
 	inst.mu.Unlock()
+	m.registerServerPolicy(inst.cfg.ID, spec)
+	m.refreshInstanceBindings(inst)
 
 	// The stop above is unconditional, so the new enabled bit alone decides
 	// whether the adapter runs. Gating on wasLive made a disabled-to-enabled
@@ -165,6 +178,8 @@ func (m *Manager) DeleteServer(instanceID, serverID string) error {
 	inst.mu.Unlock()
 
 	stopServer(inst, entry)
+	m.removeServerPolicy(inst.cfg.ID, serverID)
+	m.refreshInstanceBindings(inst)
 	return m.persistServers(inst)
 }
 
@@ -191,6 +206,21 @@ func normaliseServer(spec *ui.ServerSpec) {
 	if spec.Name == "" {
 		spec.Name = strings.ToUpper(spec.Kind)
 	}
+	spec.PermissionGroupID = groupOrDefault(spec.PermissionGroupID)
+}
+
+// checkServerPermission validates overrides and requires an existing group.
+func (m *Manager) checkServerPermission(spec ui.ServerSpec) error {
+	if err := validateServerPermission(spec); err != nil {
+		return err
+	}
+	if m.perm != nil {
+		// A OneBot server may only bind a OneBot group; MCP keeps its own.
+		if err := m.perm.Store().ValidateBinding(spec.PermissionGroupID, model.GroupProtocolOneBot); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // nextServerID picks an unused identifier for a new adapter.
@@ -220,6 +250,8 @@ func startServer(inst *instance, entry *serverEntry) error {
 		srv := transport.NewHTTP(transport.HTTPConfig{
 			Host: entry.spec.Host, Port: entry.spec.Port, Path: entry.spec.Path,
 			AccessToken: entry.spec.Token, MaxBody: entry.spec.MaxBody,
+			InstanceID: inst.cfg.ID, ServerID: entry.spec.ID,
+			PermissionGroupID: groupOrDefault(entry.spec.PermissionGroupID),
 		}, inst.eng, inst.log)
 		if err := srv.Start(); err != nil {
 			entry.status = "down"
@@ -235,6 +267,8 @@ func startServer(inst *instance, entry *serverEntry) error {
 			AccessToken: entry.spec.Token, Role: entry.spec.Role,
 			MaxPayload:    entry.spec.MaxPayload,
 			MessageFormat: entry.spec.MessageFormat,
+			InstanceID:    inst.cfg.ID, ServerID: entry.spec.ID,
+			PermissionGroupID: groupOrDefault(entry.spec.PermissionGroupID),
 		}, inst.eng, inst.log)
 		if err := srv.Start(); err != nil {
 			entry.status = "down"
@@ -251,6 +285,11 @@ func startServer(inst *instance, entry *serverEntry) error {
 			SelfID:        inst.cfg.UIN,
 			RetrySecond:   entry.spec.RetrySecond,
 			MessageFormat: entry.spec.MessageFormat,
+			// Inbound action frames on this client are external calls, so they
+			// carry the same endpoint identity and permission group as a server.
+			InstanceID:        inst.cfg.ID,
+			ServerID:          entry.spec.ID,
+			PermissionGroupID: entry.spec.PermissionGroupID,
 		}, inst.eng, inst.log)
 		if err := cl.Start(); err != nil {
 			entry.status = "down"

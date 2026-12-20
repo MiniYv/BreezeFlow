@@ -14,11 +14,9 @@ if not exist "%BIN%" (
   pause
   exit /b 1
 )
-if not exist "%~dp0obrt.json" (
-  echo config not found at obrt.json
-  pause
-  exit /b 1
-)
+rem Config lives in config\obrt.json. No existence gate: on first start the
+rem daemon migrates a legacy root obrt.json or generates the config files.
+if not exist "%~dp0config" mkdir "%~dp0config"
 
 echo ============================================
 echo  BreezeFlow - protocol interop runtime
@@ -27,6 +25,6 @@ echo ============================================
 echo.
 
 rem Defaults first, operator arguments last so they win.
-"%BIN%" -config "%~dp0obrt.json" -log-level info %*
+"%BIN%" -config "%~dp0config\obrt.json" -log-level info %*
 
 pause

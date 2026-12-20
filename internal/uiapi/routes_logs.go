@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"obrt/internal/manager/permission"
+	"obrt/internal/model"
 	"obrt/internal/ui"
 )
 
@@ -121,7 +124,9 @@ func (s *Server) handleGetMCP(w http.ResponseWriter, _ *http.Request) {
 	s.mu.RLock()
 	enabled := s.mcpEnabled
 	s.mu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled": enabled, "permissionGroupId": s.mcpPermissionGroupID(),
+	})
 }
 
 func (s *Server) handleGetMCPToken(w http.ResponseWriter, _ *http.Request) {
@@ -162,25 +167,56 @@ func (s *Server) handleSetMCPToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetMCP(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.SetMCPEnabled == nil {
-		writeErr(w, http.StatusNotImplemented, "MCP cannot be changed at runtime", "")
-		return
-	}
 	var body struct {
-		Enabled *bool `json:"enabled"`
+		Enabled           *bool   `json:"enabled"`
+		PermissionGroupID *string `json:"permissionGroupId"`
 	}
-	if err := readJSON(r, &body); err != nil || body.Enabled == nil {
-		writeErr(w, http.StatusBadRequest, "enabled is required", "")
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, errMsgInvalidJSON, err.Error())
 		return
 	}
-	if err := s.cfg.SetMCPEnabled(*body.Enabled); err != nil {
-		writeErr(w, http.StatusBadRequest, "MCP setting rejected", err.Error())
+	if body.Enabled == nil && body.PermissionGroupID == nil {
+		writeErr(w, http.StatusBadRequest, "enabled or permissionGroupId is required", "")
 		return
 	}
-	s.mu.Lock()
-	s.mcpEnabled = *body.Enabled
-	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": *body.Enabled})
+	if body.PermissionGroupID != nil {
+		groupID := strings.TrimSpace(*body.PermissionGroupID)
+		if groupID == "" {
+			groupID = model.MCPDefaultGroupID
+		}
+		group, ok := s.host.PermissionGroup(groupID)
+		if !ok {
+			writeErr(w, http.StatusNotFound, permission.ErrGroupNotFound.Error(), groupID)
+			return
+		}
+		if group.Protocol != model.GroupProtocolMCP {
+			writeErr(w, http.StatusBadRequest, permission.ErrWrongProtocol.Error(), groupID)
+			return
+		}
+		if err := s.host.SetMCPPermissionGroup(groupID); err != nil {
+			writeErr(w, permissionErrStatus(err), err.Error(), "")
+			return
+		}
+	}
+	if body.Enabled != nil {
+		if s.cfg.SetMCPEnabled == nil {
+			writeErr(w, http.StatusNotImplemented, "MCP cannot be changed at runtime", "")
+			return
+		}
+		if err := s.cfg.SetMCPEnabled(*body.Enabled); err != nil {
+			writeErr(w, http.StatusBadRequest, "MCP setting rejected", err.Error())
+			return
+		}
+		s.mu.Lock()
+		s.mcpEnabled = *body.Enabled
+		s.mu.Unlock()
+	}
+	s.mu.RLock()
+	enabled := s.mcpEnabled
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled": enabled, "permissionGroupId": s.mcpPermissionGroupID(),
+	})
 }
 
 func (s *Server) handleSetToken(w http.ResponseWriter, r *http.Request) {

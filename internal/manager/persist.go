@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+
+	"obrt/internal/model"
 )
 
 var persistMu sync.Mutex
@@ -52,6 +55,15 @@ func (m *Manager) persistServers(inst *instance) error {
 			// written under a name the loader never reads back.
 			"maxPayloadBytes": entry.spec.MaxPayload, "maxBodyBytes": entry.spec.MaxBody,
 		}
+		if entry.spec.PermissionGroupID != "" {
+			spec["permissionGroupId"] = entry.spec.PermissionGroupID
+		}
+		if entry.spec.RateLimit != nil {
+			spec["rateLimit"] = entry.spec.RateLimit
+		}
+		if entry.spec.Concurrency != nil {
+			spec["concurrency"] = entry.spec.Concurrency
+		}
 		specs = append(specs, spec)
 		switch entry.spec.ID {
 		case "http":
@@ -78,23 +90,61 @@ func (m *Manager) persistServers(inst *instance) error {
 		}
 		onebot["servers"] = specs
 		if primaryHTTP != nil {
-			onebot["http"] = map[string]any{
+			httpSpec := map[string]any{
 				"enabled": primaryHTTP["enabled"], "host": primaryHTTP["host"],
 				"port": primaryHTTP["port"], "path": primaryHTTP["path"],
 				"accessToken":  primaryHTTP["accessToken"],
 				"maxBodyBytes": primaryHTTP["maxBodyBytes"],
 			}
+			copyPermissionFields(httpSpec, primaryHTTP)
+			onebot["http"] = httpSpec
 		}
 		if primaryWS != nil {
-			onebot["ws"] = map[string]any{
+			wsSpec := map[string]any{
 				"enabled": primaryWS["enabled"], "host": primaryWS["host"],
 				"port": primaryWS["port"], "path": primaryWS["path"],
 				"accessToken": primaryWS["accessToken"], "role": primaryWS["role"],
 				"maxPayloadBytes": primaryWS["maxPayloadBytes"],
 			}
+			copyPermissionFields(wsSpec, primaryWS)
+			onebot["ws"] = wsSpec
 		}
 	}
 	raw["instances"] = instances
+	return writeConfigMapAt(m.configPath, raw)
+}
+
+func copyPermissionFields(dst, src map[string]any) {
+	for _, key := range []string{"permissionGroupId", "rateLimit", "concurrency"} {
+		if v, ok := src[key]; ok {
+			dst[key] = v
+		}
+	}
+}
+
+// persistMCPPermissionGroup saves the MCP binding into obrt.json when present.
+func (m *Manager) persistMCPPermissionGroup(groupID string) error {
+	if m.configPath == "" {
+		return nil
+	}
+	if _, err := os.Stat(m.configPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	persistMu.Lock()
+	defer persistMu.Unlock()
+	raw, err := readConfigMapAt(m.configPath)
+	if err != nil {
+		return err
+	}
+	webui, ok := raw["webui"].(map[string]any)
+	if !ok {
+		webui = map[string]any{}
+		raw["webui"] = webui
+	}
+	webui["mcpPermissionGroupId"] = groupID
 	return writeConfigMapAt(m.configPath, raw)
 }
 
@@ -223,12 +273,57 @@ func applyInstanceConfig(obj map[string]any, cfg Config) {
 		obj["onebot"] = onebot
 	}
 	onebot["messageFormat"], onebot["reportSelfMessage"] = cfg.MessageFormat, cfg.ReportSelf
-	onebot["http"] = map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody}
-	onebot["ws"] = map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload}
+	if cfg.InstanceConcurrency != nil {
+		obj["instanceConcurrency"] = cfg.InstanceConcurrency
+	}
+	// Merge instead of replacing: the primary slots carry the permission
+	// binding and rate overrides, and dropping them on any instance edit would
+	// silently rebind both endpoints to the default group after a restart.
+	httpSlot := mergeConfigMap(onebot, "http")
+	httpSlot["enabled"], httpSlot["host"] = cfg.HTTP.Enabled, cfg.HTTP.Host
+	httpSlot["port"], httpSlot["path"] = cfg.HTTP.Port, cfg.HTTP.Path
+	httpSlot["accessToken"], httpSlot["maxBodyBytes"] = cfg.HTTP.AccessToken, cfg.HTTP.MaxBody
+	writePermissionFields(httpSlot, cfg.HTTP.PermissionGroupID, cfg.HTTP.RateLimit, cfg.HTTP.Concurrency)
+	wsSlot := mergeConfigMap(onebot, "ws")
+	wsSlot["enabled"], wsSlot["host"] = cfg.WS.Enabled, cfg.WS.Host
+	wsSlot["port"], wsSlot["path"] = cfg.WS.Port, cfg.WS.Path
+	wsSlot["accessToken"], wsSlot["role"] = cfg.WS.AccessToken, cfg.WS.Role
+	wsSlot["maxPayloadBytes"] = cfg.WS.MaxPayload
+	writePermissionFields(wsSlot, cfg.WS.PermissionGroupID, cfg.WS.RateLimit, cfg.WS.Concurrency)
+}
+
+// mergeConfigMap reuses the stored object for key, so unknown keys survive.
+func mergeConfigMap(parent map[string]any, key string) map[string]any {
+	m, _ := parent[key].(map[string]any)
+	if m == nil {
+		m = map[string]any{}
+	}
+	parent[key] = m
+	return m
+}
+
+// writePermissionFields mirrors the runtime binding into the slot, removing a
+// key the runtime no longer carries.
+func writePermissionFields(slot map[string]any, groupID string, rate *model.RateLimitOverride, conc *model.ConcurrencyLimit) {
+	if g := strings.TrimSpace(groupID); g != "" {
+		slot["permissionGroupId"] = g
+	} else {
+		delete(slot, "permissionGroupId")
+	}
+	if rate != nil {
+		slot["rateLimit"] = rate
+	} else {
+		delete(slot, "rateLimit")
+	}
+	if conc != nil {
+		slot["concurrency"] = conc
+	} else {
+		delete(slot, "concurrency")
+	}
 }
 
 func instanceConfigMap(cfg Config) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id": cfg.ID, "enabled": cfg.Enabled,
 		"identity": map[string]any{"uin": cfg.UIN, "nickname": cfg.Nickname},
 		"source": map[string]any{
@@ -245,6 +340,10 @@ func instanceConfigMap(cfg Config) map[string]any {
 		},
 		"store": map[string]any{"path": cfg.StorePath},
 	}
+	if cfg.InstanceConcurrency != nil {
+		out["instanceConcurrency"] = cfg.InstanceConcurrency
+	}
+	return out
 }
 
 // BindAccount pins the QQ account for every qq-kind instance, writing it to the

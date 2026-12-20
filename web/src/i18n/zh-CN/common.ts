@@ -16,6 +16,7 @@ export default {
   empty: "暂无数据",
   copy: "复制",
   copied: "已复制",
+  generateToken: "自动生成强密钥",
   optional: "可选",
   status: {
     online: "在线",

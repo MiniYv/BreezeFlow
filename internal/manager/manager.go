@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"obrt/internal/manager/permission"
 	"obrt/internal/obs"
 	"obrt/internal/onebot/actions"
 	"obrt/internal/session"
@@ -28,18 +29,47 @@ type Manager struct {
 	insts map[string]*instance
 	order []string
 	used  map[int]bool
+
+	perm     *permission.Service
+	permPath string
+
+	// evf is the hot-swapped message-event drop policy.
+	evf eventFilterAtomic
 }
 
 func New(root *obs.Logger, dataDir, version string) *Manager {
-	return &Manager{
+	m := &Manager{
 		log: root, dataDir: dataDir, configPath: "obrt.json", version: version, started: time.Now(),
 		insts: map[string]*instance{}, used: map[int]bool{},
 	}
+	svc, err := permission.NewService(permission.Options{Log: root, Actions: m.actionCatalog})
+	if err != nil && root != nil {
+		root.Warnf("permission init: %v", err)
+	}
+	m.perm = svc
+	return m
 }
 
 func (m *Manager) SetConfigPath(path string) {
 	if path != "" {
 		m.configPath = path
+		if m.permPath == "" {
+			m.SetPermissionPath(filepath.Join(filepath.Dir(path), "permissions.json"))
+		}
+	}
+}
+
+// SetPermissionPath overrides the permissions file location; an empty path is
+// never used because the manager always needs a runtime store.
+func (m *Manager) SetPermissionPath(path string) {
+	if path == "" {
+		return
+	}
+	m.permPath = path
+	if m.perm != nil {
+		if err := m.perm.SetPath(path); err != nil && m.log != nil {
+			m.log.Warnf("permission load %s: %v", path, err)
+		}
 	}
 }
 
@@ -50,6 +80,7 @@ func (m *Manager) Load(ctx context.Context, cfgs []Config) []error {
 			errs = append(errs, err)
 		}
 	}
+	m.syncPermissions()
 	return errs
 }
 
@@ -74,15 +105,21 @@ func (m *Manager) add(ctx context.Context, cfg Config) error {
 	if cfg.ConfigPath == "" {
 		cfg.ConfigPath = m.configPath
 	}
+	if cfg.Permission == nil {
+		cfg.Permission = m.perm
+	}
 	m.mu.Unlock()
 
 	inst, err := newInstance(cfg, m.log)
 	if err != nil {
 		return err
 	}
+	m.wireInstance(inst)
+	m.registerInstancePermissions(inst)
 	if cfg.Enabled {
 		if err := inst.Start(ctx); err != nil {
 			_ = inst.Stop(ctx)
+			m.removeInstancePermissions(cfg.ID)
 			return err
 		}
 	}
@@ -90,6 +127,7 @@ func (m *Manager) add(ctx context.Context, cfg Config) error {
 	m.insts[cfg.ID] = inst
 	m.order = append(m.order, cfg.ID)
 	m.mu.Unlock()
+	m.syncPermissions()
 	return nil
 }
 
@@ -171,6 +209,17 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	}
 	restart := false
 	cfg := inst.cfg
+	concChanged := false
+	if patch.InstanceConcurrency != nil {
+		next := *patch.InstanceConcurrency
+		if err := permission.ValidateInstanceConcurrency(next); err != nil {
+			return err
+		}
+		if cfg.InstanceConcurrency == nil || *cfg.InstanceConcurrency != next {
+			cfg.InstanceConcurrency = &next
+			concChanged = true
+		}
+	}
 	if patch.Enabled != nil && *patch.Enabled != inst.running {
 		restart = true
 	}
@@ -195,6 +244,29 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 		restart = true
 	}
 	if !restart {
+		if concChanged {
+			old := inst.cfg.InstanceConcurrency
+			inst.mu.Lock()
+			inst.cfg.InstanceConcurrency = cfg.InstanceConcurrency
+			inst.mu.Unlock()
+			if old != nil {
+				cp := *old
+				old = &cp
+			}
+			if err := m.perm.SetInstanceConcurrency(id, instanceConcurrencyOf(cfg.InstanceConcurrency)); err != nil {
+				inst.mu.Lock()
+				inst.cfg.InstanceConcurrency = old
+				inst.mu.Unlock()
+				return err
+			}
+			if err := persistInstanceConfig(m.configPath, cfg, false); err != nil {
+				inst.mu.Lock()
+				inst.cfg.InstanceConcurrency = old
+				inst.mu.Unlock()
+				_ = m.perm.SetInstanceConcurrency(id, instanceConcurrencyOf(old))
+				return err
+			}
+		}
 		return nil
 	}
 	enabled := inst.running
@@ -202,6 +274,9 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 		enabled = *patch.Enabled
 	}
 	cfg.Enabled = enabled
+	if cfg.Permission == nil {
+		cfg.Permission = m.perm
+	}
 	ctx := context.Background()
 	if err := inst.Stop(ctx); err != nil {
 		return err
@@ -210,6 +285,8 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	if err != nil {
 		return err
 	}
+	m.wireInstance(newInst)
+	m.registerInstancePermissions(newInst)
 	if enabled {
 		if err := newInst.Start(ctx); err != nil {
 			_ = newInst.Stop(ctx)
@@ -221,7 +298,17 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	m.mu.Unlock()
 	if err := persistInstanceConfig(m.configPath, cfg, false); err != nil {
 		_ = newInst.Stop(context.Background())
-		restored, restoreErr := newInstance(inst.cfg, m.log)
+		restoredCfg := inst.cfg
+		if restoredCfg.Permission == nil {
+			restoredCfg.Permission = m.perm
+		}
+		restored, restoreErr := newInstance(restoredCfg, m.log)
+		if restoreErr == nil {
+			m.wireInstance(restored)
+		}
+		if restoreErr == nil {
+			m.registerInstancePermissions(restored)
+		}
 		if restoreErr == nil && inst.running {
 			restoreErr = restored.Start(ctx)
 		}
@@ -255,6 +342,7 @@ func (m *Manager) DeleteInstance(id string) error {
 	}
 	m.order = out
 	m.mu.Unlock()
+	m.removeInstancePermissions(id)
 	return nil
 }
 
@@ -264,6 +352,9 @@ func (m *Manager) RestartInstance(id string) error {
 		return err
 	}
 	cfg := inst.cfg
+	if cfg.Permission == nil {
+		cfg.Permission = m.perm
+	}
 	ctx := context.Background()
 	if err := inst.Stop(ctx); err != nil {
 		return err
@@ -272,6 +363,8 @@ func (m *Manager) RestartInstance(id string) error {
 	if err != nil {
 		return err
 	}
+	m.wireInstance(newInst)
+	m.registerInstancePermissions(newInst)
 	if err := newInst.Start(ctx); err != nil {
 		_ = newInst.Stop(ctx)
 		return err

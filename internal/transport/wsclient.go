@@ -18,6 +18,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"obrt/internal/manager/permission"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 )
@@ -38,6 +39,14 @@ type WSClientConfig struct {
 	// MessageFormat is the render style this outbound peer expects.
 	MessageFormat string
 	ReadTimeout   time.Duration
+	// InstanceID, ServerID and PermissionGroupID identify this outbound
+	// connection so inbound action frames are authorized like every other
+	// endpoint instead of running as an unnamed privileged caller.
+	InstanceID        string
+	ServerID          string
+	PermissionGroupID string
+	// SetPermissionGroup swaps the bound permission group at runtime.
+	SetPermissionGroup func(groupID string)
 }
 
 type WSClient struct {
@@ -301,7 +310,14 @@ func (w *WSClient) serveConn(ctx context.Context, conn *websocket.Conn) {
 			}
 			_ = json.Unmarshal(raw, &head)
 			started := time.Now()
-			res := w.be.ExecuteJSON(ctx, raw)
+			// Attach the endpoint principal so the permission gate, rate limit
+			// and concurrency checks apply to ws-client traffic too.
+			groupID := w.cfg.PermissionGroupID
+			if groupID == "" {
+				groupID = permission.DefaultGroupID
+			}
+			actx := model.WithPrincipal(ctx, endpointPrincipal(w.cfg.InstanceID, w.cfg.ServerID, groupID))
+			res := w.be.ExecuteJSON(actx, raw)
 			if w.log != nil {
 				w.log.Debugf("ws action %s bytes=%d retcode=%d wording=%q took=%s",
 					head.Action, len(raw), res.Retcode, res.Wording, time.Since(started).Round(time.Millisecond))

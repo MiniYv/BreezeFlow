@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"obrt/internal/manager/permission"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 )
@@ -28,6 +29,10 @@ type WSConfig struct {
 	// same runtime may prefer different ones.
 	MessageFormat string
 	ReadTimeout   time.Duration
+	// Principal binding used for permission checks on every action frame.
+	InstanceID        string
+	ServerID          string
+	PermissionGroupID string
 }
 
 type WSServer struct {
@@ -57,6 +62,15 @@ func NewWS(cfg WSConfig, be Backend, log *obs.Logger) *WSServer {
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = 90 * time.Second
 	}
+	if cfg.InstanceID == "" {
+		cfg.InstanceID = "default"
+	}
+	if cfg.ServerID == "" {
+		cfg.ServerID = "ws"
+	}
+	if cfg.PermissionGroupID == "" {
+		cfg.PermissionGroupID = permission.DefaultGroupID
+	}
 	if log != nil {
 		log = log.Scope("onebot.ws")
 	}
@@ -75,6 +89,30 @@ func NewWS(cfg WSConfig, be Backend, log *obs.Logger) *WSServer {
 }
 
 func (w *WSServer) Addr() string { return net.JoinHostPort(w.cfg.Host, fmt.Sprint(w.cfg.Port)) }
+
+func (w *WSServer) principal() model.Principal {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return endpointPrincipal(w.cfg.InstanceID, w.cfg.ServerID, w.cfg.PermissionGroupID)
+}
+
+// SetPermissionGroup rebinds this endpoint without dropping connections; every
+// later action frame is checked against the new group.
+func (w *WSServer) SetPermissionGroup(groupID string) {
+	if groupID == "" {
+		groupID = permission.DefaultGroupID
+	}
+	w.mu.Lock()
+	w.cfg.PermissionGroupID = groupID
+	w.mu.Unlock()
+}
+
+// PermissionGroup reports the binding currently enforced on action frames.
+func (w *WSServer) PermissionGroup() string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.cfg.PermissionGroupID
+}
 
 func (w *WSServer) Start() error {
 	ln, err := net.Listen("tcp", w.Addr())
@@ -127,12 +165,16 @@ func (w *WSServer) setStatus(status, detail string) {
 }
 
 func (w *WSServer) handle(rw http.ResponseWriter, r *http.Request) {
-	role, ok := resolveRole(r.URL.Path, w.cfg)
+	// One snapshot per handshake: the group binding may change while connected.
+	w.mu.RLock()
+	cfg := w.cfg
+	w.mu.RUnlock()
+	role, ok := resolveRole(r.URL.Path, cfg)
 	if !ok {
 		http.Error(rw, "Bad path for WebSocket", http.StatusBadRequest)
 		return
 	}
-	if !authorized(r, w.cfg.AccessToken) {
+	if !authorized(r, cfg.AccessToken) {
 		http.Error(rw, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -143,7 +185,7 @@ func (w *WSServer) handle(rw http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	conn.SetReadLimit(w.cfg.MaxPayload)
+	conn.SetReadLimit(cfg.MaxPayload)
 	w.conns.Add(1)
 	if w.log != nil {
 		w.log.Infof("client connected %s role=%s", r.RemoteAddr, role)
@@ -273,7 +315,9 @@ func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
 			w.reply(write, model.Fail(model.RetBadRequest, "action rejected: event-only connection"))
 			continue
 		}
-		res := w.be.ExecuteJSON(context.Background(), raw)
+		// Re-read the principal binding on every frame; group edits apply at once.
+		ctx := model.WithPrincipal(context.Background(), w.principal())
+		res := w.be.ExecuteJSON(ctx, raw)
 		w.reply(write, res)
 	}
 }

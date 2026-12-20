@@ -17,7 +17,8 @@ param(
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+# This script lives in scripts/obf, so the repo root is two levels up.
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root
 
 $stage = 'build\obf\stage\win'

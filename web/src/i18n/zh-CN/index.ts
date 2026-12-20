@@ -6,6 +6,7 @@ import logs from "./logs";
 import actions from "./actions";
 import settings from "./settings";
 import notFound from "./notFound";
+import permissions from "./permissions";
 
 export default {
   common,
@@ -16,4 +17,5 @@ export default {
   actions,
   settings,
   notFound,
+  permissions,
 };

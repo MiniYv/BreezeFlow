@@ -117,10 +117,11 @@ func (s *Service) rememberSentFilePaths(chat int, peer, msgID string, elems []ma
 // uidCachePath holds the uin/uid pairs learned so far; paths.go resolves it.
 
 func (s *Service) loadUIDCache() {
-	if UIDCachePath == "" {
+	path := uidCacheFile()
+	if path == "" {
 		return
 	}
-	b, err := os.ReadFile(UIDCachePath)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
@@ -138,7 +139,8 @@ func (s *Service) loadUIDCache() {
 // saveUIDCache writes the map atomically: a half-written file would poison the
 // next start with unparseable JSON.
 func (s *Service) saveUIDCache() {
-	if UIDCachePath == "" {
+	path := uidCacheFile()
+	if path == "" {
 		return
 	}
 	s.mu.Lock()
@@ -151,14 +153,14 @@ func (s *Service) saveUIDCache() {
 	if err != nil {
 		return
 	}
-	tmp := UIDCachePath + ".tmp"
-	if os.MkdirAll(filepath.Dir(UIDCachePath), 0o755) != nil {
+	tmp := path + ".tmp"
+	if os.MkdirAll(filepath.Dir(path), 0o755) != nil {
 		return
 	}
 	if os.WriteFile(tmp, b, 0o644) != nil {
 		return
 	}
-	_ = os.Rename(tmp, UIDCachePath)
+	_ = os.Rename(tmp, path)
 }
 
 // NewService wraps an RPC channel.

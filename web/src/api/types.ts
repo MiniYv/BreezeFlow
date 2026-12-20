@@ -29,6 +29,7 @@ export type InstanceView = {
   actionsFailed: number;
   subscribers: number;
   recentErrors?: string[];
+  instanceConcurrency?: ConcurrencyLimit;
 };
 
 export type StateView = {
@@ -88,11 +89,63 @@ export type ServerSpec = {
   reportUrl: string;
   maxPayload: number;
   maxBody: number;
+  permissionGroupId?: string;
+  rateLimit?: RateLimitOverride | null;
+  concurrency?: ConcurrencyLimit | null;
 };
 
 export type ServerView = ServerSpec & {
   status: string;
   detail: string;
+};
+
+export type RateLimit = {
+  count: number;
+  window: string;
+};
+
+// Server-level rate override; absent means inherit the permission group default.
+export type RateLimitOverride = RateLimit & {
+  enabled: boolean;
+};
+
+export type ConcurrencyLimit = {
+  enabled: boolean;
+  max: number;
+};
+
+export type ActionPermission = {
+  enabled: boolean;
+  inheritLimit: boolean;
+  limitEnabled: boolean;
+  limit: RateLimit;
+};
+
+export type PermissionProtocol = "onebot" | "mcp";
+
+export type PermissionGroup = {
+  id: string;
+  protocol?: PermissionProtocol;
+  name: string;
+  description: string;
+  builtin: boolean;
+  deletable: boolean;
+  actions: Record<string, ActionPermission>;
+  defaultLimitEnabled: boolean;
+  defaultLimit: RateLimit;
+  defaultConcurrency: ConcurrencyLimit;
+};
+
+export type PermissionAction = {
+  name: string;
+  category: string;
+  summary: string;
+  locked: boolean;
+};
+
+export type PermissionBindings = {
+  mcpPermissionGroupId: string;
+  serverCounts: Record<string, number>;
 };
 
 export type InjectResult = {
@@ -122,3 +175,21 @@ export type SystemStat = {
 };
 
 export type LocaleCode = Locale;
+
+export type EventFilterKind = "private" | "group";
+export type EventFilterMode = "blacklist" | "whitelist";
+
+export type EventFilterEntry = {
+  kind: EventFilterKind;
+  uin: number;
+  name?: string;
+  avatar?: string;
+  nameSource?: "api" | "manual";
+};
+
+export type EventFilterState = {
+  enabled: boolean;
+  mode: EventFilterMode;
+  entries: EventFilterEntry[];
+  counts?: Record<string, number>;
+};

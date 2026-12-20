@@ -20,7 +20,9 @@ func systemText(e Entry) string {
 		b.WriteString(" [" + e.Scope + "]")
 	}
 	b.WriteString(" " + e.Msg)
-	if len(e.Fields) > 0 {
+	// Audit entries render a plain sentence; their structured fields stay in the
+	// entry for the WebUI and tests but are not dumped onto the console line.
+	if len(e.Fields) > 0 && e.Scope != "audit" {
 		keys := make([]string, 0, len(e.Fields))
 		for k := range e.Fields {
 			keys = append(keys, k)

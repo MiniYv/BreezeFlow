@@ -16,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"obrt/internal/manager/permission"
 	"obrt/internal/mcp"
+	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/ui"
 )
@@ -199,6 +201,19 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/settings/mcp", s.guard(s.handleSetMCP, true))
 	mux.HandleFunc("GET /api/settings/mcp-token", s.guard(s.handleGetMCPToken, false))
 	mux.HandleFunc("POST /api/settings/mcp-token", s.guard(s.handleSetMCPToken, true))
+
+	mux.HandleFunc("GET /api/permissions/actions", s.guard(s.handlePermissionActions, false))
+	mux.HandleFunc("GET /api/permissions/groups", s.guard(s.handlePermissionGroups, false))
+	mux.HandleFunc("POST /api/permissions/groups", s.guard(s.handleCreatePermissionGroup, true))
+	mux.HandleFunc("GET /api/permissions/groups/{id}", s.guard(s.handlePermissionGroup, false))
+	mux.HandleFunc("PATCH /api/permissions/groups/{id}", s.guard(s.handleUpdatePermissionGroup, true))
+	mux.HandleFunc("DELETE /api/permissions/groups/{id}", s.guard(s.handleDeletePermissionGroup, true))
+	mux.HandleFunc("GET /api/event-filter", s.guard(s.handleEventFilter, false))
+	mux.HandleFunc("PUT /api/event-filter", s.guard(s.handleSetEventFilter, true))
+	mux.HandleFunc("POST /api/event-filter/entries", s.guard(s.handleAddEventFilterEntries, true))
+	mux.HandleFunc("PATCH /api/event-filter/entries/{kind}/{uin}", s.guard(s.handleRenameEventFilterEntry, true))
+	mux.HandleFunc("DELETE /api/event-filter/entries/{kind}/{uin}", s.guard(s.handleDeleteEventFilterEntry, true))
+	mux.HandleFunc("POST /api/event-filter/refresh", s.guard(s.handleRefreshEventFilter, true))
 	mux.HandleFunc("GET /api/logs/level", s.guard(s.handleGetLevel, false))
 	mux.HandleFunc("POST /api/logs/level", s.guard(s.handleSetLevel, true))
 
@@ -217,6 +232,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 
 func (s *Server) guard(next http.HandlerFunc, write bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !allowedOrigin(r) {
+			writeErr(w, http.StatusForbidden, errMsgForbiddenOrigin, "")
+			return
+		}
 		sess, ok := s.sess.validate(r)
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "")
@@ -245,6 +264,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !allowedOrigin(r) {
+		writeErr(w, http.StatusForbidden, errMsgForbiddenOrigin, "")
+		return
+	}
 	var body struct {
 		Token string `json:"token"`
 	}
@@ -366,8 +389,18 @@ func (s *Server) mcpHandler() http.Handler {
 		if token == "" {
 			token = panelToken
 		}
-		inner := mcp.NewHandler(mcp.New(mcp.NewOneBot(managerExecutor{s.host}, s.mcpInstance()), "breezeflow", s.cfg.Version), token)
-		inner.ServeHTTP(w, r)
+		instanceID := s.mcpInstance()
+		groupID := s.mcpPermissionGroupID()
+		// The principal keeps the live instance: total concurrency is counted per
+		// QQ instance, while the endpoint policy is looked up as a shared key.
+		principal := model.Principal{
+			Protocol: model.ProtocolMCP, InstanceID: instanceID,
+			EndpointID: permission.MCPEndpointID, PermissionGroupID: groupID,
+		}
+		core := mcp.New(mcp.NewOneBot(managerExecutor{s.host}, instanceID), "breezeflow", s.cfg.Version).
+			WithGuard(mcpPermissionGuard{host: s.host, groupID: groupID})
+		inner := mcp.NewHandler(core, token)
+		inner.ServeHTTP(w, r.WithContext(model.WithPrincipal(r.Context(), principal)))
 	})
 }
 
@@ -384,9 +417,18 @@ func (s *Server) mcpInstance() string {
 // managerExecutor adapts the host to the MCP adapter's small interface.
 type managerExecutor struct{ host ui.Host }
 
+// contextActionExecutor is implemented by the real manager; the context carries
+// the MCP Principal so the execution layer enforces permission and limits.
+type contextActionExecutor interface {
+	ExecuteAction(ctx context.Context, instanceID string, raw []byte) (map[string]any, error)
+}
+
 func (e managerExecutor) ExecuteAction(ctx context.Context, instanceID string, raw []byte) (map[string]any, error) {
 	if instanceID == "" {
 		return nil, errors.New("no instance available")
+	}
+	if exec, ok := e.host.(contextActionExecutor); ok {
+		return exec.ExecuteAction(ctx, instanceID, raw)
 	}
 	return e.host.Action(instanceID, raw)
 }

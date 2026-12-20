@@ -1,6 +1,7 @@
 package onebot
 
 import (
+	"sync"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,6 +20,7 @@ type fakeHost struct {
 	liked   []model.LikeRequest
 	healthy bool
 	delay   time.Duration
+	mu      sync.Mutex
 }
 
 func (f *fakeHost) Send(ctx context.Context, req model.SendRequest) (model.SendResult, error) {
@@ -29,8 +31,29 @@ func (f *fakeHost) Send(ctx context.Context, req model.SendRequest) (model.SendR
 		case <-time.After(f.delay):
 		}
 	}
+	// Send runs on a detached goroutine for status commands, so the recorded
+	// slice needs its own lock; tests read it with sentSnapshot().
+	f.mu.Lock()
 	f.sent = append(f.sent, req)
-	return model.SendResult{MessageID: 10 + int32(len(f.sent)), Seq: int64(len(f.sent))}, nil
+	n := len(f.sent)
+	f.mu.Unlock()
+	return model.SendResult{MessageID: 10 + int32(n), Seq: int64(n)}, nil
+}
+
+// sentSnapshot copies the recorded sends under the lock.
+func (f *fakeHost) sentSnapshot() []model.SendRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]model.SendRequest, len(f.sent))
+	copy(out, f.sent)
+	return out
+}
+
+// sentLen reports how many sends were recorded so far.
+func (f *fakeHost) sentLen() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sent)
 }
 
 func (f *fakeHost) Delete(_ context.Context, req model.DeleteRequest) error {

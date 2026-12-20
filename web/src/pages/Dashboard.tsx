@@ -10,6 +10,7 @@ import { useToast } from "@/components/ui/Toast";
 import { api, ApiError } from "@/api/client";
 import { useLocale } from "@/i18n";
 import { usePolling } from "@/hooks/usePolling";
+import { resolveInstanceId, useInstanceScope } from "@/hooks/useInstanceScope";
 import type { InjectResult, InstanceView, QQScan, StateView } from "@/api/types";
 
 function duration(sec: number, t: (k: string) => string): string {
@@ -78,6 +79,7 @@ export default function Dashboard() {
   const { t } = useLocale();
   const toast = useToast();
   const navigate = useNavigate();
+  const { instanceId, setInstanceId } = useInstanceScope();
   const [injecting, setInjecting] = useState(false);
   const [lastInject, setLastInject] = useState<InjectResult | null>(null);
   // Bumped by the avatar refresh button: a new value changes the image URL so the
@@ -105,7 +107,9 @@ export default function Dashboard() {
   const loadSystem = useCallback(() => api.system(), []);
   const sys = usePolling(loadSystem, 5000);
 
-  const primary: InstanceView | null = state.data?.instances[0] ?? null;
+  const instances = state.data?.instances ?? [];
+  const scopedId = resolveInstanceId(instanceId, instances);
+  const primary: InstanceView | null = instances.find((item) => item.id === scopedId) ?? null;
   useEffect(() => {
     if (primary?.uin) window.localStorage.setItem("bf.lastUin", String(primary.uin));
   }, [primary?.uin]);
@@ -158,6 +162,27 @@ export default function Dashboard() {
       />
 
       <div className="grid gap-6 lg:grid-cols-3">
+        {instances.length > 1 ? (
+          <div className="lg:col-span-3 flex flex-wrap items-center gap-2" role="tablist">
+            {instances.map((inst) => (
+              <button
+                key={inst.id}
+                type="button"
+                role="tab"
+                aria-selected={inst.id === scopedId}
+                data-testid={`dashboard-instance-${inst.id}`}
+                onClick={() => setInstanceId(inst.id)}
+                className={`rounded-xl px-4 py-2 text-sm font-medium transition-colors ${
+                  inst.id === scopedId
+                    ? "bg-flow-teal text-white"
+                    : "bg-black/[0.03] text-flow-ink/75 hover:bg-black/[0.06]"
+                }`}
+              >
+                {inst.nickname || String(inst.uin || inst.id)}
+              </button>
+            ))}
+          </div>
+        ) : null}
         <Card className="lg:col-span-2">
           <div className="flex items-start justify-between gap-4">
             <div className="flex-1">

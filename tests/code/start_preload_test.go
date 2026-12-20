@@ -169,7 +169,9 @@ func TestStartShSupportsInjectMode(t *testing.T) {
 	t.Parallel()
 	s := mustRead(t, "start.sh")
 	require.Contains(t, s, "read_inject_mode")
-	require.Contains(t, s, "INJECT_MODE=$(read_inject_mode \"$CONFIG\")")
+	// The mode is read from whichever config exists (config/obrt.json or the
+	// legacy root obrt.json), so the resolved variable is READ_CONFIG.
+	require.Contains(t, s, "INJECT_MODE=$(read_inject_mode \"$READ_CONFIG\")")
 	for _, mode := range []string{"auto|external|preload|gdb", "injectMode=preload", "injectMode=gdb"} {
 		require.Contains(t, s, mode)
 	}

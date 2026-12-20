@@ -7,19 +7,27 @@ import (
 	"sync"
 	"time"
 
+	"obrt/internal/model"
 	"obrt/internal/obs"
 )
 
 type Stub struct {
-	mu        sync.RWMutex
-	order     []string
-	instances map[string]*stubInstance
-	logs      map[string][]LogEntry
-	subs      map[string]map[int64]stubSub
-	nextSub   int64
-	version   string
-	started   time.Time
-	level     string
+	mu          sync.RWMutex
+	order       []string
+	instances   map[string]*stubInstance
+	logs        map[string][]LogEntry
+	subs        map[string]map[int64]stubSub
+	nextSub     int64
+	version     string
+	started     time.Time
+	level       string
+	servers     map[string]map[string]ServerSpec
+	permGroups  map[string]model.PermissionGroup
+	permOrder   []string
+	mcpPerm     string
+	permNext    int
+	permInited  bool
+	eventFilter model.EventFilter
 }
 
 type stubSub struct {
@@ -36,6 +44,7 @@ func NewStub(version string) *Stub {
 		instances: map[string]*stubInstance{},
 		logs:      map[string][]LogEntry{},
 		subs:      map[string]map[int64]stubSub{},
+		servers:   map[string]map[string]ServerSpec{},
 		version:   version,
 		started:   time.Now(),
 		level:     "info",
@@ -51,6 +60,7 @@ func (s *Stub) AddInstance(id string, uin int64, nickname string) {
 	s.instances[id] = &stubInstance{view: InstanceView{
 		ID: id, Enabled: true, UIN: uin, Nickname: nickname, Online: true, Good: true,
 		UptimeSec: 42, Source: "fake", HTTPPort: 3000, WSPort: 3001,
+		InstanceConcurrency: model.ConcurrencyLimit{Enabled: true, Max: model.DefaultInstanceConcurrency},
 		Adapters: []AdapterView{
 			{Kind: "http", Name: "onebot-http", Status: "ok", Detail: "listening 127.0.0.1:3000"},
 			{Kind: "ws", Name: "onebot-ws", Status: "ok", Detail: "listening 127.0.0.1:3001"},
@@ -105,6 +115,7 @@ func (s *Stub) CreateInstance(spec InstanceSpec) error {
 	s.instances[spec.ID] = &stubInstance{view: InstanceView{
 		ID: spec.ID, Enabled: spec.Enabled, UIN: spec.UIN, Source: spec.Source,
 		HTTPPort: spec.HTTPPort, WSPort: spec.WSPort,
+		InstanceConcurrency: model.ConcurrencyLimit{Enabled: true, Max: model.DefaultInstanceConcurrency},
 		Adapters: []AdapterView{{Kind: "http", Name: "onebot-http", Status: "disabled"}},
 	}}
 	return nil
@@ -129,6 +140,12 @@ func (s *Stub) UpdateInstance(id string, patch InstancePatch) error {
 	}
 	if patch.WSPort != nil {
 		inst.view.WSPort = *patch.WSPort
+	}
+	if patch.InstanceConcurrency != nil {
+		if err := patch.InstanceConcurrency.ValidateInstance(); err != nil {
+			return err
+		}
+		inst.view.InstanceConcurrency = *patch.InstanceConcurrency
 	}
 	return nil
 }
@@ -230,6 +247,20 @@ func (s *Stub) Action(instanceID string, raw []byte) (map[string]any, error) {
 	if req.Action == "" {
 		return nil, fmt.Errorf("action is required")
 	}
+	if req.Action == "bf_list_actions" {
+		infos := stubPermissionActions()
+		rows := make([]map[string]any, 0, len(infos))
+		for _, info := range infos {
+			rows = append(rows, map[string]any{
+				"name": info.Name, "category": info.Category, "summary": info.Summary,
+				"type": "onebot", "params": []map[string]any{}, "returns": "",
+			})
+		}
+		return map[string]any{
+			"status": "ok", "retcode": 0,
+			"data": map[string]any{"actions": rows},
+		}, nil
+	}
 	return map[string]any{
 		"status":  "ok",
 		"retcode": 0,
@@ -277,16 +308,73 @@ func (s *Stub) SetLogLevel(level string) error {
 func (s *Stub) Servers(instanceID string) ([]ServerView, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return nil, nil
+	if _, ok := s.instances[instanceID]; !ok {
+		return nil, fmt.Errorf("instance %q not found", instanceID)
+	}
+	entries := s.servers[instanceID]
+	ids := make([]string, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]ServerView, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, ServerView{ServerSpec: entries[id], Status: "ok", Detail: "stub"})
+	}
+	return out, nil
 }
 
-func (s *Stub) CreateServer(instanceID string, spec ServerSpec) error { return nil }
-
-func (s *Stub) UpdateServer(instanceID, serverID string, spec ServerSpec) error {
+func (s *Stub) CreateServer(instanceID string, spec ServerSpec) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.instances[instanceID]; !ok {
+		return fmt.Errorf("instance %q not found", instanceID)
+	}
+	if s.servers[instanceID] == nil {
+		s.servers[instanceID] = map[string]ServerSpec{}
+	}
+	if spec.ID == "" {
+		for i := 1; ; i++ {
+			candidate := fmt.Sprintf("srv-%d", i)
+			if _, exists := s.servers[instanceID][candidate]; !exists {
+				spec.ID = candidate
+				break
+			}
+		}
+	}
+	if _, exists := s.servers[instanceID][spec.ID]; exists {
+		return fmt.Errorf("server %q already exists", spec.ID)
+	}
+	if spec.PermissionGroupID == "" {
+		spec.PermissionGroupID = model.DefaultGroupID
+	}
+	s.servers[instanceID][spec.ID] = spec
 	return nil
 }
 
-func (s *Stub) DeleteServer(instanceID, serverID string) error { return nil }
+func (s *Stub) UpdateServer(instanceID, serverID string, spec ServerSpec) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.servers[instanceID][serverID]; !ok {
+		return fmt.Errorf("server %q not found", serverID)
+	}
+	spec.ID = serverID
+	if spec.PermissionGroupID == "" {
+		spec.PermissionGroupID = model.DefaultGroupID
+	}
+	s.servers[instanceID][serverID] = spec
+	return nil
+}
+
+func (s *Stub) DeleteServer(instanceID, serverID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.servers[instanceID][serverID]; !ok {
+		return fmt.Errorf("server %q not found", serverID)
+	}
+	delete(s.servers[instanceID], serverID)
+	return nil
+}
 
 func (s *Stub) Scan() (QQScan, error) { return QQScan{}, nil }
 

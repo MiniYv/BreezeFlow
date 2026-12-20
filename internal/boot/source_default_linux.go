@@ -2,24 +2,13 @@
 
 package boot
 
-// Platform source defaults on Linux: the goq unix-socket source. goq inside QQ
-// dials BF_GOQ_SOCK; obrtd owns the listener. auto is the adaptive start.sh
-// mode (gdb hot-inject or LD_PRELOAD fallback), so no dllPath is needed.
+import "obrt/internal/boot/config"
 
-func defaultSource() SourceConfig {
-	return SourceConfig{
-		Kind: "qq", InjectMode: "auto", ProcessName: "qq",
-		AutoInject: true, MaxFrameBytes: 1 << 20,
-	}
-}
+// Platform source defaults are owned by the config package.
+func defaultSource() SourceConfig { return config.DefaultSource() }
 
-func defaultSourceKind() string { return "qq" }
+func defaultSourceKind() string { return config.DefaultSourceKind() }
 
-func defaultSourceAddr() string { return "" }
+func defaultSourceAddr() string { return config.DefaultSourceAddr() }
 
-func defaultInjectMode(kind string) string {
-	if kind == "qq" {
-		return "auto"
-	}
-	return ""
-}
+func defaultInjectMode(kind string) string { return config.DefaultInjectMode(kind) }

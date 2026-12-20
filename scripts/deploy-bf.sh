@@ -40,10 +40,7 @@ sync_managed_tree() {
     [ -n "$rel" ] || continue
     case "$rel" in /*|../*|*/../*|*/..) die "不安全的归档路径：$rel" ;; esac
     case "$mode:$rel" in
-      bf:data|bf:data/*|bf:obrt.json.*|bf:.runtime|bf:.runtime/*) continue ;;
-      bf:obrt.json)
-        if [ -e "$root/obrt.json" ]; then continue; fi
-        ;;
+      bf:data|bf:data/*|bf:config|bf:config/*|bf:obrt.json|bf:obrt.json.*|bf:.runtime|bf:.runtime/*) continue ;;
       astrbot:data|astrbot:data/*|astrbot:config|astrbot:config/*|astrbot:.venv|astrbot:.venv/*|astrbot:logs|astrbot:logs/*|astrbot:*.db|astrbot:*.db-*) continue ;;
     esac
     dest="$root/$rel"
@@ -58,7 +55,7 @@ sync_managed_tree() {
       [ -n "$rel" ] || continue
       if ! grep -Fqx -- "$rel" "$next"; then
             case "$mode:$rel" in
-          bf:data|bf:data/*|bf:obrt.json|bf:obrt.json.*|bf:.runtime|bf:.runtime/*|astrbot:data|astrbot:data/*|astrbot:config|astrbot:config/*|astrbot:.venv|astrbot:.venv/*|astrbot:logs|astrbot:logs/*|astrbot:*.db|astrbot:*.db-*) continue ;;
+          bf:data|bf:data/*|bf:config|bf:config/*|bf:obrt.json|bf:obrt.json.*|bf:.runtime|bf:.runtime/*|astrbot:data|astrbot:data/*|astrbot:config|astrbot:config/*|astrbot:.venv|astrbot:.venv/*|astrbot:logs|astrbot:logs/*|astrbot:*.db|astrbot:*.db-*) continue ;;
         esac
         case "$rel" in /*|../*|*/../*|*/..) die "manifest 含不安全路径：$rel" ;; esac
         rm -f -- "$root/$rel"
@@ -465,11 +462,10 @@ ensure_bf() {
   mkdir -p "$stage"
   tar xzf "$archive" -C "$stage" --strip-components=1 || die "BreezeFlow 解压失败"
   [ -x "$stage/bin/obrtd" ] || die "BreezeFlow 包缺少 bin/obrtd：$tgz"
-  [ -f "$stage/obrt.json" ] || die "BreezeFlow 发布包缺少 obrt.json：$tgz"
-  python3 -c 'import json,sys; json.load(open(sys.argv[1],encoding="utf-8-sig"))' "$stage/obrt.json" || die "发布包中的 obrt.json 无效：$tgz"
+  # Config JSON is generated on first start under config/; packages ship none.
   mkdir -p "$ROOT"
   local same=0
-  if [ -x "$ROOT/bin/obrtd" ] && [ -f "$ROOT/bin/breeze.so" ] && [ -f "$ROOT/start.sh" ] && [ -f "$ROOT/obrt.json" ]; then
+  if [ -x "$ROOT/bin/obrtd" ] && [ -f "$ROOT/bin/breeze.so" ] && [ -f "$ROOT/start.sh" ]; then
     if [ "$(sha256sum "$ROOT/bin/obrtd" | awk '{print $1}')" = "$(sha256sum "$stage/bin/obrtd" | awk '{print $1}')" ] && \
        [ "$(sha256sum "$ROOT/bin/breeze.so" | awk '{print $1}')" = "$(sha256sum "$stage/bin/breeze.so" | awk '{print $1}')" ] && \
        [ "$(sha256sum "$ROOT/start.sh" | awk '{print $1}')" = "$(sha256sum "$stage/start.sh" | awk '{print $1}')" ]; then
@@ -503,7 +499,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${ROOT}
-ExecStart=${ROOT}/bin/obrtd -config ${ROOT}/obrt.json
+ExecStart=${ROOT}/bin/obrtd -config ${ROOT}/config/obrt.json
 Restart=always
 RestartSec=3
 
@@ -516,8 +512,13 @@ EOF
 }
 
 patch_bf_wsclient() {
-  local cfg="${ROOT}/obrt.json" tmp="${ROOT}/.obrt.json.tmp.$$"
-  [ -f "$cfg" ] || die "BreezeFlow 配置文件不存在：$cfg"
+  local cfg="${ROOT}/config/obrt.json" legacy="${ROOT}/obrt.json" tmp="${ROOT}/config/.obrt.json.tmp.$$"
+  mkdir -p "${ROOT}/config"
+  if [ ! -f "$cfg" ] && [ -f "$legacy" ]; then cp -a "$legacy" "$cfg"; fi
+  if [ ! -f "$cfg" ]; then
+    warn "BreezeFlow 配置尚未生成，跳过 WS 客户端配置；首次启动会自动生成 ${cfg}"
+    return 0
+  fi
   if ! python3 - "$cfg" "$tmp" "$ASTPORT" <<'PY'
 import json,sys
 src,dst,port=sys.argv[1],sys.argv[2],sys.argv[3]
@@ -825,24 +826,16 @@ login_qr() {
       ;;
   esac
   [ -x "${ROOT}/start.sh" ] || die "还没部署 BreezeFlow，先执行菜单 1"
-  local cfg="${ROOT}/obrt.json" tmp="${ROOT}/.obrt.json.tmp.$$" status ready=0 ip
-  [ -f "$cfg" ] || die "配置文件不存在：$cfg"
+  local status ready=0 ip
   printf '%s请输入 QQ 号: %s' "$BL" "$NC"
   read -r uin
   uin=$(printf '%s' "$uin" | tr -cd '0-9')
   [ -n "$uin" ] || die "QQ 号无效"
-  python3 - "$cfg" "$tmp" "$uin" <<'PY'
-import json,sys
-src,dst,uin=sys.argv[1:]
-with open(src,encoding='utf-8-sig') as f: d=json.load(f)
-for inst in d.get('instances',[]):
-    ident=inst.setdefault('identity',{})
-    ident['uin']=int(uin); ident['nickname']=''
-with open(dst,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2)
-PY
-  mv -f "$tmp" "$cfg" || die "无法更新配置：$cfg"
+  mkdir -p "$ROOT/data" "$ROOT/config"
   say "正在启动二维码服务"
-  ( cd "$ROOT" && setsid --fork ./start.sh -qr >"$ROOT/data/qr-start.log" 2>&1 </dev/null ) || die "无法启动二维码进程"
+  # -uin lets the daemon persist the account; config files are generated or
+  # migrated from a legacy root obrt.json on this first start.
+  ( cd "$ROOT" && setsid --fork ./start.sh -qr -uin "$uin" >"$ROOT/data/qr-start.log" 2>&1 </dev/null ) || die "无法启动二维码进程"
   for _ in $(seq 1 30); do
     if status=$(curl -fsS -m 2 http://127.0.0.1:3011/qr/status 2>/dev/null); then
       if python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ready") or d.get("loggedIn") else 1)' <<<"$status"; then ready=1; break; fi

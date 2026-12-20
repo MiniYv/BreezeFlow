@@ -14,6 +14,7 @@ import (
 
 	"obrt/internal/bridge/qqsrc"
 	"obrt/internal/host/qq"
+	"obrt/internal/manager/permission"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/onebot"
@@ -48,22 +49,28 @@ type SourceConfig struct {
 }
 
 type HTTPConfig struct {
-	Enabled     bool
-	Host        string
-	Port        int
-	Path        string
-	AccessToken string
-	MaxBody     int64
+	Enabled           bool
+	Host              string
+	Port              int
+	Path              string
+	AccessToken       string
+	MaxBody           int64
+	PermissionGroupID string
+	RateLimit         *model.RateLimitOverride
+	Concurrency       *model.ConcurrencyLimit
 }
 
 type WSConfig struct {
-	Enabled     bool
-	Host        string
-	Port        int
-	Path        string
-	AccessToken string
-	Role        string
-	MaxPayload  int64
+	Enabled           bool
+	Host              string
+	Port              int
+	Path              string
+	AccessToken       string
+	Role              string
+	MaxPayload        int64
+	PermissionGroupID string
+	RateLimit         *model.RateLimitOverride
+	Concurrency       *model.ConcurrencyLimit
 }
 
 type QzoneConfig struct {
@@ -99,6 +106,10 @@ type Config struct {
 	// DataDir roots the on-disk state this instance owns, media cache included.
 	DataDir    string
 	ConfigPath string
+	// Permission enforces external action policy for this instance's engine.
+	Permission *permission.Service
+	// InstanceConcurrency caps total external concurrency of one QQ instance.
+	InstanceConcurrency *model.ConcurrencyLimit
 }
 
 type instance struct {
@@ -119,6 +130,9 @@ type instance struct {
 	servers []*serverEntry
 	ep      session.Endpoint
 	sup     *session.Supervisor
+
+	// filterDrop drops message events that must not reach any downstream.
+	filterDrop func(model.Event) bool
 
 	cancel        context.CancelFunc
 	runtimeCtx    context.Context
@@ -171,6 +185,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 		CommandTimeout:      cfg.CommandTimeout,
 		AppVersion:          cfg.AppVersion,
 		RuntimeInfo:         runtimeinfo.Provider{Version: cfg.AppVersion, Started: time.Now(), MCP: cfg.MCPEnabled}.Info,
+		Permission:          cfg.Permission,
 	}, host, st, inst.log)
 	// File segments reach a consumer over http, and the file-url actions answer
 	// from the same cache, so the engine needs the resolver before Start.
@@ -206,9 +221,11 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 	}
 
 	if cfg.HTTP.Enabled {
+		httpGroup := groupOrDefault(cfg.HTTP.PermissionGroupID)
 		inst.http = transport.NewHTTP(transport.HTTPConfig{
 			Host: cfg.HTTP.Host, Port: cfg.HTTP.Port, Path: cfg.HTTP.Path,
 			AccessToken: cfg.HTTP.AccessToken, MaxBody: cfg.HTTP.MaxBody,
+			InstanceID: cfg.ID, ServerID: "http", PermissionGroupID: httpGroup,
 		}, inst.eng, inst.log)
 		inst.servers = append(inst.servers, &serverEntry{
 			spec: ui.ServerSpec{
@@ -216,14 +233,17 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				Host: cfg.HTTP.Host, Port: cfg.HTTP.Port, Path: cfg.HTTP.Path,
 				Token: cfg.HTTP.AccessToken, MaxBody: cfg.HTTP.MaxBody, Name: "onebot-http",
 				MessageFormat: cfg.MessageFormat,
+				PermissionGroupID: httpGroup, RateLimit: cfg.HTTP.RateLimit, Concurrency: cfg.HTTP.Concurrency,
 			},
 			status: "stopped", http: inst.http,
 		})
 	}
 	if cfg.WS.Enabled {
+		wsGroup := groupOrDefault(cfg.WS.PermissionGroupID)
 		inst.ws = transport.NewWS(transport.WSConfig{
 			Host: cfg.WS.Host, Port: cfg.WS.Port, Path: cfg.WS.Path,
 			AccessToken: cfg.WS.AccessToken, Role: cfg.WS.Role, MaxPayload: cfg.WS.MaxPayload,
+			InstanceID: cfg.ID, ServerID: "ws", PermissionGroupID: wsGroup,
 		}, inst.eng, inst.log)
 		inst.servers = append(inst.servers, &serverEntry{
 			spec: ui.ServerSpec{
@@ -231,6 +251,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				Host: cfg.WS.Host, Port: cfg.WS.Port, Path: cfg.WS.Path,
 				Token: cfg.WS.AccessToken, MaxPayload: cfg.WS.MaxPayload, Name: "onebot-ws",
 				MessageFormat: cfg.MessageFormat,
+				PermissionGroupID: wsGroup, RateLimit: cfg.WS.RateLimit, Concurrency: cfg.WS.Concurrency,
 			},
 			status: "stopped", ws: inst.ws,
 		})
@@ -252,6 +273,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				RetrySecond: extra.RetrySecond, MessageFormat: extra.MessageFormat,
 				Report: extra.Report, ReportURL: extra.ReportURL,
 				MaxPayload: extra.MaxPayload, MaxBody: extra.MaxBody,
+				PermissionGroupID: extra.PermissionGroupID, RateLimit: extra.RateLimit, Concurrency: extra.Concurrency,
 			},
 			status: "stopped",
 		})
@@ -443,7 +465,7 @@ func (i *instance) startQQCapture(ctx context.Context) error {
 			if line := lnk.FeedLine(ev); line != "" {
 				i.log.Raw(line)
 			}
-			i.eng.Event(ev)
+			i.deliver(ev)
 		}
 		if rerr := lnk.Run(captureCtx, emit); rerr != nil && captureCtx.Err() == nil {
 			i.recordError(rerr)
@@ -580,8 +602,23 @@ func (i *instance) handleConn(ctx context.Context, conn session.Conn) error {
 			return err
 		}
 		i.lnk.touch()
-		i.eng.Event(ev)
+		i.deliver(ev)
 	}
+}
+
+// deliver is the single event exit: the filter runs first, so a blocked message
+// is logged once locally and never reaches the engine, subscribers or adapters.
+func (i *instance) deliver(ev model.Event) {
+	if i.filterDrop != nil && i.filterDrop(ev) {
+		kind, uin, _ := model.EventFilterSubject(ev)
+		if kind == model.EventFilterGroup {
+			i.log.Infof("已拦截群 %d 的消息，不会转发给下游（发送者 %d，序号 %d）", ev.GroupID, ev.UserID, ev.Seq)
+		} else {
+			i.log.Infof("已拦截来自 %d 的私聊消息，不会转发给下游（序号 %d）", uin, ev.Seq)
+		}
+		return
+	}
+	i.eng.Event(ev)
 }
 
 func (i *instance) healthLoop(ctx context.Context) {
@@ -668,6 +705,7 @@ func (i *instance) view() ui.InstanceView {
 	}
 	errs := append([]string(nil), i.errs...)
 	running := i.running
+	instanceConc := instanceConcurrencyView(i.cfg.InstanceConcurrency)
 	i.mu.RUnlock()
 	uin := login.UIN
 	if uin == 0 {
@@ -683,7 +721,7 @@ func (i *instance) view() ui.InstanceView {
 		Adapters:      adapters,
 		EventsIn:      stats.EventsIn, EventsOut: stats.EventsOut,
 		Actions: stats.Actions, Failed: stats.ActionFailed, Subscribers: stats.Subscribers,
-		RecentErrors: errs,
+		RecentErrors: errs, InstanceConcurrency: instanceConc,
 	}
 }
 

@@ -7,7 +7,9 @@ import { Badge } from "@/components/ui/Badge";
 import { useToast } from "@/components/ui/Toast";
 import { api, ApiError } from "@/api/client";
 import { useLocale } from "@/i18n";
-import type { ActionEnvelope } from "@/api/types";
+import { usePolling } from "@/hooks/usePolling";
+import { resolveInstanceId, useInstanceScope } from "@/hooks/useInstanceScope";
+import type { ActionEnvelope, StateView } from "@/api/types";
 import type { ActionDoc, ActionParam } from "@/api/actionDoc";
 
 const TEMPLATES: Record<string, Record<string, unknown>> = {
@@ -52,6 +54,7 @@ function templateFromDoc(doc: ActionDoc): Record<string, unknown> | null {
 export default function Actions() {
   const { t } = useLocale();
   const toast = useToast();
+  const { instanceId, setInstanceId } = useInstanceScope();
   const [docs, setDocs] = useState<ActionDoc[]>([]);
   const [names, setNames] = useState<string[]>([]);
   const [selected, setSelected] = useState("");
@@ -62,15 +65,21 @@ export default function Actions() {
   const [error, setError] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState<number | null>(null);
 
+  const loadState = useCallback(() => api.state(), []);
+  const state = usePolling<StateView>(loadState, 2000);
+  const instances = state.data?.instances ?? [];
+  const scopedId = resolveInstanceId(instanceId, instances);
+
   useEffect(() => {
+    if (!scopedId) return;
     void api
-      .actionNames("qq")
+      .actionNames(scopedId)
       .then((res) => {
         setDocs(res.docs ?? []);
         setNames(res.actions ?? []);
       })
       .catch(() => setDocs([]));
-  }, []);
+  }, [scopedId]);
 
   const current = useMemo(
     () => docs.find((d) => d.name === selected) ?? null,
@@ -102,7 +111,7 @@ export default function Actions() {
     setError(null);
     const started = performance.now();
     try {
-      const result = await api.runAction("qq", payload);
+      const result = await api.runAction(scopedId, payload);
       setReply(result);
       setRaw(JSON.stringify(result, null, 2));
       setElapsed(Math.round(performance.now() - started));
@@ -115,7 +124,7 @@ export default function Actions() {
     } finally {
       setBusy(false);
     }
-  }, [body, selected, t, toast]);
+  }, [body, selected, t, toast, scopedId]);
 
   const kindLabel = (kind: ActionDoc["type"]) =>
     kind === "onebot" ? t("actions.kindOneBot") : t("actions.kindBf");
@@ -123,6 +132,28 @@ export default function Actions() {
   return (
     <AppShell>
       <PageHeader title={t("actions.title")} subtitle={t("actions.subtitle")} />
+
+      {instances.length > 1 ? (
+        <div className="mb-5 flex flex-wrap gap-2" role="tablist">
+          {instances.map((inst) => (
+            <button
+              key={inst.id}
+              type="button"
+              role="tab"
+              aria-selected={inst.id === scopedId}
+              data-testid={`actions-instance-${inst.id}`}
+              onClick={() => setInstanceId(inst.id)}
+              className={`rounded-xl px-4 py-2 text-sm font-medium transition-colors ${
+                inst.id === scopedId
+                  ? "bg-flow-teal text-white"
+                  : "bg-black/[0.03] text-flow-ink/75 hover:bg-black/[0.06]"
+              }`}
+            >
+              {inst.nickname || String(inst.uin || inst.id)}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>

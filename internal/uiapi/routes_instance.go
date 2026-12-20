@@ -2,6 +2,7 @@ package uiapi
 
 import (
 	"net/http"
+	"strings"
 
 	"obrt/internal/ui"
 )
@@ -35,7 +36,11 @@ func (s *Server) handlePatchInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.host.UpdateInstance(id, patch); err != nil {
-		writeErr(w, http.StatusNotFound, err.Error(), id)
+		status := http.StatusBadRequest
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, err.Error(), id)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})

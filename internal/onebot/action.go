@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"obrt/internal/manager/permission"
 	"obrt/internal/model"
 	"obrt/internal/onebot/actions"
 	"obrt/internal/onebot/convert"
@@ -28,6 +29,9 @@ func (e *Engine) Execute(ctx context.Context, req model.ActionRequest) (res mode
 	if !ok {
 		e.actionsFail.Add(1)
 		e.noteFailure(req.Action, model.RetUnknownAction, "unknown action")
+		if e.perm != nil {
+			e.perm.AuditUnknown(ctx, e.cfg.InstanceID, req.Action, req.Params)
+		}
 		// An unknown name used to bump the counter with no log line, so a panel
 		// number could not be traced back to anything. Name it here.
 		if e.log != nil {
@@ -36,6 +40,24 @@ func (e *Engine) Execute(ctx context.Context, req model.ActionRequest) (res mode
 		}
 		return model.Fail(model.RetUnknownAction, "unknown action: %s", req.Action).WithEcho(req.Echo)
 	}
+	var lease *permission.Lease
+	if e.perm != nil {
+		principal, hasPrincipal := model.PrincipalFrom(ctx)
+		var dec permission.Decision
+		lease, dec = e.perm.Begin(ctx, permission.Request{
+			Principal: principal, HasPrincipal: hasPrincipal,
+			InstanceID: e.cfg.InstanceID, Action: entry.Doc.Name, Params: req.Params,
+		})
+		if lease == nil {
+			e.actionsFail.Add(1)
+			e.noteFailure(entry.Doc.Name, dec.Retcode, dec.Wording)
+			if e.log != nil {
+				e.log.Warnf("action %s rejected retcode=%d outcome=%s wording=%q",
+					entry.Doc.Name, dec.Retcode, dec.Outcome, dec.Wording)
+			}
+			return model.Fail(dec.Retcode, "%s", dec.Wording).WithEcho(req.Echo)
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			e.actionsFail.Add(1)
@@ -43,6 +65,9 @@ func (e *Engine) Execute(ctx context.Context, req model.ActionRequest) (res mode
 				e.log.Errorf("action %s panicked: %v\n%s", req.Action, r, debug.Stack())
 			}
 			res = model.Fail(model.RetInternal, "internal error").WithEcho(req.Echo)
+		}
+		if lease != nil {
+			lease.Finish(res.Retcode)
 		}
 	}()
 

@@ -6,7 +6,9 @@ import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { api } from "@/api/client";
 import { useLocale } from "@/i18n";
-import type { LogEntry } from "@/api/types";
+import { usePolling } from "@/hooks/usePolling";
+import { resolveInstanceId, useInstanceScope } from "@/hooks/useInstanceScope";
+import type { LogEntry, StateView } from "@/api/types";
 
 const LEVELS = ["debug", "info", "warn", "error"];
 const MAX_ROWS = 400;
@@ -28,12 +30,18 @@ function lineTone(row: LogEntry): string {
 
 export default function Logs() {
   const { t, messages } = useLocale();
+  const { instanceId, setInstanceId } = useInstanceScope();
   const [level, setLevel] = useState("info");
   const [rows, setRows] = useState<LogEntry[]>([]);
   const [follow, setFollow] = useState(true);
   const [live, setLive] = useState(false);
   const scroller = useRef<HTMLDivElement | null>(null);
   const seenIds = useRef<Set<number>>(new Set());
+
+  const loadState = useCallback(() => api.state(), []);
+  const state = usePolling<StateView>(loadState, 2000);
+  const instances = state.data?.instances ?? [];
+  const scopedId = resolveInstanceId(instanceId, instances);
 
   // Every delivery path (initial load, SSE, catch-up poll) funnels through this
   // one sink: ids deduplicate the double delivery so a record shows once, and
@@ -51,20 +59,21 @@ export default function Logs() {
   }, []);
 
   const load = useCallback(async () => {
+    if (!scopedId) return;
     try {
-      const res = await api.logs("qq", level, MAX_ROWS);
+      const res = await api.logs(scopedId, level, MAX_ROWS);
       addRows(res.logs ?? []);
     } catch {
       setRows([]);
     }
-  }, [level, addRows]);
+  }, [level, addRows, scopedId]);
 
   // A level change invalidates every row already on screen: drop them and reset
   // dedupe so the re-filtered history and stream repopulate cleanly.
   useEffect(() => {
     setRows([]);
     seenIds.current = new Set();
-  }, [level]);
+  }, [level, scopedId]);
 
   useEffect(() => {
     void load();
@@ -72,8 +81,9 @@ export default function Logs() {
 
   // SSE keeps the view live; a closed stream falls back to polling.
   useEffect(() => {
+    if (!scopedId) return;
     const source = new EventSource(
-      `/api/instances/qq/logs/stream?level=${encodeURIComponent(level)}`,
+      `/api/instances/${encodeURIComponent(scopedId)}/logs/stream?level=${encodeURIComponent(level)}`,
     );
     source.onopen = () => setLive(true);
     source.onerror = () => setLive(false);
@@ -88,24 +98,25 @@ export default function Logs() {
     return () => {
       source.close();
     };
-  }, [level, addRows]);
+  }, [level, addRows, scopedId]);
 
   // Catch-up reconciliation: pulls records after the newest seen id. This is
   // what keeps the page current even when the SSE stream is buffered or cut by
   // a proxy -- SSE alone proved unreliable on some networks.
   useEffect(() => {
+    if (!scopedId) return;
     const beat = window.setInterval(async () => {
       if (document.visibilityState !== "visible") return;
       const last = rows.length > 0 ? rows[rows.length - 1].id : 0;
       try {
-        const res = await api.logs("qq", level, 200, last);
+        const res = await api.logs(scopedId, level, 200, last);
         addRows(res.logs ?? []);
       } catch {
         // A failed beat just waits for the next one.
       }
     }, 4000);
     return () => clearInterval(beat);
-  }, [level, rows, addRows]);
+  }, [level, rows, addRows, scopedId]);
 
   useEffect(() => {
     if (!follow || !scroller.current) return;
@@ -127,6 +138,28 @@ export default function Logs() {
   return (
     <AppShell>
       <PageHeader title={t("logs.title")} subtitle={t("logs.subtitle")} />
+
+      {instances.length > 1 ? (
+        <div className="mb-5 flex flex-wrap gap-2" role="tablist">
+          {instances.map((inst) => (
+            <button
+              key={inst.id}
+              type="button"
+              role="tab"
+              aria-selected={inst.id === scopedId}
+              data-testid={`logs-instance-${inst.id}`}
+              onClick={() => setInstanceId(inst.id)}
+              className={`rounded-xl px-4 py-2 text-sm font-medium transition-colors ${
+                inst.id === scopedId
+                  ? "bg-flow-teal text-white"
+                  : "bg-black/[0.03] text-flow-ink/75 hover:bg-black/[0.06]"
+              }`}
+            >
+              {inst.nickname || String(inst.uin || inst.id)}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       <Card padded={false}>
         <div className="flex flex-wrap items-center gap-3 border-b border-black/5 px-6 py-4">

@@ -16,6 +16,7 @@ export default {
   empty: "No data",
   copy: "Copy",
   copied: "Copied",
+  generateToken: "Generate strong token",
   optional: "optional",
   status: {
     online: "Online",

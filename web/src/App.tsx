@@ -6,6 +6,7 @@ import { SplashScreen } from "./components/SplashScreen";
 import Login from "./pages/Login";
 import Dashboard from "./pages/Dashboard";
 import Instances from "./pages/Instances";
+import Permissions from "./pages/Permissions";
 import Logs from "./pages/Logs";
 import Actions from "./pages/Actions";
 import Settings from "./pages/Settings";
@@ -24,6 +25,7 @@ export default function App() {
         <Route path="/login" element={<Login />} />
         <Route path="/" element={<Guarded><Dashboard /></Guarded>} />
         <Route path="/instances" element={<Guarded><Instances /></Guarded>} />
+        <Route path="/permissions" element={<Guarded><Permissions /></Guarded>} />
         <Route path="/logs" element={<Guarded><Logs /></Guarded>} />
         <Route path="/actions" element={<Guarded><Actions /></Guarded>} />
         <Route path="/settings" element={<Guarded><Settings /></Guarded>} />

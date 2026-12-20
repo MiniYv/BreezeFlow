@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { Activity, FileText, LayoutDashboard, PanelLeftClose, PanelLeftOpen, Settings, Terminal, Users } from "lucide-react";
+import { Activity, FileText, LayoutDashboard, PanelLeftClose, PanelLeftOpen, Settings, ShieldCheck, Terminal, Users } from "lucide-react";
 import { api } from "@/api/client";
 import { useLocale } from "@/i18n";
 import type { Locale } from "@/i18n";
@@ -8,6 +8,7 @@ import type { Locale } from "@/i18n";
 const items = [
   { to: "/", key: "dashboard", icon: LayoutDashboard, label: "dashboard.title" },
   { to: "/instances", key: "instances", icon: Users, label: "instances.title" },
+  { to: "/permissions", key: "permissions", icon: ShieldCheck, label: "permissions.title" },
   { to: "/logs", key: "logs", icon: FileText, label: "logs.title" },
   { to: "/actions", key: "actions", icon: Terminal, label: "actions.title" },
   { to: "/settings", key: "settings", icon: Settings, label: "settings.title" },

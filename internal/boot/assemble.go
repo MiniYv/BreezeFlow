@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"obrt/internal/boot/config"
 	"obrt/internal/host/qq"
 	"obrt/internal/manager"
 	"obrt/internal/obs"
@@ -42,30 +43,29 @@ type App struct {
 	version string
 }
 
-// resolveConfigPath applies the lookup order: explicit -config flag first, then
-// obrt.json beside the executable, then obrt.json in the working directory.
-func resolveConfigPath(explicit string) (string, error) {
-	if explicit != "" {
-		return explicit, nil
-	}
-	if exe, err := os.Executable(); err == nil {
-		candidate := filepath.Join(filepath.Dir(exe), "obrt.json")
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate, nil
-		}
-	}
-	return "obrt.json", nil
-}
-
 func Assemble(opts Options) (*App, error) {
-	cfgPath, err := resolveConfigPath(opts.ConfigPath)
+	// Config files live under config/: ensure defaults and migrate a legacy
+	// root obrt.json before any component reads the config path.
+	paths, err := config.Resolve(opts.ConfigPath)
 	if err != nil {
 		return nil, err
 	}
+	if _, err := config.Ensure(paths); err != nil {
+		return nil, err
+	}
+	permCfg, err := config.LoadPermissions(paths.Permissions)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := config.LoadCache(paths.Cache); err != nil {
+		return nil, err
+	}
+	cfgPath := paths.Obrt
 	cfg, err := Load(cfgPath)
 	if err != nil {
 		return nil, err
 	}
+	cfg.NormalizePermissionBindings(permCfg.Groups)
 	if opts.LogLevel != "" {
 		cfg.Log.Level = opts.LogLevel
 	}
@@ -107,6 +107,10 @@ func Assemble(opts Options) (*App, error) {
 
 	mgr := manager.New(log, dataDir, version)
 	mgr.SetConfigPath(cfgPath)
+	// config/obrt.json owns the MCP group binding; sync it into the runtime store.
+	if err := mgr.SetMCPPermissionGroup(cfg.WebUI.MCPPermissionGroupID); err != nil {
+		log.Warnf("mcp permission group %q rejected: %v", cfg.WebUI.MCPPermissionGroupID, err)
+	}
 	// A command-line account has to reach the instance before the manager builds
 	// it, so stamp it onto the loaded config here rather than after startup.
 	if opts.UIN > 0 {
@@ -192,6 +196,7 @@ func Assemble(opts Options) (*App, error) {
 func (a *App) Start(ctx context.Context) error {
 	cfgs := make([]manager.Config, 0, len(a.Cfg.Instances))
 	for _, inst := range a.Cfg.Instances {
+		instanceConcurrency := inst.InstanceConcurrency
 		cfgs = append(cfgs, manager.Config{
 			ID:      inst.ID,
 			Enabled: inst.Enabled,
@@ -215,12 +220,18 @@ func (a *App) Start(ctx context.Context) error {
 				Enabled: inst.OneBot.HTTP.Enabled, Host: inst.OneBot.HTTP.Host,
 				Port: inst.OneBot.HTTP.Port, Path: inst.OneBot.HTTP.Path,
 				AccessToken: inst.OneBot.HTTP.AccessToken, MaxBody: inst.OneBot.HTTP.MaxBody,
+				PermissionGroupID: inst.OneBot.HTTP.PermissionGroupID,
+				RateLimit:         inst.OneBot.HTTP.RateLimit,
+				Concurrency:       inst.OneBot.HTTP.Concurrency,
 			},
 			WS: manager.WSConfig{
 				Enabled: inst.OneBot.WS.Enabled, Host: inst.OneBot.WS.Host,
 				Port: inst.OneBot.WS.Port, Path: inst.OneBot.WS.Path,
 				AccessToken: inst.OneBot.WS.AccessToken, Role: inst.OneBot.WS.Role,
 				MaxPayload: inst.OneBot.WS.MaxPayload,
+				PermissionGroupID: inst.OneBot.WS.PermissionGroupID,
+				RateLimit:         inst.OneBot.WS.RateLimit,
+				Concurrency:       inst.OneBot.WS.Concurrency,
 			},
 			Servers:             serversFromBoot(inst.OneBot.Servers),
 			MessageFormat:       inst.OneBot.MessageFormat,
@@ -232,6 +243,7 @@ func (a *App) Start(ctx context.Context) error {
 			ConfigPath:          a.cfgPath,
 			MCPEnabled:          a.Cfg.WebUI.MCPEnabled,
 			UISendScript:        inst.Source.UISendScript,
+			InstanceConcurrency: &instanceConcurrency,
 		})
 	}
 	for _, err := range a.Manager.Load(ctx, cfgs) {
@@ -535,6 +547,7 @@ func serversFromBoot(in []ServerConfig) []ui.ServerSpec {
 			RetrySecond: s.RetrySecond, MessageFormat: s.MessageFormat,
 			Report: s.Report, ReportURL: s.ReportURL,
 			MaxPayload: s.MaxPayload, MaxBody: s.MaxBody,
+			PermissionGroupID: s.PermissionGroupID, RateLimit: s.RateLimit, Concurrency: s.Concurrency,
 		})
 	}
 	return out
