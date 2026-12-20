@@ -2210,23 +2210,32 @@ func (a *friendAtom) buddyLike(params json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("buddyLike: empty friendUid (target uid not resolved)")
 	}
 	t1 := time.Now()
-	objJSON, err := json.Marshal(map[string]any{
-		"friendUid":       friendUid,
-		"sourceId":        71,
-		"doLikeCount":     count,
-		"doLikeTollCount": 0,
-	})
+	// Build the flat argument object with native napi setters instead of
+	// fromJSON: the Linux injection SO does not define the __bf_fromJSON helper
+	// (Windows's breeze-v8.c does), and fromJSON would fail with status 1 there.
+	obj, err := a.ser.napi.Object()
 	if err != nil {
 		return nil, err
 	}
-	obj, err := a.ser.fromJSON(string(objJSON))
-	diagLog(fmt.Sprintf("buddyLike goToJS cost=%dms", time.Since(t1).Milliseconds()))
-	if err != nil {
+	// No defer release here: callAndSer releases its argv (which is obj), so a
+	// second release would double-free the reference.
+	if err := a.ser.setStr(obj, "friendUid", friendUid); err != nil {
+		release(obj)
 		return nil, err
 	}
-	if obj == 0 {
-		return nil, fmt.Errorf("buddyLike: fromJSON returned nil object")
+	if err := a.ser.setInt(obj, "sourceId", 71); err != nil {
+		release(obj)
+		return nil, err
 	}
+	if err := a.ser.setInt(obj, "doLikeCount", count); err != nil {
+		release(obj)
+		return nil, err
+	}
+	if err := a.ser.setInt(obj, "doLikeTollCount", 0); err != nil {
+		release(obj)
+		return nil, err
+	}
+	diagLog(fmt.Sprintf("buddyLike buildObj cost=%dms", time.Since(t1).Milliseconds()))
 	t2 := time.Now()
 	// setBuddyProfileLike answers {result, errMsg, succCounts} synchronously; the
 	// 10ms heartbeat + FNAwait removed the submitC stall that once made this
