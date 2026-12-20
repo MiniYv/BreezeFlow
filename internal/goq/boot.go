@@ -54,6 +54,27 @@ func boot(ctx *BootCtx) error {
 	return bootErr
 }
 
+// helloIdentity is the uin/pid the serve loop announces in its hello frame. It
+// is set once before the first connection is served; pid is the host process
+// the library landed in.
+var (
+	helloIdentityMu sync.Mutex
+	helloUIN        string
+	helloPID        uint32
+)
+
+func setHelloIdentity(uin string, pid uint32) {
+	helloIdentityMu.Lock()
+	helloUIN, helloPID = uin, pid
+	helloIdentityMu.Unlock()
+}
+
+func currentHelloIdentity() (string, uint32) {
+	helloIdentityMu.Lock()
+	defer helloIdentityMu.Unlock()
+	return helloUIN, helloPID
+}
+
 // bootOnceRun is the single-shot body of boot. It is called exactly once by
 // boot's sync.Once guard.
 func bootOnceRun(ctx *BootCtx) error {
@@ -109,6 +130,7 @@ func bootOnceRun(ctx *BootCtx) error {
 	// would freeze the client. That goroutine also owns reconnection: when obrtd
 	// restarts the transport drops and serve returns, so it re-dials the same
 	// BootCtx transport and serves again on the actions/events built once above.
+	setHelloIdentity(ctx.SelfUin, uint32(os.Getpid()))
 	go reconnectLoop(ctx, rw, actions, events)
 
 	// Prewarm the slow list atoms right after login so get_friend_list and

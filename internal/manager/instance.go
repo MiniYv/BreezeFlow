@@ -154,7 +154,15 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 	if cfg.Source.Kind == "" {
 		cfg.Source.Kind = defaultSourceKind()
 	}
-	inst := &instance{cfg: cfg, log: log.Scope("instance").With("id", cfg.ID)}
+	instLog := log.Scope("instance").With("id", cfg.ID)
+	if cfg.DataDir != "" {
+		// Each account keeps its own detailed log; stdout stays the single
+		// aggregate console with a [<id>] prefix per instance line.
+		instLog = instLog.WithFileSink(
+			filepath.Join(cfg.DataDir, "instances", cfg.ID, "instance.log"),
+			"["+cfg.ID+"]")
+	}
+	inst := &instance{cfg: cfg, log: instLog}
 	lnk := newLink(inst.log)
 	inst.lnk = lnk
 
@@ -544,6 +552,7 @@ func (i *instance) Stop(ctx context.Context) error {
 		_ = i.st.Close()
 	}
 	i.log.Infof("instance stopped")
+	i.log.CloseFile()
 	return nil
 }
 

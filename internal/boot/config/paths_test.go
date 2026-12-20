@@ -19,6 +19,13 @@ func TestForAndAtDir(t *testing.T) {
 		p.Cache != filepath.Join(wantDir, CacheFileName) {
 		t.Fatalf("unexpected layout: %+v", p)
 	}
+	if p.InstancesDir != filepath.Join(wantDir, InstancesDirName) ||
+		p.Registry != filepath.Join(wantDir, InstancesDirName, RegistryFileName) {
+		t.Fatalf("unexpected instance layout: %+v", p)
+	}
+	if got := p.InstanceFile("qq-100001"); got != filepath.Join(wantDir, InstancesDirName, "qq-100001", InstanceFileName) {
+		t.Fatalf("InstanceFile = %q", got)
+	}
 	if got := p.LegacyObrt(); got != filepath.Join(runtimeDir, ObrtFileName) {
 		t.Fatalf("LegacyObrt = %q", got)
 	}

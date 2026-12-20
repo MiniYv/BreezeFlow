@@ -48,10 +48,14 @@ type frame struct {
 	Body json.RawMessage `json:"body,omitempty"`
 }
 
-// helloBody announces the protocol on connect.
+// helloBody announces the protocol and the account on connect. UIN is the
+// logged-in account (empty/0 before login); PID lets obrtd bind a pending
+// connection once login.enc reveals the account.
 type helloBody struct {
 	Protocol string   `json:"protocol"`
 	Features []string `json:"features"`
+	UIN      string   `json:"uin,omitempty"`
+	PID      uint32   `json:"pid,omitempty"`
 }
 
 // commandBody is what obrtd sends: Action names the atom, Params is its argument.
@@ -144,9 +148,12 @@ func (c *frameConn) writeJSON(t, id string, body any) error {
 // compiling until the boot wiring adds the channel.
 func serve(rw io.ReadWriteCloser, actions map[string]Action, events ...<-chan []byte) error {
 	c := newFrameConn(rw)
+	uin, pid := currentHelloIdentity()
 	if err := c.writeJSON(tHello, "", helloBody{
 		Protocol: "wire/1",
 		Features: []string{"goq"},
+		UIN:      uin,
+		PID:      pid,
 	}); err != nil {
 		diagLog(fmt.Sprintf("serve hello write err=%v", err))
 		return err

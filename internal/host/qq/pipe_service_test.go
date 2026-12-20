@@ -53,10 +53,10 @@ func startPipeService(t *testing.T, respond func(action string, params []json.Ra
 	g := newGoqClient()
 	t.Cleanup(func() { _ = g.Close() })
 	f := newFakeGoq(g, t)
-	if err := f.hello(); err != nil {
+	if err := f.hello(100001); err != nil {
 		t.Fatalf("hello: %v", err)
 	}
-	waitReady(t, g)
+	waitReady(t, g, 100001)
 	h := &pipeHarness{}
 	go func() {
 		for {
@@ -97,6 +97,7 @@ func startPipeService(t *testing.T, respond func(action string, params []json.Ra
 	}()
 	svc := &Service{
 		goq:      g,
+		goqUIN:   100001,
 		uidCache: map[string]string{},
 		uidMiss:  map[string]int64{},
 	}

@@ -92,6 +92,10 @@ type InstanceSpec struct {
 	WSPort        int    `json:"wsPort"`
 	MessageFormat string `json:"messageFormat"`
 	ReportSelf    bool   `json:"reportSelfMessage"`
+	// Permission groups are reusable and per-account: each account's onebot
+	// endpoints may bind a different group, defaulting to the built-in default.
+	HTTPPermissionGroupID string `json:"httpPermissionGroupId,omitempty"`
+	WSPermissionGroupID   string `json:"wsPermissionGroupId,omitempty"`
 }
 
 // ServerSpec describes one adapter endpoint a user may add more of.
@@ -145,6 +149,9 @@ type InstancePatch struct {
 	MessageFormat       *string                  `json:"messageFormat,omitempty"`
 	ReportSelf          *bool                    `json:"reportSelfMessage,omitempty"`
 	InstanceConcurrency *model.ConcurrencyLimit `json:"instanceConcurrency,omitempty"`
+	// Per-account onebot permission group bindings.
+	HTTPPermissionGroupID *string `json:"httpPermissionGroupId,omitempty"`
+	WSPermissionGroupID   *string `json:"wsPermissionGroupId,omitempty"`
 }
 
 type Host interface {

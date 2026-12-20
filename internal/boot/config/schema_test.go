@@ -11,6 +11,16 @@ import (
 	"obrt/internal/model"
 )
 
+// oneInstance returns a valid single-instance config whose instance defaults are
+// fully normalized, mirroring what LoadView produces after merging instance files.
+func oneInstance() *FileConfig {
+	c := Default()
+	inst := defaultInstance()
+	normalizeInstance(&inst, 0)
+	c.Instances = []InstanceConfig{inst}
+	return c
+}
+
 func TestDefaultFileConfig(t *testing.T) {
 	c := Default()
 	if !c.WebUI.Enabled || !c.WebUI.MCPEnabled {
@@ -34,10 +44,17 @@ func TestDefaultFileConfig(t *testing.T) {
 	if c.DataDir != "data" {
 		t.Fatalf("dataDir = %q", c.DataDir)
 	}
-	if len(c.Instances) != 1 {
-		t.Fatalf("instances = %d", len(c.Instances))
+	if len(c.Instances) != 0 {
+		t.Fatalf("default config must carry no instances; they live in instance files")
 	}
-	inst := c.Instances[0]
+	if err := c.Validate(); err != nil {
+		t.Fatalf("default config invalid: %v", err)
+	}
+}
+
+func TestDefaultInstanceTemplate(t *testing.T) {
+	inst := defaultInstance()
+	normalizeInstance(&inst, 0)
 	if inst.ID != "qq" || !inst.Enabled {
 		t.Fatalf("default instance = %+v", inst)
 	}
@@ -81,9 +98,6 @@ func TestDefaultFileConfig(t *testing.T) {
 	if inst.Qzone.RequestTimeoutMs != 15000 || inst.Qzone.CredentialTtlSec != 300 || inst.Qzone.PollIntervalSec != 60 {
 		t.Fatalf("qzone defaults = %+v", inst.Qzone)
 	}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("default config invalid: %v", err)
-	}
 }
 
 const legacyObrtJSON = `{
@@ -104,7 +118,7 @@ const legacyObrtJSON = `{
     {
       "id": "qq",
       "enabled": true,
-      "identity": {"uin": 123, "nickname": "tester"},
+      "identity": {"uin": 100001, "nickname": "tester"},
       "source": {"kind": "tcp", "addr": "127.0.0.1:6700", "maxFrameBytes": 1048576},
       "qzone": {},
       "onebot": {
@@ -142,15 +156,21 @@ const legacyObrtJSON = `{
   ]
 }`
 
-func TestLoadLegacyConfigDefaultsAndCompatibility(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, ObrtFileName)
-	if err := os.WriteFile(path, []byte(legacyObrtJSON), 0o600); err != nil {
+func TestMigrateLegacyDefaultsAndCompatibility(t *testing.T) {
+	root := t.TempDir()
+	paths := For(root)
+	if err := EnsureDir(paths.Dir); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Load(path)
+	if err := os.WriteFile(paths.Obrt, []byte(legacyObrtJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MigrateLegacyInstances(paths); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	c, err := LoadView(paths)
 	if err != nil {
-		t.Fatalf("load legacy: %v", err)
+		t.Fatalf("load view: %v", err)
 	}
 	if c.WebUI.MCPPermissionGroupID != model.MCPDefaultGroupID {
 		t.Fatalf("mcp group not defaulted: %q", c.WebUI.MCPPermissionGroupID)
@@ -162,6 +182,9 @@ func TestLoadLegacyConfigDefaultsAndCompatibility(t *testing.T) {
 		t.Fatalf("instances = %d", len(c.Instances))
 	}
 	inst := c.Instances[0]
+	if inst.ID != "qq-100001" {
+		t.Fatalf("instance id not split: %q", inst.ID)
+	}
 	if inst.OneBot.HTTP.AccessToken != "legacy-http-token" || inst.OneBot.WS.AccessToken != "legacy-ws-token" {
 		t.Fatalf("legacy accessToken lost: %+v %+v", inst.OneBot.HTTP, inst.OneBot.WS)
 	}
@@ -194,7 +217,8 @@ func TestLoadLegacyConfigDefaultsAndCompatibility(t *testing.T) {
 		t.Fatalf("srv3 concurrency = %+v", srv3.Concurrency)
 	}
 
-	out := filepath.Join(dir, "roundtrip.json")
+	// The global save keeps unknown top-level keys and the normalized MCP binding.
+	out := filepath.Join(root, "roundtrip.json")
 	if err := c.Save(out); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -209,36 +233,16 @@ func TestLoadLegacyConfigDefaultsAndCompatibility(t *testing.T) {
 	if _, ok := top["customTop"]; !ok {
 		t.Fatal("unknown top-level field was dropped")
 	}
-	if !strings.Contains(string(raw), `"permissionGroupId": "default"`) {
-		t.Fatal("saved config missing normalized permissionGroupId")
+	if _, ok := top["instances"]; ok {
+		t.Fatal("saved config must not carry an instances array")
 	}
 	if !strings.Contains(string(raw), `"mcpPermissionGroupId": "mcp-default"`) {
 		t.Fatal("saved config missing normalized mcpPermissionGroupId")
 	}
-	if !strings.Contains(string(raw), `"instanceConcurrency"`) {
-		t.Fatal("saved config missing instanceConcurrency")
-	}
-
-	reloaded, err := Load(out)
-	if err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if reloaded.WebUI.MCPPermissionGroupID != model.MCPDefaultGroupID ||
-		reloaded.Instances[0].OneBot.Servers[1].PermissionGroupID != "ops" ||
-		reloaded.Instances[0].InstanceConcurrency.Max != model.DefaultInstanceConcurrency {
-		t.Fatalf("round-trip mismatch: %+v", reloaded.Instances[0])
-	}
 }
 
-func TestLoadPreservesExplicitValues(t *testing.T) {
-	raw := `{
-	  "webui": {"enabled": false, "mcpEnabled": false, "mcpPermissionGroupId": "mcp-group"},
-	  "instances": [{
-	    "id": "qq",
-	    "instanceConcurrency": {"enabled": true, "max": 6},
-	    "onebot": {"servers": [{"id": "s", "kind": "http", "permissionGroupId": "ops"}]}
-	  }]
-	}`
+func TestLoadGlobalExplicitValues(t *testing.T) {
+	raw := `{"webui": {"enabled": false, "mcpEnabled": false, "mcpPermissionGroupId": "mcp-group"}}`
 	path := filepath.Join(t.TempDir(), ObrtFileName)
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -253,7 +257,18 @@ func TestLoadPreservesExplicitValues(t *testing.T) {
 	if c.WebUI.MCPPermissionGroupID != "mcp-group" {
 		t.Fatalf("mcp group = %q", c.WebUI.MCPPermissionGroupID)
 	}
-	inst := c.Instances[0]
+}
+
+func TestInstanceFileExplicitValues(t *testing.T) {
+	raw := `{"id":"qq-100001","instanceConcurrency":{"enabled":true,"max":6},"onebot":{"servers":[{"id":"s","kind":"http","permissionGroupId":"ops"}]}}`
+	path := filepath.Join(t.TempDir(), InstanceFileName)
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := LoadInstanceFile(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
 	if !inst.InstanceConcurrency.Enabled || inst.InstanceConcurrency.Max != 6 {
 		t.Fatalf("explicit instance concurrency lost: %+v", inst.InstanceConcurrency)
 	}
@@ -270,7 +285,7 @@ func TestInstanceConcurrencyValidation(t *testing.T) {
 		{Enabled: false, Max: 4},
 	}
 	for _, v := range valid {
-		c := Default()
+		c := oneInstance()
 		c.Instances[0].InstanceConcurrency = v
 		if err := c.Validate(); err != nil {
 			t.Fatalf("valid instance concurrency %+v rejected: %v", v, err)
@@ -283,7 +298,7 @@ func TestInstanceConcurrencyValidation(t *testing.T) {
 		{Enabled: true, Max: -1},
 	}
 	for _, v := range invalid {
-		c := Default()
+		c := oneInstance()
 		c.Instances[0].InstanceConcurrency = v
 		if err := c.Validate(); err == nil {
 			t.Fatalf("invalid instance concurrency %+v accepted", v)
@@ -292,7 +307,7 @@ func TestInstanceConcurrencyValidation(t *testing.T) {
 }
 
 func TestNormalizePermissionBindings(t *testing.T) {
-	c := Default()
+	c := oneInstance()
 	c.WebUI.MCPPermissionGroupID = "deleted-group"
 	inst := &c.Instances[0]
 	inst.OneBot.HTTP.PermissionGroupID = "deleted-group"
@@ -319,46 +334,6 @@ func TestNormalizePermissionBindings(t *testing.T) {
 	nilCfg.NormalizePermissionBindings(groups)
 }
 
-func TestInstanceConcurrencyDisabledRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	raw := `{"instances":[{"id":"qq","instanceConcurrency":{"enabled":false,"max":0}}]}`
-	path := filepath.Join(dir, ObrtFileName)
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := Load(path)
-	if err != nil {
-		t.Fatalf("load disabled concurrency: %v", err)
-	}
-	if c.Instances[0].InstanceConcurrency.Enabled || c.Instances[0].InstanceConcurrency.Max != 0 {
-		t.Fatalf("explicit disabled converted: %+v", c.Instances[0].InstanceConcurrency)
-	}
-	saved := filepath.Join(dir, "saved.json")
-	if err := c.Save(saved); err != nil {
-		t.Fatal(err)
-	}
-	reloaded, err := Load(saved)
-	if err != nil {
-		t.Fatalf("reload disabled concurrency: %v", err)
-	}
-	if reloaded.Instances[0].InstanceConcurrency.Enabled || reloaded.Instances[0].InstanceConcurrency.Max != 0 {
-		t.Fatalf("disabled concurrency lost on round-trip: %+v", reloaded.Instances[0].InstanceConcurrency)
-	}
-
-	// Omitted key must receive the documented default.
-	missing := filepath.Join(dir, "missing.json")
-	if err := os.WriteFile(missing, []byte(`{"instances":[{"id":"qq"}]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err = Load(missing)
-	if err != nil {
-		t.Fatalf("load omitted concurrency: %v", err)
-	}
-	if !c.Instances[0].InstanceConcurrency.Enabled || c.Instances[0].InstanceConcurrency.Max != model.DefaultInstanceConcurrency {
-		t.Fatalf("omitted concurrency not defaulted: %+v", c.Instances[0].InstanceConcurrency)
-	}
-}
-
 func TestServerOverrideValidation(t *testing.T) {
 	baseServer := ServerConfig{ID: "s1", Kind: "http", Enabled: true, PermissionGroupID: model.DefaultGroupID}
 
@@ -371,7 +346,7 @@ func TestServerOverrideValidation(t *testing.T) {
 		func() ServerConfig { s := baseServer; s.Concurrency = &model.ConcurrencyLimit{Enabled: true, Max: 4}; return s }(),
 	}
 	for i, srv := range valid {
-		c := Default()
+		c := oneInstance()
 		c.Instances[0].OneBot.Servers = []ServerConfig{srv}
 		if err := c.Validate(); err != nil {
 			t.Fatalf("valid server[%d] %+v rejected: %v", i, srv, err)
@@ -389,14 +364,14 @@ func TestServerOverrideValidation(t *testing.T) {
 		func() ServerConfig { s := baseServer; s.Concurrency = &model.ConcurrencyLimit{Enabled: false, Max: 5}; return s }(),
 	}
 	for i, srv := range invalid {
-		c := Default()
+		c := oneInstance()
 		c.Instances[0].OneBot.Servers = []ServerConfig{srv}
 		if err := c.Validate(); err == nil {
 			t.Fatalf("invalid server[%d] %+v accepted", i, srv)
 		}
 	}
 
-	c := Default()
+	c := oneInstance()
 	c.WebUI.MCPPermissionGroupID = ""
 	if err := c.Validate(); err == nil {
 		t.Fatal("empty mcpPermissionGroupId accepted")
@@ -404,7 +379,7 @@ func TestServerOverrideValidation(t *testing.T) {
 }
 
 func TestPrimaryEndpointPermissionFields(t *testing.T) {
-	c := Default()
+	c := oneInstance()
 	inst := &c.Instances[0]
 	inst.OneBot.HTTP.PermissionGroupID = "ops"
 	inst.OneBot.HTTP.RateLimit = &model.RateLimitOverride{Enabled: true, Count: 300, Window: model.WindowHour}
@@ -416,17 +391,17 @@ func TestPrimaryEndpointPermissionFields(t *testing.T) {
 		t.Fatalf("valid primary endpoint overrides rejected: %v", err)
 	}
 
-	bad := Default()
+	bad := oneInstance()
 	bad.Instances[0].OneBot.HTTP.RateLimit = &model.RateLimitOverride{Enabled: true, Count: 4, Window: model.WindowMinute}
 	if err := bad.Validate(); err == nil {
 		t.Fatal("invalid http rateLimit accepted")
 	}
-	bad = Default()
+	bad = oneInstance()
 	bad.Instances[0].OneBot.WS.Concurrency = &model.ConcurrencyLimit{Enabled: true, Max: 5}
 	if err := bad.Validate(); err == nil {
 		t.Fatal("invalid ws concurrency accepted")
 	}
-	bad = Default()
+	bad = oneInstance()
 	bad.Instances[0].OneBot.HTTP.PermissionGroupID = " ops"
 	if err := bad.Validate(); err == nil {
 		t.Fatal("padded http permissionGroupId accepted")

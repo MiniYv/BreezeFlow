@@ -50,7 +50,8 @@ func Assemble(opts Options) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := config.Ensure(paths); err != nil {
+	ensureResult, err := config.Ensure(paths)
+	if err != nil {
 		return nil, err
 	}
 	permCfg, err := config.LoadPermissions(paths.Permissions)
@@ -61,7 +62,7 @@ func Assemble(opts Options) (*App, error) {
 		return nil, err
 	}
 	cfgPath := paths.Obrt
-	cfg, err := Load(cfgPath)
+	cfg, err := config.LoadView(paths)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +90,23 @@ func Assemble(opts Options) (*App, error) {
 	log := obs.NewWithFile(level, cfg.Log.RingSize, os.Stdout, logPath)
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("boot: create data dir: %w", err)
+	}
+	// A migrated account keeps its cookies and friend caches: relocate the bolt
+	// files an id change orphaned under the old name (qq -> qq-<uin>).
+	for _, mv := range ensureResult.StoreMoves {
+		from, to := mv.From, mv.To
+		if from == to {
+			continue
+		}
+		if _, statErr := os.Stat(from); statErr != nil {
+			continue // no old file, e.g. first boot or already moved
+		}
+		if _, statErr := os.Stat(to); statErr == nil {
+			continue // already moved, e.g. an idempotent re-run
+		}
+		if rerr := os.Rename(from, to); rerr != nil {
+			return nil, fmt.Errorf("boot: move store %s -> %s: %w", from, to, rerr)
+		}
 	}
 	// Keep the hook module's log inside our own data dir: its default is next to
 	// the client executable, and writing there would modify the client install.

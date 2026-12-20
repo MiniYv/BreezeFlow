@@ -231,9 +231,10 @@ func (s *Service) ensureEchoSubscription() {
 	}
 	s.echoSubbed = true
 	g := s.goq
+	uin := s.goqUIN
 	s.echoMu.Unlock()
 	if g != nil {
-		g.SubscribeEvents(s.handleEcho)
+		g.SubscribeEvents(uin, s.handleEcho)
 	}
 }
 

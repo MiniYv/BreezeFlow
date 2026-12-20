@@ -12,6 +12,12 @@ type EnsureResult struct {
 	CreatedPermissions bool
 	CreatedCache       bool
 	CreatedEventFilter bool
+	CreatedInstances   bool
+	CreatedRegistry    bool
+	MigratedInstances  bool
+	// StoreMoves lists physical db files to relocate after an id-changing
+	// migration (qq -> qq-<uin>); the manager layer performs the rename.
+	StoreMoves []StoreMove
 }
 
 // Ensure prepares config/ and generates any missing files. A legacy root
@@ -58,6 +64,35 @@ func Ensure(paths Paths) (EnsureResult, error) {
 			}
 			res.CreatedObrt = true
 		}
+	}
+
+	// The per-account layout lives beside the global file from the first boot on,
+	// even before any account is discovered.
+	instDirExists, err := fileExists(paths.InstancesDir)
+	if err != nil {
+		return res, fmt.Errorf("config: stat %s: %w", paths.InstancesDir, err)
+	}
+	if err := EnsureDir(paths.InstancesDir); err != nil {
+		return res, err
+	}
+	res.CreatedInstances = !instDirExists
+
+	mig, err := MigrateLegacyInstances(paths)
+	if err != nil {
+		return res, err
+	}
+	res.MigratedInstances = mig.Migrated
+	res.StoreMoves = mig.StoreMoves
+
+	exists, err = fileExists(paths.Registry)
+	if err != nil {
+		return res, fmt.Errorf("config: stat %s: %w", paths.Registry, err)
+	}
+	if !exists {
+		if err := SaveRegistry(paths.Registry, NewRegistry()); err != nil {
+			return res, err
+		}
+		res.CreatedRegistry = true
 	}
 
 	exists, err = fileExists(paths.Permissions)

@@ -15,27 +15,44 @@ const (
 	PermissionsFileName = "permissions.json"
 	CacheFileName       = "cache.json"
 	EventFilterFileName = "event-filter.json"
+	InstancesDirName    = "instances"
+	RegistryFileName    = "registry.json"
+	InstanceFileName    = "instance.json"
 )
 
 // Paths are the runtime configuration file locations.
 type Paths struct {
-	Dir         string
-	Obrt        string
-	Permissions string
-	Cache       string
-	EventFilter string
+	Dir          string
+	Obrt         string
+	Permissions  string
+	Cache        string
+	EventFilter  string
+	InstancesDir string
+	Registry     string
 }
 
 // AtDir returns the file layout inside an existing config directory.
 func AtDir(dir string) Paths {
 	dir = filepath.Clean(dir)
 	return Paths{
-		Dir:         dir,
-		Obrt:        filepath.Join(dir, ObrtFileName),
-		Permissions: filepath.Join(dir, PermissionsFileName),
-		Cache:       filepath.Join(dir, CacheFileName),
-		EventFilter: filepath.Join(dir, EventFilterFileName),
+		Dir:          dir,
+		Obrt:         filepath.Join(dir, ObrtFileName),
+		Permissions:  filepath.Join(dir, PermissionsFileName),
+		Cache:        filepath.Join(dir, CacheFileName),
+		EventFilter:  filepath.Join(dir, EventFilterFileName),
+		InstancesDir: filepath.Join(dir, InstancesDirName),
+		Registry:     filepath.Join(dir, InstancesDirName, RegistryFileName),
 	}
+}
+
+// InstanceDir returns the per-account directory for one instance id.
+func (p Paths) InstanceDir(id string) string {
+	return filepath.Join(p.InstancesDir, id)
+}
+
+// InstanceFile returns the per-account instance.json for one instance id.
+func (p Paths) InstanceFile(id string) string {
+	return filepath.Join(p.InstanceDir(id), InstanceFileName)
 }
 
 // For returns the config/ layout rooted at runtimeDir.
@@ -83,11 +100,13 @@ func Resolve(explicit string) (Paths, error) {
 	}
 	// Custom config file paths keep sibling runtime files beside them.
 	return Paths{
-		Dir:         parent,
-		Obrt:        clean,
-		Permissions: filepath.Join(parent, PermissionsFileName),
-		Cache:       filepath.Join(parent, CacheFileName),
-		EventFilter: filepath.Join(parent, EventFilterFileName),
+		Dir:          parent,
+		Obrt:         clean,
+		Permissions:  filepath.Join(parent, PermissionsFileName),
+		Cache:        filepath.Join(parent, CacheFileName),
+		EventFilter:  filepath.Join(parent, EventFilterFileName),
+		InstancesDir: filepath.Join(parent, InstancesDirName),
+		Registry:     filepath.Join(parent, InstancesDirName, RegistryFileName),
 	}, nil
 }
 

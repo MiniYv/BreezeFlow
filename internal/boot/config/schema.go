@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -53,6 +55,9 @@ type SourceConfig struct {
 	// auto/preload/gdb and the legacy external alias use this listener.
 	SessionAddr  string `json:"sessionAddr,omitempty"`
 	UISendScript string `json:"uiSendScript,omitempty"`
+	// ProfileDir names the per-account user-data-dir. Empty means the platform
+	// default until account discovery fills it in.
+	ProfileDir string `json:"profileDir,omitempty"`
 }
 
 type IdentityConfig struct {
@@ -153,11 +158,13 @@ type InstanceConfig struct {
 type FileConfig struct {
 	// Version is the release this configuration runs; the binary falls back to its
 	// own build version when it is absent.
-	Version   string           `json:"version"`
-	WebUI     WebUIConfig      `json:"webui"`
-	Log       LogConfig        `json:"log"`
-	DataDir   string           `json:"dataDir"`
-	Instances []InstanceConfig `json:"instances"`
+	Version string      `json:"version"`
+	WebUI   WebUIConfig `json:"webui"`
+	Log     LogConfig   `json:"log"`
+	DataDir string      `json:"dataDir"`
+	// Instances is the merged in-memory view built from the per-account files
+	// under config/instances/. It is never stored inside obrt.json.
+	Instances []InstanceConfig `json:"-"`
 
 	extra map[string]json.RawMessage
 }
@@ -194,12 +201,6 @@ func (c *FileConfig) applyDefaults() bool {
 	}
 	if c.DataDir == "" {
 		c.DataDir = "data"
-	}
-	if len(c.Instances) == 0 {
-		c.Instances = []InstanceConfig{defaultInstance()}
-	}
-	for i := range c.Instances {
-		normalizeInstance(&c.Instances[i], i)
 	}
 	return tokensGenerated
 }
@@ -328,27 +329,10 @@ func Load(path string) (*FileConfig, error) {
 	if !webuiMCPConfigured(raw) {
 		c.WebUI.MCPEnabled = true
 	}
-	// Record which instances carried instanceConcurrency before defaults apply,
-	// because explicit {enabled:false,max:0} is a valid unlimited setting.
-	var instanceProbe struct {
-		Instances []json.RawMessage `json:"instances"`
-	}
-	if err := json.Unmarshal(raw, &instanceProbe); err == nil {
-		for i := range c.Instances {
-			if i >= len(instanceProbe.Instances) {
-				break
-			}
-			var fields map[string]json.RawMessage
-			if err := json.Unmarshal(instanceProbe.Instances[i], &fields); err != nil {
-				continue
-			}
-			if _, ok := fields["instanceConcurrency"]; ok {
-				c.Instances[i].instanceConcurrencySet = true
-			}
-		}
-	}
 	var all map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &all); err == nil {
+		// A legacy obrt.json may still carry a top-level instances array; it is
+		// split into per-account files by Ensure, so never round-trip it here.
 		for _, known := range []string{"version", "webui", "log", "dataDir", "instances"} {
 			delete(all, known)
 		}
@@ -367,6 +351,52 @@ func Load(path string) (*FileConfig, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// LoadView loads the global obrt.json and merges every per-account instance.json
+// into the in-memory Instances view. A missing instances dir yields zero
+// instances rather than an error, so a fresh install boots empty until discovery
+// registers the first account.
+func LoadView(paths Paths) (*FileConfig, error) {
+	c, err := Load(paths.Obrt)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.MergeInstances(paths); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// MergeInstances replaces the in-memory instance view with every per-account
+// instance.json under config/instances/, sorted by instance id for determinism.
+func (c *FileConfig) MergeInstances(paths Paths) error {
+	if c == nil {
+		return fmt.Errorf("config: obrt config is nil")
+	}
+	entries, err := os.ReadDir(paths.InstancesDir)
+	if os.IsNotExist(err) {
+		c.Instances = nil
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("config: list %s: %w", paths.InstancesDir, err)
+	}
+	insts := make([]InstanceConfig, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		file := filepath.Join(paths.InstancesDir, e.Name(), InstanceFileName)
+		inst, lerr := LoadInstanceFile(file)
+		if lerr != nil {
+			return lerr
+		}
+		insts = append(insts, *inst)
+	}
+	sort.Slice(insts, func(i, j int) bool { return insts[i].ID < insts[j].ID })
+	c.Instances = insts
+	return nil
 }
 
 func validateBindingGroupID(field, id string) error {
@@ -523,7 +553,7 @@ func (c *FileConfig) Save(path string) error {
 	}
 	for key, val := range map[string]any{
 		"version": c.Version, "webui": c.WebUI, "log": c.Log,
-		"dataDir": c.DataDir, "instances": c.Instances,
+		"dataDir": c.DataDir,
 	} {
 		raw, err := json.Marshal(val)
 		if err != nil {

@@ -229,6 +229,15 @@ func groupOrDefault(id string) string {
 	return id
 }
 
+// validateOneBotGroup rejects a per-account onebot binding that names a missing
+// group or one of the other protocol unit.
+func (m *Manager) validateOneBotGroup(groupID string) error {
+	if m.perm == nil {
+		return nil
+	}
+	return m.perm.Store().ValidateBinding(groupID, model.GroupProtocolOneBot)
+}
+
 func instanceConcurrencyOf(c *model.ConcurrencyLimit) model.ConcurrencyLimit {
 	if c == nil {
 		return model.ConcurrencyLimit{Enabled: true, Max: permission.DefaultInstanceConcurrency}

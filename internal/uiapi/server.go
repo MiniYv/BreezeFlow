@@ -1,6 +1,7 @@
 package uiapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -54,6 +55,11 @@ type Server struct {
 	dataDir    string
 	mcpEnabled bool
 	mcpToken   string
+
+	// scopeMu guards the panel's currently selected instance, the fallback the
+	// MCP endpoint uses when a request carries no instanceId.
+	scopeMu         sync.RWMutex
+	currentInstance string
 }
 
 func New(cfg Config, host ui.Host, log *obs.Logger) *Server {
@@ -190,6 +196,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/instances/{id}/restart", s.guard(s.handleRestartInstance, true))
 	mux.HandleFunc("GET /api/instances/{id}/logs", s.guard(s.handleLogs, false))
 	mux.HandleFunc("GET /api/instances/{id}/logs/stream", s.guard(s.handleLogStream, false))
+	mux.HandleFunc("GET /api/scope/instance", s.guard(s.handleGetScopeInstance, false))
+	mux.HandleFunc("POST /api/scope/instance", s.guard(s.handleSetScopeInstance, true))
 	mux.HandleFunc("GET /api/instances/{id}/actions", s.guard(s.handleActionNames, false))
 	mux.HandleFunc("GET /api/instances/{id}/screen/qr", s.guard(s.handleScreenQR, false))
 	mux.HandleFunc("POST /api/instances/{id}/screen/click", s.guard(s.handleScreenClick, true))
@@ -369,9 +377,9 @@ func randomToken() string {
 	return hex.EncodeToString(buf)
 }
 
-// mcpHandler wires the MCP server to the first enabled instance. The adapter
-// asks the runtime for bf_list_actions on every discovery call, which is what
-// keeps the tool surface in sync with the action registry.
+// mcpHandler wires the MCP server to the instance named by the request. The
+// request body may carry an instanceId; when omitted, the panel's selected
+// instance is used. With neither, the request is refused with a clear error.
 func (s *Server) mcpHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
@@ -389,7 +397,18 @@ func (s *Server) mcpHandler() http.Handler {
 		if token == "" {
 			token = panelToken
 		}
-		instanceID := s.mcpInstance()
+
+		instanceID, scopeErr := s.mcpInstanceForRequest(r)
+		if scopeErr != nil {
+			writeErr(w, http.StatusBadRequest, scopeErr.Error(),
+				"Pass instanceId in the JSON-RPC request or select an instance in the panel.")
+			return
+		}
+		if instanceID == "" {
+			// A GET probe with no instance at all: the MCP handler answers 405.
+			instanceID = s.mcpFirstInstance()
+		}
+
 		groupID := s.mcpPermissionGroupID()
 		// The principal keeps the live instance: total concurrency is counted per
 		// QQ instance, while the endpoint policy is looked up as a shared key.
@@ -404,14 +423,99 @@ func (s *Server) mcpHandler() http.Handler {
 	})
 }
 
-// mcpInstance picks the instance tools are exposed for: the first one the host
-// reports, so a renamed instance needs no configuration here.
-func (s *Server) mcpInstance() string {
+// mcpInstanceForRequest resolves the instance an MCP request targets. The body's
+// instanceId wins; otherwise the panel's current selection; otherwise an error.
+// For a POST it also restores the body so the MCP handler can read it again.
+func (s *Server) mcpInstanceForRequest(r *http.Request) (string, error) {
+	if r.Method == http.MethodPost && r.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, mcp.MaxBody+1))
+		if err == nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var probe struct {
+				InstanceID string `json:"instanceId"`
+			}
+			if json.Unmarshal(body, &probe) == nil {
+				if id := strings.TrimSpace(probe.InstanceID); id != "" {
+					if !s.instanceExists(id) {
+						return "", fmt.Errorf("instance %q not found", id)
+					}
+					return id, nil
+				}
+			}
+		}
+	}
+	cur := s.CurrentInstance()
+	if cur != "" {
+		if s.instanceExists(cur) {
+			return cur, nil
+		}
+		return "", fmt.Errorf("selected instance %q not found", cur)
+	}
+	// A single-account deployment keeps the pre-multi-account behaviour: the
+	// only instance is the obvious target and needs no explicit scope.
+	if views := s.host.Instances(); len(views) == 1 {
+		return views[0].ID, nil
+	}
+	return "", errors.New("instance not specified")
+}
+
+// mcpFirstInstance is the fallback for a GET probe when nothing is selected.
+func (s *Server) mcpFirstInstance() string {
 	views := s.host.Instances()
 	if len(views) == 0 {
 		return ""
 	}
 	return views[0].ID
+}
+
+// SetCurrentInstance records the instance the panel currently shows. It is the
+// fallback for MCP requests that omit instanceId. An empty id clears it.
+func (s *Server) SetCurrentInstance(id string) error {
+	if id != "" && !s.instanceExists(id) {
+		return fmt.Errorf("instance %q not found", id)
+	}
+	s.scopeMu.Lock()
+	s.currentInstance = id
+	s.scopeMu.Unlock()
+	return nil
+}
+
+// CurrentInstance returns the panel's selected instance, or "".
+func (s *Server) CurrentInstance() string {
+	s.scopeMu.RLock()
+	defer s.scopeMu.RUnlock()
+	return s.currentInstance
+}
+
+func (s *Server) instanceExists(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, v := range s.host.Instances() {
+		if v.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleGetScopeInstance(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"instanceId": s.CurrentInstance()})
+}
+
+func (s *Server) handleSetScopeInstance(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		InstanceID string `json:"instanceId"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json", err.Error())
+		return
+	}
+	if err := s.SetCurrentInstance(body.InstanceID); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error(), "")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "instanceId": s.CurrentInstance()})
 }
 
 // managerExecutor adapts the host to the MCP adapter's small interface.

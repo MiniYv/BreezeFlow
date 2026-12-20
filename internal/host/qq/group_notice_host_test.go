@@ -13,11 +13,11 @@ func startFakeBridge(t *testing.T, handle func(action string, params []json.RawM
 	t.Helper()
 	g := newGoqClient()
 	f := newFakeGoq(g, t)
-	if err := f.hello(); err != nil {
+	if err := f.hello(100001); err != nil {
 		t.Fatalf("hello: %v", err)
 	}
-	waitReady(t, g)
-	svc := &Service{goq: g, uidCache: map[string]string{"10001": "u_a", "10002": "u_b"}}
+	waitReady(t, g, 100001)
+	svc := &Service{goq: g, goqUIN: 100001, uidCache: map[string]string{"10001": "u_a", "10002": "u_b"}}
 	go func() {
 		for {
 			raw, err := f.fc.ReadFrame()

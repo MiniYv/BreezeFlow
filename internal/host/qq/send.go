@@ -48,7 +48,10 @@ type Service struct {
 	// per call would defeat the point of moving off the file queue.
 	http *http.Client
 	// goq drives the goq IPC channel when enabled; nil means HTTP-only.
-	goq      *goqClient
+	goq      *goqHub
+	// goqUIN is the account this service routes goq commands and events to.
+	// It is set once the instance learns its identity; zero means "unbound".
+	goqUIN   int64
 	bridgeOK bool
 	mu       sync.Mutex
 	uidCache map[string]string
@@ -192,6 +195,12 @@ func (s *Service) SetLogger(l *obs.Logger) {
 	} else if l != nil {
 		l.Infof("goq ipc: disabled (useGoqIPC=%v supported=%v)", useGoqIPC, goqSupported)
 	}
+}
+
+// SetGoqUIN pins the account this service's goq calls and event subscriptions
+// belong to. The qq link sets it once, before the service serves any request.
+func (s *Service) SetGoqUIN(uin int64) {
+	s.goqUIN = uin
 }
 
 // SetQQAvatar changes the current account avatar using QQ's profile service.

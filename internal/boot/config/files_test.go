@@ -17,13 +17,17 @@ func TestEnsureGeneratesAllMissingFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
-	if !res.CreatedObrt || res.MigratedObrt || !res.CreatedPermissions || !res.CreatedCache {
+	if !res.CreatedObrt || res.MigratedObrt || !res.CreatedPermissions || !res.CreatedCache ||
+		!res.CreatedEventFilter || !res.CreatedInstances || !res.CreatedRegistry || res.MigratedInstances {
 		t.Fatalf("ensure result = %+v", res)
 	}
-	for _, file := range []string{paths.Obrt, paths.Permissions, paths.Cache} {
+	for _, file := range []string{paths.Obrt, paths.Permissions, paths.Cache, paths.EventFilter, paths.Registry} {
 		if _, err := os.Stat(file); err != nil {
 			t.Fatalf("missing generated file %s: %v", file, err)
 		}
+	}
+	if fi, err := os.Stat(paths.InstancesDir); err != nil || !fi.IsDir() {
+		t.Fatalf("instances dir missing: %v", err)
 	}
 	c, err := Load(paths.Obrt)
 	if err != nil {
@@ -32,8 +36,22 @@ func TestEnsureGeneratesAllMissingFiles(t *testing.T) {
 	if c.WebUI.MCPPermissionGroupID != model.MCPDefaultGroupID {
 		t.Fatalf("generated mcp group = %q", c.WebUI.MCPPermissionGroupID)
 	}
-	if !c.Instances[0].InstanceConcurrency.Enabled || c.Instances[0].InstanceConcurrency.Max != model.DefaultInstanceConcurrency {
-		t.Fatalf("generated instance concurrency = %+v", c.Instances[0].InstanceConcurrency)
+	if len(c.Instances) != 0 {
+		t.Fatalf("fresh config must carry no instances: %+v", c.Instances)
+	}
+	view, err := LoadView(paths)
+	if err != nil {
+		t.Fatalf("load view: %v", err)
+	}
+	if len(view.Instances) != 0 {
+		t.Fatalf("fresh install must boot with zero instances until discovery: %+v", view.Instances)
+	}
+	reg, err := LoadRegistry(paths.Registry)
+	if err != nil {
+		t.Fatalf("load generated registry: %v", err)
+	}
+	if reg.Version != RegistryVersion || len(reg.Accounts) != 0 {
+		t.Fatalf("generated registry = %+v", reg)
 	}
 	perms, err := LoadPermissions(paths.Permissions)
 	if err != nil {
@@ -58,7 +76,7 @@ func TestEnsureGeneratesAllMissingFiles(t *testing.T) {
 		if dirInfo.Mode().Perm() != 0o700 {
 			t.Fatalf("config dir mode = %o", dirInfo.Mode().Perm())
 		}
-		for _, file := range []string{paths.Obrt, paths.Permissions, paths.Cache} {
+		for _, file := range []string{paths.Obrt, paths.Permissions, paths.Cache, paths.Registry} {
 			info, err := os.Stat(file)
 			if err != nil {
 				t.Fatal(err)
@@ -73,7 +91,8 @@ func TestEnsureGeneratesAllMissingFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
-	if again.CreatedObrt || again.MigratedObrt || again.CreatedPermissions || again.CreatedCache {
+	if again.CreatedObrt || again.MigratedObrt || again.CreatedPermissions || again.CreatedCache ||
+		again.CreatedEventFilter || again.CreatedInstances || again.CreatedRegistry || again.MigratedInstances {
 		t.Fatalf("second ensure overwrote files: %+v", again)
 	}
 }
@@ -102,20 +121,32 @@ func TestEnsureMigratesLegacyRootConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
-	if !res.MigratedObrt || res.CreatedObrt || !res.CreatedPermissions || !res.CreatedCache {
+	if !res.MigratedObrt || res.CreatedObrt || !res.CreatedPermissions || !res.CreatedCache || !res.MigratedInstances {
 		t.Fatalf("ensure result = %+v", res)
 	}
 	if _, err := os.Stat(legacy); err != nil {
 		t.Fatalf("legacy config was removed: %v", err)
 	}
+	// The split moved the instances array out of obrt.json and backed it up.
 	raw, err := os.ReadFile(paths.Obrt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(raw) != legacyRuntimeObrt {
-		t.Fatal("migrated config content changed")
+	if strings.Contains(string(raw), `"instances"`) {
+		t.Fatalf("config/obrt.json still carries instances: %s", raw)
 	}
-	c, err := Load(paths.Obrt)
+	if _, err := os.Stat(paths.Obrt + ".bak"); err != nil {
+		t.Fatalf("migration backup missing: %v", err)
+	}
+	// The single legacy instance (id qq, no uin) became an instance file.
+	inst, err := LoadInstanceFile(paths.InstanceFile("qq"))
+	if err != nil {
+		t.Fatalf("load split instance: %v", err)
+	}
+	if inst.ID != "qq" {
+		t.Fatalf("split instance id = %q", inst.ID)
+	}
+	c, err := LoadView(paths)
 	if err != nil {
 		t.Fatalf("load migrated config: %v", err)
 	}
@@ -135,7 +166,7 @@ func TestEnsureMigratesLegacyRootConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
-	if again.MigratedObrt || again.CreatedObrt {
+	if again.MigratedObrt || again.CreatedObrt || again.MigratedInstances {
 		t.Fatalf("second ensure migrated again: %+v", again)
 	}
 	after, err := os.ReadFile(paths.Obrt)

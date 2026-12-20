@@ -7,12 +7,18 @@ package qq
 // envelope. obrtd owns the server end here and drives it through Service.Call.
 // The framing and the envelope match internal/goq/ipc.go byte-for-byte, so
 // neither side owns a private dialect.
+//
+// One pipe serves many QQ processes. Each accepted connection announces a
+// hello carrying uin/pid and is bound to an instance by uin through the binder.
+// A connection whose uin is still zero stays pending until a uin appears.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,8 +46,9 @@ const (
 	goqTEvent   = "event"
 )
 
-// errGoqUnavailable is returned when no goq pipe is connected yet. Service.Call
-// treats it as "fall back to the HTTP bridge", not as a real failure.
+// errGoqUnavailable is returned when no goq pipe is connected for the requested
+// uin. Service.Call treats it as "fall back to the HTTP bridge", not as a real
+// failure.
 var errGoqUnavailable = errors.New("qq: goq pipe not connected")
 
 // goqFrame is the wire envelope every goq message rides in.
@@ -50,6 +57,14 @@ type goqFrame struct {
 	T    string          `json:"t"`
 	ID   string          `json:"id,omitempty"`
 	Body json.RawMessage `json:"body,omitempty"`
+}
+
+// goqHello is the hello body the goq side announces on connect.
+type goqHello struct {
+	Protocol string   `json:"protocol"`
+	Features []string `json:"features"`
+	UIN      string   `json:"uin,omitempty"`
+	PID      uint32   `json:"pid,omitempty"`
 }
 
 // goqAck is the reply body to a command, matching goq's ackBody.
@@ -67,21 +82,53 @@ var useGoqIPC = true
 // call this before building a Service.
 func SetUseGoqIPC(v bool) { useGoqIPC = v }
 
-// goqClient is the obrtd half of the channel: it accepts the goq connection,
-// serves frames and matches acks to in-flight commands.
-type goqClient struct {
-	mu      sync.Mutex
-	conn    session.Conn
-	ready   bool
-	seq     int64
-	pending map[string]chan goqAck
-	done    chan struct{}
-	once    sync.Once
+// goqConn is one accepted goq connection: its serve loop, its in-flight commands
+// and its binding to an instance.
+type goqConn struct {
+	hub  *goqHub
+	conn session.Conn
 
-	// wmu serializes a blocking WriteFrame against a connection swap or close.
-	// Without it, send could grab conn, release mu, and then write to a handle
-	// that attach/drop/Close has closed in between.
-	wmu sync.Mutex
+	// mu guards ready/seq/pending/uin/boundInstance; the serve loop and Call
+	// touch all of them.
+	mu            sync.Mutex
+	ready         bool
+	seq           int64
+	pending       map[string]chan goqAck
+	uin           int64
+	pid           uint32
+	boundInstance string
+
+	// wmu serializes a blocking WriteFrame against a close. Without it, send
+	// could grab conn, release mu, and then write to a handle that Close has
+	// already closed.
+	wmu  sync.Mutex
+	done chan struct{}
+	once sync.Once
+}
+
+func newGoqConn(hub *goqHub, conn session.Conn) *goqConn {
+	return &goqConn{
+		hub:     hub,
+		conn:    conn,
+		pending: map[string]chan goqAck{},
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *goqConn) close() {
+	c.once.Do(func() { close(c.done) })
+	_ = c.conn.Close()
+}
+
+// goqHub is the server half of the channel: it accepts every goq connection,
+// binds each to an instance by uin and matches acks to in-flight commands.
+type goqHub struct {
+	mu      sync.Mutex
+	conns   map[*goqConn]struct{}
+	byUin   map[int64]*goqConn
+	pending []*goqConn
+	// binder maps a uin to an instance id; empty means unknown/not yet bound.
+	binder func(uin int64) string
 
 	// logMu guards the logger pointer and the log throttle state. The logger is
 	// attached once at startup; the throttle state is mutated per send/ack.
@@ -92,97 +139,138 @@ type goqClient struct {
 	lastAckAt     time.Time
 	lastUnavailAt time.Time
 
-	// eventMu guards onEvent; it is set once at startup before the accept loop
-	// reads any frame.
-	eventMu sync.Mutex
-	onEvent func(RawEvent)
+	// eventMu guards handlers; keyed by uin (0 is the wildcard used before the
+	// account is known).
+	eventMu  sync.Mutex
+	handlers map[int64]func(RawEvent)
 	// subMu guards subs; additional event subscribers (the send echo waiter)
 	// register here so the Service can observe events without disturbing the
-	// projection handler set through SetEventHandler.
+	// projection handler set through SetEventHandler. Keyed by uin.
 	subMu sync.Mutex
-	subs  []func(RawEvent)
+	subs  map[int64][]func(RawEvent)
+
+	done chan struct{}
+	once sync.Once
 }
 
-func newGoqClient() *goqClient {
-	return &goqClient{
-		pending: map[string]chan goqAck{},
-		done:    make(chan struct{}),
+func newGoqHub() *goqHub {
+	return &goqHub{
+		conns:    map[*goqConn]struct{}{},
+		byUin:    map[int64]*goqConn{},
+		handlers: map[int64]func(RawEvent){},
+		subs:     map[int64][]func(RawEvent){},
+		done:     make(chan struct{}),
 	}
 }
 
-// goqDefault is the single shared client: the pipe name is fixed and the runtime
-// is single-instance, so every Service shares one accept loop.
+// newGoqClient is a legacy alias kept so tests written against the single-
+// connection client keep compiling; it returns a fresh hub.
+func newGoqClient() *goqHub { return newGoqHub() }
+
+// goqDefault is the single shared hub: the pipe name is fixed, so every Service
+// shares one accept loop and one uin->instance registry.
 var (
 	goqOnce    sync.Once
-	goqDefault *goqClient
+	goqDefault *goqHub
 )
 
-// StartGoqServer starts the shared pipe accept loop once and returns the client
+// StartGoqServer starts the shared pipe accept loop once and returns the hub
 // Service.Call drives. It is safe to call repeatedly and from tests.
-func StartGoqServer() *goqClient {
+func StartGoqServer() *goqHub {
 	goqOnce.Do(func() {
-		goqDefault = newGoqClient()
+		goqDefault = newGoqHub()
 		go goqDefault.acceptLoop()
 	})
 	return goqDefault
 }
 
-// newServiceGoq returns the client for a fresh Service, or nil when goq is
+// newServiceGoq returns the hub for a fresh Service, or nil when goq is
 // switched off or unsupported on this platform (then Call stays on HTTP).
-func newServiceGoq() *goqClient {
+func newServiceGoq() *goqHub {
 	if !useGoqIPC || !goqSupported {
 		return nil
 	}
 	return StartGoqServer()
 }
 
-// SetLogger attaches the shared logger used for IPC diagnostics. It is set once
-// at startup, before any command is sent.
-func (g *goqClient) SetLogger(l *obs.Logger) {
-	g.logMu.Lock()
-	g.log = l
-	g.logMu.Unlock()
-}
-
-// SetEventHandler wires the goq event stream into the projection. It is set
-// once at startup, before the accept loop reads any frame.
-func (g *goqClient) SetEventHandler(fn func(RawEvent)) {
-	g.eventMu.Lock()
-	g.onEvent = fn
-	g.eventMu.Unlock()
-}
-
-// SubscribeEvents adds an independent listener for the goq event stream. It is
-// distinct from SetEventHandler so the send echo waiter can observe onAddSendMsg
-// without replacing the projection handler. The callback must return quickly and
-// must not block: it runs on the serve goroutine.
-func (g *goqClient) SubscribeEvents(fn func(RawEvent)) {
+// SetBinder installs the uin->instance resolver. The manager registers it once
+// at startup; the closure reads live instance state so a re-announced hello
+// always resolves against the current registry.
+func (h *goqHub) SetBinder(fn func(uin int64) string) {
 	if fn == nil {
 		return
 	}
-	g.subMu.Lock()
-	g.subs = append(g.subs, fn)
-	g.subMu.Unlock()
+	h.mu.Lock()
+	h.binder = fn
+	h.mu.Unlock()
 }
 
-// snapshotSubs returns a copy of the subscriber list so the serve loop can
-// dispatch without holding subMu during callbacks.
-func (g *goqClient) snapshotSubs() []func(RawEvent) {
-	g.subMu.Lock()
-	defer g.subMu.Unlock()
-	if len(g.subs) == 0 {
-		return nil
+// SetLogger attaches the shared logger used for IPC diagnostics. It is set once
+// at startup, before any command is sent.
+func (h *goqHub) SetLogger(l *obs.Logger) {
+	h.logMu.Lock()
+	h.log = l
+	h.logMu.Unlock()
+}
+
+// SetEventHandler wires the goq event stream of one instance into the
+// projection. uin<=0 registers the wildcard used before the account is known.
+func (h *goqHub) SetEventHandler(uin int64, fn func(RawEvent)) {
+	h.eventMu.Lock()
+	if fn == nil {
+		delete(h.handlers, uin)
+	} else {
+		h.handlers[uin] = fn
 	}
-	out := make([]func(RawEvent), len(g.subs))
-	copy(out, g.subs)
-	return out
+	h.eventMu.Unlock()
+}
+
+// SubscribeEvents adds an independent listener for one instance's event stream.
+// It is distinct from SetEventHandler so the send echo waiter can observe
+// onAddSendMsg without replacing the projection handler. The callback must
+// return quickly and must not block: it runs on the serve goroutine.
+func (h *goqHub) SubscribeEvents(uin int64, fn func(RawEvent)) {
+	if fn == nil {
+		return
+	}
+	h.subMu.Lock()
+	h.subs[uin] = append(h.subs[uin], fn)
+	h.subMu.Unlock()
+}
+
+// dispatchEvent routes one event from a connection to that connection's uin
+// handler, falling back to the wildcard (uin 0) when the exact one is absent.
+func (h *goqHub) dispatchEvent(c *goqConn, ev RawEvent) {
+	c.mu.Lock()
+	uin := c.uin
+	c.mu.Unlock()
+
+	h.eventMu.Lock()
+	fn := h.handlers[uin]
+	if fn == nil && uin != 0 {
+		fn = h.handlers[0]
+	}
+	h.eventMu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
+
+	h.subMu.Lock()
+	subs := append([]func(RawEvent){}, h.subs[uin]...)
+	if uin != 0 {
+		subs = append(subs, h.subs[0]...)
+	}
+	h.subMu.Unlock()
+	for _, sub := range subs {
+		sub(ev)
+	}
 }
 
 // infof logs at Info unless no logger is attached.
-func (g *goqClient) infof(format string, args ...any) {
-	g.logMu.Lock()
-	l := g.log
-	g.logMu.Unlock()
+func (h *goqHub) infof(format string, args ...any) {
+	h.logMu.Lock()
+	l := h.log
+	h.logMu.Unlock()
 	if l != nil {
 		l.Infof(format, args...)
 	}
@@ -190,10 +278,10 @@ func (g *goqClient) infof(format string, args ...any) {
 
 // debugf logs at Debug; high-frequency per-event lines use this so Info stays
 // readable instead of flooding with every recv/unread push.
-func (g *goqClient) debugf(format string, args ...any) {
-	g.logMu.Lock()
-	l := g.log
-	g.logMu.Unlock()
+func (h *goqHub) debugf(format string, args ...any) {
+	h.logMu.Lock()
+	l := h.log
+	h.logMu.Unlock()
 	if l != nil {
 		l.Debugf(format, args...)
 	}
@@ -201,23 +289,23 @@ func (g *goqClient) debugf(format string, args ...any) {
 
 // hasLogger reports whether a logger is attached, which distinguishes the
 // production path (Service.SetLogger) from bare framing unit tests.
-func (g *goqClient) hasLogger() bool {
-	g.logMu.Lock()
-	defer g.logMu.Unlock()
-	return g.log != nil
+func (h *goqHub) hasLogger() bool {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	return h.log != nil
 }
 
 // logCmd reports one outgoing command, throttled so a per-tick status probe does
 // not flood the log: a new action or a 30s quiet period forces a line.
-func (g *goqClient) logCmd(action string) {
-	g.logMu.Lock()
-	l := g.log
-	emit := action != g.lastAction || time.Since(g.lastLogAt) >= 30*time.Second
+func (h *goqHub) logCmd(action string) {
+	h.logMu.Lock()
+	l := h.log
+	emit := action != h.lastAction || time.Since(h.lastLogAt) >= 30*time.Second
 	if emit {
-		g.lastAction = action
-		g.lastLogAt = time.Now()
+		h.lastAction = action
+		h.lastLogAt = time.Now()
 	}
-	g.logMu.Unlock()
+	h.logMu.Unlock()
 	if l != nil && emit {
 		l.Debugf("goq ipc: send command action=%s", action)
 	}
@@ -225,77 +313,157 @@ func (g *goqClient) logCmd(action string) {
 
 // logAck reports one received ack, throttled at the same 30s beat as logCmd so
 // a command and its ack pair up without flooding the log.
-func (g *goqClient) logAck(id string, ok bool) {
-	g.logMu.Lock()
-	l := g.log
-	emit := time.Since(g.lastAckAt) >= 30*time.Second
+func (h *goqHub) logAck(id string, ok bool) {
+	h.logMu.Lock()
+	l := h.log
+	emit := time.Since(h.lastAckAt) >= 30*time.Second
 	if emit {
-		g.lastAckAt = time.Now()
+		h.lastAckAt = time.Now()
 	}
-	g.logMu.Unlock()
+	h.logMu.Unlock()
 	if l != nil && emit {
 		l.Debugf("goq ipc: ack id=%s ok=%v", id, ok)
 	}
 }
 
 // logUnavail reports a command that could not be sent because goq is not
-// connected or not ready, throttled so a per-tick probe does not flood the log.
-func (g *goqClient) logUnavail() {
-	g.logMu.Lock()
-	l := g.log
-	emit := time.Since(g.lastUnavailAt) >= 30*time.Second
+// connected or not bound for the requested uin, throttled so a per-tick probe
+// does not flood the log.
+func (h *goqHub) logUnavail() {
+	h.logMu.Lock()
+	l := h.log
+	emit := time.Since(h.lastUnavailAt) >= 30*time.Second
 	if emit {
-		g.lastUnavailAt = time.Now()
+		h.lastUnavailAt = time.Now()
 	}
-	g.logMu.Unlock()
+	h.logMu.Unlock()
 	if l != nil && emit {
 		l.Infof("goq ipc: send unavailable (goq not connected or not ready)")
 	}
 }
 
-// acceptLoop creates pipe instances and hands each accepted connection to serve.
-func (g *goqClient) acceptLoop() {
+// acceptLoop creates pipe instances and hands each accepted connection to its
+// own serve goroutine. Every connection is kept: the pipe is shared by all QQ
+// processes on the machine.
+func (h *goqHub) acceptLoop() {
 	for {
 		conn, err := acceptGoqPipe()
 		if err != nil {
 			select {
-			case <-g.done:
+			case <-h.done:
 				return
 			case <-time.After(500 * time.Millisecond):
 			}
 			continue
 		}
-		g.infof("goq ipc: accepted connection")
-		g.attach(conn)
+		h.infof("goq ipc: accepted connection")
+		h.attach(conn)
 	}
 }
 
-// attach swaps in a freshly accepted connection, retiring the previous one.
-//
-// The whole swap runs under wmu so no send is mid-write on the handle being
-// closed. The retired connection's in-flight commands are failed: their acks
-// can never arrive once the handle is closed. Single-connection semantics: the
-// newest connection wins.
-func (g *goqClient) attach(conn session.Conn) {
-	g.wmu.Lock()
-	g.mu.Lock()
-	old := g.conn
-	g.conn = conn
-	g.ready = false
-	g.failPendingLocked()
-	g.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
+// attach registers a freshly accepted connection and starts serving it.
+func (h *goqHub) attach(conn session.Conn) {
+	c := newGoqConn(h, conn)
+	h.mu.Lock()
+	h.conns[c] = struct{}{}
+	h.mu.Unlock()
+	go h.serve(c)
+}
+
+// bind maps one connection to a uin. A same-uin duplicate takes over: the old
+// connection is closed and its pending commands fail, because a second hello
+// for the same uin is a reconnect of the same client, not a second account.
+// A different uin never overwrites another connection's binding.
+func (h *goqHub) bind(c *goqConn, uin int64) {
+	if uin <= 0 {
+		return
 	}
-	g.wmu.Unlock()
-	go g.serve(conn)
+	// Read the previous uin first: a re-announced hello with a different uin
+	// must clear the old entry so BoundInstance(previous) returns "".
+	c.mu.Lock()
+	previousUin := c.uin
+	c.mu.Unlock()
+
+	var instance string
+	var old *goqConn
+	h.mu.Lock()
+	if h.binder != nil {
+		instance = h.binder(uin)
+	}
+	// Remove from the pending list if present.
+	for i, p := range h.pending {
+		if p == c {
+			h.pending = append(h.pending[:i], h.pending[i+1:]...)
+			break
+		}
+	}
+	if previousUin != 0 && previousUin != uin && h.byUin[previousUin] == c {
+		delete(h.byUin, previousUin)
+	}
+	old = h.byUin[uin]
+	if old == c {
+		old = nil
+	}
+	h.byUin[uin] = c
+	h.mu.Unlock()
+
+	// Take over the stale connection for this uin outside the lock: closing it
+	// unblocks its serve loop, which then drops itself.
+	if old != nil {
+		old.close()
+		old.failPending(errGoqUnavailable)
+	}
+
+	c.mu.Lock()
+	c.uin = uin
+	c.boundInstance = instance
+	c.ready = true
+	pid := c.pid
+	c.mu.Unlock()
+	h.infof("goq ipc: bound uin=%d instance=%q pid=%d", uin, instance, pid)
+}
+
+// BindByPID binds a pending (uin==0) connection identified by pid to uin. It is
+// used by the account-discovery layer once login.enc reveals the account. It
+// returns the instance id the connection was bound to, or an error when no such
+// pending connection exists.
+func (h *goqHub) BindByPID(pid uint32, uin int64) (string, error) {
+	if uin <= 0 {
+		return "", fmt.Errorf("qq: cannot bind pid %d to uin %d", pid, uin)
+	}
+	h.mu.Lock()
+	var target *goqConn
+	for _, p := range h.pending {
+		if p.pid == pid {
+			target = p
+			break
+		}
+	}
+	h.mu.Unlock()
+	if target == nil {
+		return "", fmt.Errorf("qq: no pending goq connection for pid %d", pid)
+	}
+	h.bind(target, uin)
+	return target.boundInstance, nil
+}
+
+// BoundInstance reports the instance id a uin is bound to, or "" when unknown.
+func (h *goqHub) BoundInstance(uin int64) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if c := h.byUin[uin]; c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.boundInstance
+	}
+	return ""
 }
 
 // serve reads frames on one connection until it closes.
-func (g *goqClient) serve(conn session.Conn) {
-	defer g.drop(conn)
+func (h *goqHub) serve(c *goqConn) {
+	defer h.drop(c)
 	for {
-		raw, err := conn.ReadFrame()
+		raw, err := c.conn.ReadFrame()
 		if err != nil {
 			return
 		}
@@ -305,46 +473,71 @@ func (g *goqClient) serve(conn session.Conn) {
 		}
 		switch f.T {
 		case goqTHello:
-			g.mu.Lock()
-			// Only the current connection's hello flips ready: a stale serve
-			// goroutine (from a retired connection) must not mark the live one.
-			current := g.conn == conn
-			if current {
-				g.ready = true
+			var hello goqHello
+			if json.Unmarshal(f.Body, &hello) != nil {
+				continue
 			}
-			g.mu.Unlock()
-			if current {
-				g.infof("goq ipc: hello received, ready")
-				// Liveness probe: round-trip the fast in-process status atom
-				// instead of getSelfUin, which walks readProfileSelf and blocks
-				// ~2.4s. A slow probe keeps the channel wedged while goq is still
-				// executing the previous probe, which is what drives the
-				// reconnect/EOF loop. status answers immediately.
-				if g.hasLogger() {
-					go func() {
-						data, err := g.Call(context.Background(), "status", nil)
-						if err != nil {
-							g.infof("goq ipc: probe status err=%v", err)
-							return
-						}
-						g.infof("goq ipc: probe status data=%s", string(data))
-						// NOTE: do NOT probe getSelfUin here. It reads
-						// readAuthData, which returns an empty nick/avatar on
-						// this build, so getSelfUin falls through to the slow
-						// readProfileSelf walk (getUserDetailInfoByUin await
-						// ~100s). That exceeds goqCallTimeout (90s), the ack
-						// write then hits "file already closed", obrtd retires
-						// the connection, and goq re-dials — the reconnect/EOF
-						// loop seen in the field. The status probe alone is the
-						// fast liveness check; self-identity is available on
-						// demand via get_friend_list/getSelfUin actions.
-					}()
+			uin := int64(0)
+			if hello.UIN != "" {
+				uin, _ = strconv.ParseInt(strings.TrimSpace(hello.UIN), 10, 64)
+			}
+			c.mu.Lock()
+			c.pid = hello.PID
+			oldUin := c.uin
+			c.mu.Unlock()
+			if uin <= 0 {
+				// Unlogged-in: keep the connection pending until a uin appears.
+				h.mu.Lock()
+				already := false
+				for _, p := range h.pending {
+					if p == c {
+						already = true
+						break
+					}
 				}
+				if !already {
+					h.pending = append(h.pending, c)
+				}
+				h.mu.Unlock()
+				h.infof("goq ipc: hello uin=0 pid=%d, pending", hello.PID)
+				continue
+			}
+			// A re-announced hello with a different uin rebinds; a same-uin
+			// hello just re-arms the ready flag.
+			h.bind(c, uin)
+			if oldUin != 0 && oldUin != uin {
+				h.infof("goq ipc: rebind uin=%d -> %d pid=%d", oldUin, uin, hello.PID)
+			}
+			h.infof("goq ipc: hello received, ready uin=%d pid=%d", uin, hello.PID)
+			// Liveness probe: round-trip the fast in-process status atom
+			// instead of getSelfUin, which walks readProfileSelf and blocks
+			// ~2.4s. A slow probe keeps the channel wedged while goq is still
+			// executing the previous probe, which is what drives the
+			// reconnect/EOF loop. status answers immediately.
+			if h.hasLogger() {
+				go func() {
+					data, err := h.Call(context.Background(), uin, "status", nil)
+					if err != nil {
+						h.infof("goq ipc: probe status err=%v", err)
+						return
+					}
+					h.infof("goq ipc: probe status data=%s", string(data))
+					// NOTE: do NOT probe getSelfUin here. It reads
+					// readAuthData, which returns an empty nick/avatar on
+					// this build, so getSelfUin falls through to the slow
+					// readProfileSelf walk (getUserDetailInfoByUin await
+					// ~100s). That exceeds goqCallTimeout (90s), the ack
+					// write then hits "file already closed", obrtd retires
+					// the connection, and goq re-dials — the reconnect/EOF
+					// loop seen in the field. The status probe alone is the
+					// fast liveness check; self-identity is available on
+					// demand via get_friend_list/getSelfUin actions.
+				}()
 			}
 		case goqTAck:
 			var ack goqAck
 			if json.Unmarshal(f.Body, &ack) == nil {
-				g.deliver(f.ID, ack)
+				h.deliver(c, f.ID, ack)
 			}
 		case goqTEvent:
 			var body struct {
@@ -352,77 +545,81 @@ func (g *goqClient) serve(conn session.Conn) {
 				Payload json.RawMessage `json:"payload"`
 			}
 			if json.Unmarshal(f.Body, &body) == nil {
-				g.debugf("goq ipc: event %s", body.Name)
-				g.eventMu.Lock()
-				fn := g.onEvent
-				g.eventMu.Unlock()
-				if fn != nil {
-					fn(RawEvent{Name: body.Name, Payload: body.Payload})
-				}
-				for _, sub := range g.snapshotSubs() {
-					sub(RawEvent{Name: body.Name, Payload: body.Payload})
-				}
+				h.debugf("goq ipc: event %s", body.Name)
+				h.dispatchEvent(c, RawEvent{Name: body.Name, Payload: body.Payload})
 			}
 		}
 	}
 }
 
-// drop releases one dead connection. It only clears and fails pending commands
-// when the dropped connection is still the current one; a stale drop from a
-// retired connection must not disturb the live one.
-func (g *goqClient) drop(conn session.Conn) {
-	g.wmu.Lock()
-	defer g.wmu.Unlock()
-	g.infof("goq ipc: connection dropped")
-	g.mu.Lock()
-	if g.conn == conn {
-		g.conn = nil
-		g.ready = false
-		g.failPendingLocked()
+// drop releases one dead connection, clearing its binding and failing its
+// in-flight commands.
+func (h *goqHub) drop(c *goqConn) {
+	h.infof("goq ipc: connection dropped")
+	h.mu.Lock()
+	delete(h.conns, c)
+	c.mu.Lock()
+	uin := c.uin
+	c.mu.Unlock()
+	if uin != 0 && h.byUin[uin] == c {
+		delete(h.byUin, uin)
 	}
-	g.mu.Unlock()
-	_ = conn.Close()
+	for i, p := range h.pending {
+		if p == c {
+			h.pending = append(h.pending[:i], h.pending[i+1:]...)
+			break
+		}
+	}
+	h.mu.Unlock()
+	c.failPending(errGoqUnavailable)
+	c.close()
 }
 
-// failPendingLocked fails every in-flight command. The caller holds g.mu.
-func (g *goqClient) failPendingLocked() {
-	for id, ch := range g.pending {
-		delete(g.pending, id)
+// failPending fails every in-flight command on one connection.
+func (c *goqConn) failPending(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, ch := range c.pending {
+		delete(c.pending, id)
 		select {
-		case ch <- goqAck{OK: false, Err: errGoqUnavailable.Error()}:
+		case ch <- goqAck{OK: false, Err: err.Error()}:
 		default:
 		}
 	}
 }
 
 // deliver routes one ack to the command waiting on its id.
-func (g *goqClient) deliver(id string, ack goqAck) {
-	g.logAck(id, ack.OK)
-	g.mu.Lock()
-	ch := g.pending[id]
-	delete(g.pending, id)
-	g.mu.Unlock()
+func (h *goqHub) deliver(c *goqConn, id string, ack goqAck) {
+	h.logAck(id, ack.OK)
+	c.mu.Lock()
+	ch := c.pending[id]
+	delete(c.pending, id)
+	c.mu.Unlock()
 	if ch != nil {
 		ch <- ack
 	}
 }
 
-// send registers a command and writes its frame. It returns the ack channel and
-// the id, or errGoqUnavailable when the pipe is not ready.
-//
-// The whole grab-and-write runs under wmu: a connection swap (attach) or close
-// (drop/Close) cannot run in the middle, so the frame is never written to a
-// handle that has been closed.
-func (g *goqClient) send(action string, params any) (string, chan goqAck, error) {
-	g.wmu.Lock()
-	defer g.wmu.Unlock()
+// connForUin returns the connection bound to uin, or nil.
+func (h *goqHub) connForUin(uin int64) *goqConn {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.byUin[uin]
+}
 
-	g.mu.Lock()
-	conn := g.conn
-	ready := g.ready
-	g.mu.Unlock()
-	if conn == nil || !ready {
-		g.logUnavail()
+// send registers a command on one connection and writes its frame. It returns
+// the ack channel and the id, or errGoqUnavailable when the pipe is not ready.
+//
+// The whole grab-and-write runs under the connection's wmu: a close cannot run
+// in the middle, so the frame is never written to a handle that has been closed.
+func (c *goqConn) send(action string, params any) (string, chan goqAck, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+
+	c.mu.Lock()
+	ready := c.ready
+	c.mu.Unlock()
+	if !ready {
 		return "", nil, errGoqUnavailable
 	}
 
@@ -431,38 +628,44 @@ func (g *goqClient) send(action string, params any) (string, chan goqAck, error)
 		return "", nil, err
 	}
 
-	g.mu.Lock()
-	g.seq++
-	id := fmt.Sprintf("%d", g.seq)
+	c.mu.Lock()
+	c.seq++
+	id := fmt.Sprintf("%d", c.seq)
 	ch := make(chan goqAck, 1)
-	g.pending[id] = ch
-	g.mu.Unlock()
+	c.pending[id] = ch
+	c.mu.Unlock()
 
 	frame, err := json.Marshal(goqFrame{V: 1, T: goqTCommand, ID: id, Body: body})
 	if err != nil {
-		g.mu.Lock()
-		delete(g.pending, id)
-		g.mu.Unlock()
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return "", nil, err
 	}
-	if err := conn.WriteFrame(frame); err != nil {
-		g.mu.Lock()
-		delete(g.pending, id)
-		g.mu.Unlock()
-		g.infof("goq ipc: write command action=%s failed: %v", action, err)
+	if err := c.conn.WriteFrame(frame); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return "", nil, err
 	}
-	g.logCmd(action)
 	return id, ch, nil
 }
 
-// Call sends one command over goq IPC and waits for its ack. The returned data
-// is the raw JSON of the result; the caller decodes it into its target shape.
-func (g *goqClient) Call(ctx context.Context, action string, params any) (json.RawMessage, error) {
-	id, ch, err := g.send(action, params)
+// Call sends one command over goq IPC to the connection bound to uin and waits
+// for its ack. The returned data is the raw JSON of the result; the caller
+// decodes it into its target shape.
+func (h *goqHub) Call(ctx context.Context, uin int64, action string, params any) (json.RawMessage, error) {
+	c := h.connForUin(uin)
+	if c == nil {
+		h.logUnavail()
+		return nil, errGoqUnavailable
+	}
+	id, ch, err := c.send(action, params)
 	if err != nil {
+		h.logUnavail()
 		return nil, err
 	}
+	h.logCmd(action)
 	select {
 	case ack := <-ch:
 		if !ack.OK {
@@ -470,40 +673,43 @@ func (g *goqClient) Call(ctx context.Context, action string, params any) (json.R
 		}
 		return ack.Data, nil
 	case <-ctx.Done():
-		g.unregister(id)
+		c.unregister(id)
 		return nil, ctx.Err()
 	case <-time.After(goqCallTimeout):
-		g.unregister(id)
+		c.unregister(id)
 		return nil, fmt.Errorf("%s: goq ack timeout", action)
 	}
 }
 
-func (g *goqClient) unregister(id string) {
-	g.mu.Lock()
-	delete(g.pending, id)
-	g.mu.Unlock()
+func (c *goqConn) unregister(id string) {
+	c.mu.Lock()
+	delete(c.pending, id)
+	c.mu.Unlock()
 }
 
-// Ready reports whether goq has connected and announced hello.
-func (g *goqClient) Ready() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.ready
+// Ready reports whether a connection is bound and announced hello for uin.
+func (h *goqHub) Ready(uin int64) bool {
+	c := h.connForUin(uin)
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ready
 }
 
-// Close stops the accept loop and closes the live connection.
-func (g *goqClient) Close() error {
-	g.once.Do(func() { close(g.done) })
-	g.wmu.Lock()
-	defer g.wmu.Unlock()
-	g.mu.Lock()
-	conn := g.conn
-	g.conn = nil
-	g.ready = false
-	g.failPendingLocked()
-	g.mu.Unlock()
-	if conn != nil {
-		return conn.Close()
+// Close stops the accept loop and closes every live connection.
+func (h *goqHub) Close() error {
+	h.once.Do(func() { close(h.done) })
+	h.mu.Lock()
+	conns := make([]*goqConn, 0, len(h.conns))
+	for c := range h.conns {
+		conns = append(conns, c)
+	}
+	h.mu.Unlock()
+	for _, c := range conns {
+		c.failPending(errGoqUnavailable)
+		c.close()
 	}
 	return nil
 }

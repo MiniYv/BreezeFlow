@@ -25,6 +25,46 @@ type proxySidecarReleaser interface {
 	ProxySidecarReady()
 }
 
+// installGoqBinderFor installs the goq binder only when at least one qq-kind
+// instance exists, so fake/tcp test instances never start the named-pipe accept
+// loop.
+func (m *Manager) installGoqBinderFor(cfgs []Config) {
+	for _, cfg := range cfgs {
+		if cfg.Source.Kind == "qq" {
+			m.installGoqBinder()
+			return
+		}
+	}
+}
+
+// installGoqBinder registers the uin->instance resolver with the shared goq hub.
+// The closure reads live instance state, so a re-announced hello always resolves
+// against the current registry even after an identity is learned at runtime.
+func (m *Manager) installGoqBinder() {
+	qq.StartGoqServer().SetBinder(func(uin int64) string {
+		if uin <= 0 {
+			return ""
+		}
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		for _, id := range m.order {
+			inst := m.insts[id]
+			if inst == nil {
+				continue
+			}
+			if inst.cfg.UIN == uin {
+				return id
+			}
+			if inst.eng != nil {
+				if cu, _ := inst.eng.Identity(); cu == uin {
+					return id
+				}
+			}
+		}
+		return ""
+	})
+}
+
 func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
 	max := wire.ClampMaxFrameBytes(cfg.MaxFrameBytes)
 	switch cfg.Kind {
@@ -62,26 +102,31 @@ func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
 	}
 }
 
-func reservePort(want int, used map[int]bool) int {
-	if want <= 0 {
-		want = 3000
+// allocPortPair assigns the HTTP and WS ports for one instance.
+//
+// wantHTTP/wantWS are the explicitly configured ports; 0 means auto-assign. The
+// auto rule follows the plan: account index n gets http=3000+2n, ws=3001+2n.
+// A port already claimed by another instance is a hard error — it is never
+// silently shifted, so an operator mistake stays visible.
+func allocPortPair(index int, used map[int]string, wantHTTP, wantWS int) (int, int, error) {
+	httpPort := wantHTTP
+	wsPort := wantWS
+	if httpPort <= 0 {
+		httpPort = 3000 + 2*index
 	}
-	if !used[want] {
-		used[want] = true
-		return want
+	if wsPort <= 0 {
+		wsPort = 3001 + 2*index
 	}
-	for i := 1; i <= 20; i++ {
-		cand := want + i*10
-		if cand > 65535 {
-			break
-		}
-		if !used[cand] {
-			used[cand] = true
-			return cand
-		}
+	if owner, ok := used[httpPort]; ok {
+		return 0, 0, fmt.Errorf("http port %d already used by instance %s", httpPort, owner)
 	}
-	used[want] = true
-	return want
+	if owner, ok := used[wsPort]; ok {
+		return 0, 0, fmt.Errorf("ws port %d already used by instance %s", wsPort, owner)
+	}
+	if httpPort == wsPort {
+		return 0, 0, fmt.Errorf("http and ws ports collide at %d", httpPort)
+	}
+	return httpPort, wsPort, nil
 }
 
 // Cache caps for the per-message and per-conversation state below. Each entry
@@ -427,6 +472,7 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 	// client, so a second connection would be refused outright.
 	l.svc = qq.NewService(qq.NewRPCFromRoundTripper(r, 0))
 	l.svc.SetLogger(l.log)
+	l.svc.SetGoqUIN(l.cfgUIN)
 	l.mu.Unlock()
 
 	// Give the reader a uid-to-number lookup so a private event carries a real
@@ -480,8 +526,8 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 	l.evCh = make(chan qq.RawEvent, 512)
 	ch := l.evCh
 	l.mu.Unlock()
-	// goq events land on the projection channel.
-	qq.StartGoqServer().SetEventHandler(func(ev qq.RawEvent) {
+	// goq events land on the projection channel, routed by uin to this link.
+	qq.StartGoqServer().SetEventHandler(l.cfgUIN, func(ev qq.RawEvent) {
 		select {
 		case ch <- ev:
 		default:

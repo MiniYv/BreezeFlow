@@ -119,11 +119,11 @@ func TestNewestCompletedIDExcludesOlderDuplicate(t *testing.T) {
 func TestSendTextConfirmedFastPathIgnoresSlowBaseline(t *testing.T) {
 	g := newGoqClient()
 	f := newFakeGoq(g, t)
-	if err := f.hello(); err != nil {
+	if err := f.hello(100001); err != nil {
 		t.Fatalf("hello: %v", err)
 	}
-	waitReady(t, g)
-	s := &Service{goq: g}
+	waitReady(t, g, 100001)
+	s := &Service{goq: g, goqUIN: 100001}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -177,11 +177,11 @@ func TestSendTextConfirmedFastPathIgnoresSlowBaseline(t *testing.T) {
 func TestConfirmSendByPollAcceptsLateEcho(t *testing.T) {
 	g := newGoqClient()
 	f := newFakeGoq(g, t)
-	if err := f.hello(); err != nil {
+	if err := f.hello(100001); err != nil {
 		t.Fatalf("hello: %v", err)
 	}
-	waitReady(t, g)
-	s := &Service{goq: g}
+	waitReady(t, g, 100001)
+	s := &Service{goq: g, goqUIN: 100001}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

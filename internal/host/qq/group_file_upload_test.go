@@ -23,8 +23,8 @@ func newUploadTestService(t *testing.T, respond func(action string, args []json.
 	g := newGoqClient()
 	t.Cleanup(func() { _ = g.Close() })
 	f := newFakeGoq(g, t)
-	require.NoError(t, f.hello())
-	waitReady(t, g)
+	require.NoError(t, f.hello(100001))
+	waitReady(t, g, 100001)
 	calls := make(chan uploadGoqCall, 16)
 	go func() {
 		for {
@@ -63,6 +63,7 @@ func newUploadTestService(t *testing.T, respond func(action string, args []json.
 	svc := &Service{
 		http:     &http.Client{Timeout: 30 * time.Second},
 		goq:      g,
+		goqUIN:   100001,
 		uidCache: map[string]string{"10001": "u_10001", "10002": "u_10002"},
 		uidMiss:  map[string]int64{},
 	}

@@ -9,10 +9,19 @@ import (
 	"time"
 )
 
+// Logger renders leveled entries to a shared console and ring, with an optional
+// per-logger file sink and console prefix. Scope/With return copies that still
+// share the same core (ring, out, subscribers); WithFileSink and the prefix
+// fields make one logger diverge only in where its lines are written.
 type Logger struct {
 	core   *core
 	scope  string
 	fields map[string]string
+	// file overrides the shared core file for this logger; nil means core.file.
+	file *fileSink
+	// prefix is prepended to every console line from this logger (e.g. "[id]").
+	// Global loggers leave it empty.
+	prefix string
 }
 
 type core struct {
@@ -41,16 +50,44 @@ func NewWithFile(level Level, ringSize int, out io.Writer, path string) *Logger 
 	return l
 }
 
-// CloseFile stops the file sink; the ring and console are unaffected.
+// WithFileSink returns a logger that writes to its own daily file instead of the
+// shared one, and prefixes every console line with prefix. It shares the ring,
+// console writer and subscribers of the original logger, so the WebUI still sees
+// one aggregate stream while the file stays per-instance.
+func (l *Logger) WithFileSink(path, prefix string) *Logger {
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	cp.prefix = prefix
+	if path != "" {
+		if fs, err := openFileSink(path); err == nil {
+			cp.file = fs
+		} else if l.core != nil {
+			_, _ = io.WriteString(l.core.out, "log file unavailable: "+err.Error()+"\n")
+		}
+	}
+	return &cp
+}
+
+// CloseFile stops the file sink (the per-logger one if set, else the shared
+// one); the ring and console are unaffected.
 func (l *Logger) CloseFile() {
 	if l == nil || l.core == nil {
+		return
+	}
+	if l.file != nil {
+		l.file.close()
+		l.file = nil
 		return
 	}
 	l.core.mu.Lock()
 	fs := l.core.file
 	l.core.file = nil
 	l.core.mu.Unlock()
-	fs.close()
+	if fs != nil {
+		fs.close()
+	}
 }
 
 func New(level Level, ringSize int, out io.Writer) *Logger {
@@ -121,7 +158,7 @@ func (l *Logger) Raw(line string) {
 	}
 	e := Entry{Time: time.Now().UnixMilli(), Level: Info, Scope: "feed", Fields: l.fields, Msg: line,
 		Line: StripANSI(line)}
-	// writePlain takes the read lock internally, so the write lock must not be
+	// The ring add takes the write lock internally, so the write lock must not be
 	// held here: add to the ring first, unlock, then write.
 	l.core.mu.Lock()
 	saved := l.core.ring.add(e)
@@ -130,8 +167,8 @@ func (l *Logger) Raw(line string) {
 	if PlainConsole() {
 		consoleEntry.Msg = StripConsoleMarks(StripANSI(consoleEntry.Msg))
 	}
-	l.core.writePlain(consoleEntry)
-	l.core.writeFile(saved)
+	l.writePlain(consoleEntry)
+	l.writeFile(saved)
 	l.core.fanout(saved, Info)
 }
 
@@ -150,19 +187,32 @@ func (l *Logger) logf(level Level, format string, args ...any) {
 			e.Fields[k] = v
 		}
 	}
-	l.core.emit(e, l.Level())
+	l.emit(e, l.Level())
 }
 
-func (c *core) emit(e Entry, threshold Level) {
+func (l *Logger) emit(e Entry, threshold Level) {
+	c := l.core
 	c.cnt.inc(e.Level)
 	// The plain line is what the WebUI shows; console colouring is separate.
 	if e.Line == "" {
 		e.Line = systemText(e)
 	}
 	saved := c.ring.add(e)
-	c.writeConsole(saved)
-	c.writeFile(saved)
+	l.writeConsole(saved)
+	l.writeFile(saved)
 	c.fanout(saved, threshold)
+}
+
+// fileSink returns the sink this logger's lines land in: its own if set, else
+// the shared core file.
+func (l *Logger) fileSink() *fileSink {
+	if l.file != nil {
+		return l.file
+	}
+	l.core.mu.RLock()
+	fs := l.core.file
+	l.core.mu.RUnlock()
+	return fs
 }
 
 // writeFile appends one entry to the daily file.
@@ -171,10 +221,8 @@ func (c *core) emit(e Entry, threshold Level) {
 // colours, the file stays greppable), and every line carries the full date in
 // front of the time, so a file spanning midnight is still unambiguous -- the
 // in-memory rendering only has hh:mm:ss.
-func (c *core) writeFile(e Entry) {
-	c.mu.RLock()
-	fs := c.file
-	c.mu.RUnlock()
+func (l *Logger) writeFile(e Entry) {
+	fs := l.fileSink()
 	if fs == nil {
 		return
 	}
@@ -187,31 +235,37 @@ func (c *core) writeFile(e Entry) {
 	fs.write(day + " " + line + "\n")
 }
 
-// writePlain writes a pre-formatted feed line with no extra prefix: the line
-// already carries its own timestamp and level tag.
-func (c *core) writePlain(e Entry) {
-	c.mu.RLock()
-	out := c.out
-	c.mu.RUnlock()
+// writePlain writes a pre-formatted feed line with no extra prefix beyond the
+// logger's own console prefix: the line already carries its timestamp/level.
+func (l *Logger) writePlain(e Entry) {
+	out := l.consoleOut()
+	if l.prefix != "" {
+		_, _ = io.WriteString(out, l.prefix)
+		_, _ = io.WriteString(out, " ")
+	}
 	_, _ = io.WriteString(out, e.Msg)
 	_, _ = io.WriteString(out, "\n")
 }
 
-// writeConsole routes system lines through the shared feed renderer.
-func (c *core) writeConsole(e Entry) {
+// writeConsole routes system lines through the shared feed renderer, prepending
+// the per-instance prefix so the single stdout still names whose line it is.
+func (l *Logger) writeConsole(e Entry) {
 	line := formatSystem(e)
+	if l.prefix != "" {
+		line = l.prefix + " " + line
+	}
 	if PlainConsole() {
 		line = StripConsoleMarks(StripANSI(line))
 	}
-	_, _ = io.WriteString(c.consoleOut(), line)
-	_, _ = io.WriteString(c.consoleOut(), "\n")
+	_, _ = io.WriteString(l.consoleOut(), line)
+	_, _ = io.WriteString(l.consoleOut(), "\n")
 }
 
 // consoleOut returns the writer under lock.
-func (c *core) consoleOut() io.Writer {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.out
+func (l *Logger) consoleOut() io.Writer {
+	l.core.mu.RLock()
+	defer l.core.mu.RUnlock()
+	return l.core.out
 }
 
 func (c *core) fanout(e Entry, threshold Level) {

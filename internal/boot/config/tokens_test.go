@@ -41,52 +41,18 @@ func TestNewTokenShapeAndUniqueness(t *testing.T) {
 
 func TestDefaultTokensStayEmpty(t *testing.T) {
 	c := Default()
-	inst := c.Instances[0]
+	inst := defaultInstance()
+	normalizeInstance(&inst, 0)
 	if c.WebUI.MCPToken != "" || inst.OneBot.HTTP.AccessToken != "" || inst.OneBot.WS.AccessToken != "" {
 		t.Fatalf("default tokens must stay empty until the operator generates one: mcp=%q http=%q ws=%q",
 			c.WebUI.MCPToken, inst.OneBot.HTTP.AccessToken, inst.OneBot.WS.AccessToken)
 	}
 }
 
-const tokenlessConfigJSON = `{
-  "webui": {"enabled": true, "host": "127.0.0.1", "port": 9420, "mcpToken": ""},
-  "instances": [{
-    "id": "qq",
-    "onebot": {
-      "http": {"enabled": true, "host": "127.0.0.1", "port": 3000, "path": "/", "accessToken": ""},
-      "ws": {"enabled": true, "host": "127.0.0.1", "port": 3001, "path": "/", "role": "Universal", "accessToken": ""}
-    }
-  }]
-}`
-
 func TestLoadKeepsEmptyTokensEmpty(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ObrtFileName)
-	if err := os.WriteFile(path, []byte(tokenlessConfigJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := Load(path)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	inst := c.Instances[0]
-	if c.WebUI.MCPToken != "" || inst.OneBot.HTTP.AccessToken != "" || inst.OneBot.WS.AccessToken != "" {
-		t.Fatalf("empty legacy tokens must stay empty, not auto-generated: mcp=%q http=%q ws=%q",
-			c.WebUI.MCPToken, inst.OneBot.HTTP.AccessToken, inst.OneBot.WS.AccessToken)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(raw) != tokenlessConfigJSON {
-		t.Fatal("loading a tokenless config must not rewrite the file")
-	}
-}
-
-func TestLoadKeepsAbsentTokensEmpty(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, ObrtFileName)
-	raw := `{"instances":[{"id":"qq"}]}`
+	raw := `{"webui": {"enabled": true, "host": "127.0.0.1", "port": 9420, "mcpToken": ""}}`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -94,10 +60,31 @@ func TestLoadKeepsAbsentTokensEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	inst := c.Instances[0]
-	if c.WebUI.MCPToken != "" || inst.OneBot.HTTP.AccessToken != "" || inst.OneBot.WS.AccessToken != "" {
-		t.Fatalf("absent tokens must stay empty, not auto-generated: mcp=%q http=%q ws=%q",
-			c.WebUI.MCPToken, inst.OneBot.HTTP.AccessToken, inst.OneBot.WS.AccessToken)
+	if c.WebUI.MCPToken != "" {
+		t.Fatalf("empty MCP token must stay empty, not auto-generated: mcp=%q", c.WebUI.MCPToken)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != raw {
+		t.Fatal("loading a tokenless config must not rewrite the file")
+	}
+}
+
+func TestLoadKeepsAbsentTokensEmpty(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ObrtFileName)
+	raw := `{}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.WebUI.MCPToken != "" {
+		t.Fatalf("absent MCP token must stay empty, not auto-generated: mcp=%q", c.WebUI.MCPToken)
 	}
 	saved, err := os.ReadFile(path)
 	if err != nil {
@@ -111,16 +98,7 @@ func TestLoadKeepsAbsentTokensEmpty(t *testing.T) {
 func TestLoadPreservesExistingTokensAndExplicitHost(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ObrtFileName)
-	raw := `{
-	  "webui": {"enabled": true, "host": "0.0.0.0", "port": 9420, "mcpToken": "Mcp-Keep!42"},
-	  "instances": [{
-	    "id": "qq",
-	    "onebot": {
-	      "http": {"enabled": true, "host": "127.0.0.1", "port": 3000, "path": "/", "accessToken": "Http-Keep!42"},
-	      "ws": {"enabled": true, "host": "127.0.0.1", "port": 3001, "path": "/", "role": "Universal", "accessToken": "Ws-Keep!42"}
-	    }
-	  }]
-	}`
+	raw := `{"webui": {"enabled": true, "host": "0.0.0.0", "port": 9420, "mcpToken": "Mcp-Keep!42"}}`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -131,11 +109,8 @@ func TestLoadPreservesExistingTokensAndExplicitHost(t *testing.T) {
 	if c.WebUI.Host != "0.0.0.0" {
 		t.Fatalf("explicit remote webui host changed: %q", c.WebUI.Host)
 	}
-	if c.WebUI.MCPToken != "Mcp-Keep!42" ||
-		c.Instances[0].OneBot.HTTP.AccessToken != "Http-Keep!42" ||
-		c.Instances[0].OneBot.WS.AccessToken != "Ws-Keep!42" {
-		t.Fatalf("existing tokens overwritten: mcp=%q http=%q ws=%q",
-			c.WebUI.MCPToken, c.Instances[0].OneBot.HTTP.AccessToken, c.Instances[0].OneBot.WS.AccessToken)
+	if c.WebUI.MCPToken != "Mcp-Keep!42" {
+		t.Fatalf("existing MCP token overwritten: mcp=%q", c.WebUI.MCPToken)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -143,5 +118,37 @@ func TestLoadPreservesExistingTokensAndExplicitHost(t *testing.T) {
 	}
 	if string(after) != raw {
 		t.Fatal("config with complete tokens must not be rewritten on load")
+	}
+}
+
+func TestInstanceFileKeepsEmptyTokensEmpty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), InstanceFileName)
+	raw := `{"id":"qq","onebot":{"http":{"enabled":true,"host":"127.0.0.1","port":3000,"path":"/","accessToken":""},"ws":{"enabled":true,"host":"127.0.0.1","port":3001,"path":"/","role":"Universal","accessToken":""}}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := LoadInstanceFile(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if inst.OneBot.HTTP.AccessToken != "" || inst.OneBot.WS.AccessToken != "" {
+		t.Fatalf("empty instance tokens must stay empty: http=%q ws=%q",
+			inst.OneBot.HTTP.AccessToken, inst.OneBot.WS.AccessToken)
+	}
+}
+
+func TestInstanceFileKeepsExistingTokens(t *testing.T) {
+	path := filepath.Join(t.TempDir(), InstanceFileName)
+	raw := `{"id":"qq","onebot":{"http":{"enabled":true,"host":"127.0.0.1","port":3000,"path":"/","accessToken":"Http-Keep!42"},"ws":{"enabled":true,"host":"127.0.0.1","port":3001,"path":"/","role":"Universal","accessToken":"Ws-Keep!42"}}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := LoadInstanceFile(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if inst.OneBot.HTTP.AccessToken != "Http-Keep!42" || inst.OneBot.WS.AccessToken != "Ws-Keep!42" {
+		t.Fatalf("existing instance tokens overwritten: http=%q ws=%q",
+			inst.OneBot.HTTP.AccessToken, inst.OneBot.WS.AccessToken)
 	}
 }

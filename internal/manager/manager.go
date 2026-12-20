@@ -28,7 +28,9 @@ type Manager struct {
 	mu    sync.RWMutex
 	insts map[string]*instance
 	order []string
-	used  map[int]bool
+	// used maps a claimed port to the instance id that owns it, so a manual
+	// port edit can be checked for collisions instead of silently shifted.
+	used map[int]string
 
 	perm     *permission.Service
 	permPath string
@@ -40,7 +42,7 @@ type Manager struct {
 func New(root *obs.Logger, dataDir, version string) *Manager {
 	m := &Manager{
 		log: root, dataDir: dataDir, configPath: "obrt.json", version: version, started: time.Now(),
-		insts: map[string]*instance{}, used: map[int]bool{},
+		insts: map[string]*instance{}, used: map[int]string{},
 	}
 	svc, err := permission.NewService(permission.Options{Log: root, Actions: m.actionCatalog})
 	if err != nil && root != nil {
@@ -74,6 +76,7 @@ func (m *Manager) SetPermissionPath(path string) {
 }
 
 func (m *Manager) Load(ctx context.Context, cfgs []Config) []error {
+	m.installGoqBinderFor(cfgs)
 	var errs []error
 	for _, cfg := range cfgs {
 		if err := m.add(ctx, cfg); err != nil {
@@ -90,12 +93,22 @@ func (m *Manager) add(ctx context.Context, cfg Config) error {
 		m.mu.Unlock()
 		return fmt.Errorf("instance %q already exists", cfg.ID)
 	}
-	if cfg.HTTP.Port > 0 {
-		cfg.HTTP.Port = reservePort(cfg.HTTP.Port, m.used)
+	httpPort, wsPort, err := allocPortPair(len(m.order), m.used, cfg.HTTP.Port, cfg.WS.Port)
+	if err != nil {
+		m.mu.Unlock()
+		return err
 	}
-	if cfg.WS.Port > 0 {
-		cfg.WS.Port = reservePort(cfg.WS.Port, m.used)
+	cfg.HTTP.Port, cfg.WS.Port = httpPort, wsPort
+	m.used[httpPort] = cfg.ID
+	if wsPort != httpPort {
+		m.used[wsPort] = cfg.ID
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			m.releasePorts(cfg.ID, httpPort, wsPort)
+		}
+	}()
 	if cfg.StorePath == "" {
 		cfg.StorePath = filepath.Join(m.dataDir, cfg.ID+".db")
 	}
@@ -126,9 +139,21 @@ func (m *Manager) add(ctx context.Context, cfg Config) error {
 	m.mu.Lock()
 	m.insts[cfg.ID] = inst
 	m.order = append(m.order, cfg.ID)
+	committed = true
 	m.mu.Unlock()
 	m.syncPermissions()
 	return nil
+}
+
+// releasePorts frees ports this instance claimed but never committed.
+func (m *Manager) releasePorts(id string, ports ...int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range ports {
+		if p > 0 && m.used[p] == id {
+			delete(m.used, p)
+		}
+	}
 }
 
 func (m *Manager) StopAll(ctx context.Context) {
@@ -189,8 +214,8 @@ func (m *Manager) CreateInstance(spec ui.InstanceSpec) error {
 	if cfg.Source.Kind == "" {
 		cfg.Source.Kind = "tcp"
 	}
-	cfg.HTTP = HTTPConfig{Enabled: true, Host: "127.0.0.1", Port: spec.HTTPPort, Path: "/", MaxBody: 4 << 20}
-	cfg.WS = WSConfig{Enabled: true, Host: "127.0.0.1", Port: spec.WSPort, Path: "/", Role: "Universal"}
+	cfg.HTTP = HTTPConfig{Enabled: true, Host: "127.0.0.1", Port: spec.HTTPPort, Path: "/", MaxBody: 4 << 20, PermissionGroupID: spec.HTTPPermissionGroupID}
+	cfg.WS = WSConfig{Enabled: true, Host: "127.0.0.1", Port: spec.WSPort, Path: "/", Role: "Universal", PermissionGroupID: spec.WSPermissionGroupID}
 	cfg.StorePath = filepath.Join(m.dataDir, spec.ID+".db")
 	if err := m.add(context.Background(), cfg); err != nil {
 		return err
@@ -224,11 +249,31 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 		restart = true
 	}
 	if patch.HTTPPort != nil && *patch.HTTPPort != cfg.HTTP.Port {
+		if err := m.checkPortFree(id, *patch.HTTPPort, "http"); err != nil {
+			return err
+		}
 		cfg.HTTP.Port = *patch.HTTPPort
 		restart = true
 	}
 	if patch.WSPort != nil && *patch.WSPort != cfg.WS.Port {
+		if err := m.checkPortFree(id, *patch.WSPort, "ws"); err != nil {
+			return err
+		}
 		cfg.WS.Port = *patch.WSPort
+		restart = true
+	}
+	if patch.HTTPPermissionGroupID != nil && groupOrDefault(*patch.HTTPPermissionGroupID) != groupOrDefault(cfg.HTTP.PermissionGroupID) {
+		if err := m.validateOneBotGroup(*patch.HTTPPermissionGroupID); err != nil {
+			return err
+		}
+		cfg.HTTP.PermissionGroupID = groupOrDefault(*patch.HTTPPermissionGroupID)
+		restart = true
+	}
+	if patch.WSPermissionGroupID != nil && groupOrDefault(*patch.WSPermissionGroupID) != groupOrDefault(cfg.WS.PermissionGroupID) {
+		if err := m.validateOneBotGroup(*patch.WSPermissionGroupID); err != nil {
+			return err
+		}
+		cfg.WS.PermissionGroupID = groupOrDefault(*patch.WSPermissionGroupID)
 		restart = true
 	}
 	if patch.Source != nil {
@@ -320,7 +365,41 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 		m.mu.Unlock()
 		return err
 	}
+	m.rehomePorts(id, inst.cfg.HTTP.Port, inst.cfg.WS.Port, cfg.HTTP.Port, cfg.WS.Port)
 	return nil
+}
+
+// checkPortFree reports a clear error when another instance already owns port.
+func (m *Manager) checkPortFree(id string, port int, kind string) error {
+	if port <= 0 {
+		return nil
+	}
+	m.mu.RLock()
+	owner := m.used[port]
+	m.mu.RUnlock()
+	if owner != "" && owner != id {
+		return fmt.Errorf("%s port %d already used by instance %s", kind, port, owner)
+	}
+	return nil
+}
+
+// rehomePorts moves the claimed-port ownership after an instance edit changes
+// its ports. Old ports are freed, new ones claimed.
+func (m *Manager) rehomePorts(id string, oldHTTP, oldWS, newHTTP, newWS int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if oldHTTP != newHTTP {
+		if m.used[oldHTTP] == id {
+			delete(m.used, oldHTTP)
+		}
+		m.used[newHTTP] = id
+	}
+	if oldWS != newWS {
+		if m.used[oldWS] == id {
+			delete(m.used, oldWS)
+		}
+		m.used[newWS] = id
+	}
 }
 
 func (m *Manager) DeleteInstance(id string) error {
@@ -334,6 +413,12 @@ func (m *Manager) DeleteInstance(id string) error {
 	_ = inst.Stop(context.Background())
 	m.mu.Lock()
 	delete(m.insts, id)
+	if m.used[inst.cfg.HTTP.Port] == id {
+		delete(m.used, inst.cfg.HTTP.Port)
+	}
+	if m.used[inst.cfg.WS.Port] == id {
+		delete(m.used, inst.cfg.WS.Port)
+	}
 	out := m.order[:0]
 	for _, cur := range m.order {
 		if cur != id {
