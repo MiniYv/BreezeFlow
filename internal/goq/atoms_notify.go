@@ -927,41 +927,13 @@ func (a *notifyAtom) groupCodeOf(row map[string]any) string {
 
 // --- login atoms --------------------------------------------------------
 
-// loginService resolves the kernel login service. goq reached it through
-// findWrapper (a require-cache scan) and its NodeIKernelLoginService class; the
-// napi engine cannot walk the require cache, so the only engine-reachable path
-// is the one the hook also uses: the injected __bf_rq require function plus the
-// __bf_wrapper_path of the already-loaded wrapper module. Requiring that path
-// returns the cached module (Node caches by path), so no second wrapper is ever
-// registered.
+// loginService resolves the kernel login service. The __bf_rq require bridge
+// is injected only by the Windows hook, so on Linux the engine-reachable path
+// is findLoadedWrapper (goq's own require-cache scan, via __goqWrapperFound).
 func (a *notifyAtom) loginService() (NapiValue, error) {
-	g, err := a.napi.GetGlobal()
-	if err != nil {
-		return 0, err
-	}
-	defer release(g)
-	rq, err := a.napi.GetNamedProperty(g, "__bf_rq")
-	if err != nil {
-		return 0, fmt.Errorf("login service: __bf_rq not injected: %v", err)
-	}
-	defer release(rq)
-	pathV, err := a.napi.GetNamedProperty(g, "__bf_wrapper_path")
-	if err != nil {
-		return 0, fmt.Errorf("login service: __bf_wrapper_path not injected: %v", err)
-	}
-	defer release(pathV)
-	path, err := a.napi.ReadString(pathV)
-	if err != nil || path == "" {
-		return 0, errors.New("login service: wrapper path not resolvable")
-	}
-	pathStr, err := a.napi.String(path)
-	if err != nil {
-		return 0, err
-	}
-	defer release(pathStr)
-	w, err := a.napi.CallFunction(g, rq, []NapiValue{pathStr})
-	if err != nil {
-		return 0, fmt.Errorf("login service: require(wrapper) failed: %v", err)
+	w := findLoadedWrapper(a.napi)
+	if w == 0 {
+		return 0, fmt.Errorf("login service: wrapper not found")
 	}
 	defer release(w)
 	cls, err := a.napi.GetNamedProperty(w, "NodeIKernelLoginService")
