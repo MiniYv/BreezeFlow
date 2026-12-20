@@ -25,6 +25,7 @@ type DynamicClient struct {
 	mu         sync.Mutex
 	cred       Credential
 	expires    time.Time
+	cookies    *cookieProvider
 }
 
 func NewDynamic(source CredentialSource, httpClient *http.Client, baseURL string, ttl time.Duration) *DynamicClient {
@@ -34,7 +35,9 @@ func NewDynamic(source CredentialSource, httpClient *http.Client, baseURL string
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}
-	return &DynamicClient{source: source, httpClient: httpClient, baseURL: baseURL, ttl: ttl}
+	d := &DynamicClient{source: source, httpClient: httpClient, baseURL: baseURL, ttl: ttl}
+	d.cookies = newCookieProvider(d)
+	return d
 }
 
 func readSKey(resp *http.Response) string {
@@ -361,4 +364,14 @@ func (d *DynamicClient) CookieString(ctx context.Context) (string, string, error
 		return "", "", err
 	}
 	return cl.Credential.Cookie(), fmt.Sprintf("%d", cl.Credential.BKN()), nil
+}
+
+// CookiesForDomain delegates to the cookie provider, which caches each domain
+// for a short TTL and refreshes QQ domains via jump/pskey and other domains via
+// an automatic HTTPS cookie jar.
+func (d *DynamicClient) CookiesForDomain(ctx context.Context, domain string) (map[string]string, error) {
+	if d.cookies == nil {
+		d.cookies = newCookieProvider(d)
+	}
+	return d.cookies.Get(ctx, domain)
 }

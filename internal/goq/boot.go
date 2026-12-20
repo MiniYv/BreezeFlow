@@ -63,9 +63,11 @@ func bootOnceRun(ctx *BootCtx) error {
 	rw, err := openPipe(ctx)
 	diagLog(fmt.Sprintf("boot openPipe rw=%v err=%v", rw != nil, err))
 	if err != nil {
-		return err
-	}
-	if rw == nil {
+		// The obrtd pipe may not exist yet when a late-injected client boots.
+		// Keep the runtime alive and let reconnectLoop dial until it appears.
+		diagLog("boot openPipe failed; retrying in background")
+		rw = nil
+	} else if rw == nil {
 		// No transport available (e.g. the shell handed no name): nothing to
 		// serve, but the engine is still usable for tests.
 		return nil

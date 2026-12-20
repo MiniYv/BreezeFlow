@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -104,6 +105,8 @@ func TestStartShDefaultsToPreload(t *testing.T) {
 	require.Contains(t, s, `export LD_PRELOAD="$PROXY_SO"`)
 	require.Contains(t, s, "unset LD_PRELOAD")
 	require.Contains(t, s, "breeze-linux-$ARCH.so")
+	require.Contains(t, s, "breeze_goq.so")
+	require.Contains(t, s, "BF_GOQ_SO")
 
 	// Chromium/QQ launch flags stay unchanged.
 	require.Contains(t, s,
@@ -117,9 +120,11 @@ func TestStartShDefaultsToPreload(t *testing.T) {
 	require.Contains(t, s, `export DISPLAY=:99`)
 	require.Contains(t, s, "Xvfb :99")
 
-	if bash, err := exec.LookPath("bash"); err == nil {
-		out, err := exec.Command(bash, "-n", filepath.Join(repoRoot(t), "start.sh")).CombinedOutput()
-		require.NoError(t, err, "bash -n start.sh: %s", out)
+	if runtime.GOOS != "windows" {
+		if bash, err := exec.LookPath("bash"); err == nil {
+			out, err := exec.Command(bash, "-n", filepath.Join(repoRoot(t), "start.sh")).CombinedOutput()
+			require.NoError(t, err, "bash -n start.sh: %s", out)
+		}
 	}
 }
 
@@ -137,13 +142,14 @@ func TestStartShAttachIsHonestAndBounded(t *testing.T) {
 
 	inject := body("inject_bridge")
 	require.Contains(t, inject, "timeout 90 gdb", "gdb attach must be time-bounded")
+	require.Contains(t, inject, `breeze_attach`, "gdb must call the injection SO attach entry")
 	require.Contains(t, inject, `"goq ready (booted=1)"`,
 		"attach success must be proven by the worker ready marker")
 	require.Contains(t, inject, "wait_log_after", "attach must wait for real evidence")
 	require.Contains(t, inject, "kill -0", "attach must confirm the client survived")
 	require.Contains(t, inject, "did not take effect",
 		"a failed attach must be reported, never reported as success")
-	requireOrder(t, inject, "timeout 90 gdb", "wait_log_after")
+	requireOrder(t, inject, "timeout 90 gdb", "breeze_attach", "wait_log_after")
 
 	// wait_* helpers and the report loop are bounded (no indefinite blocking).
 	waitLog := body("wait_log_after")
@@ -159,16 +165,27 @@ func TestStartShAttachIsHonestAndBounded(t *testing.T) {
 	require.Contains(t, s, "launch_preload || exit 1")
 }
 
-func TestProxyConstructorDoesNotDisturbLoader(t *testing.T) {
+func TestStartShSupportsInjectMode(t *testing.T) {
 	t.Parallel()
-	src, ok := readOptional(t, "native/linux/breeze_proxy.c")
-	if !ok {
-		t.Skip("native/linux/breeze_proxy.c not present (ignored local source)")
+	s := mustRead(t, "start.sh")
+	require.Contains(t, s, "read_inject_mode")
+	require.Contains(t, s, "INJECT_MODE=$(read_inject_mode \"$CONFIG\")")
+	for _, mode := range []string{"auto|external|preload|gdb", "injectMode=preload", "injectMode=gdb"} {
+		require.Contains(t, s, mode)
 	}
+	require.Contains(t, s, "injectMode=gdb failed; not falling back to preload")
+	require.Contains(t, s, "requires QQ already running and logged in")
+	require.Contains(t, s, "unsupported injectMode on Linux")
+}
+
+func TestInjectionConstructorDoesNotDisturbLoader(t *testing.T) {
+	t.Parallel()
+	src := mustRead(t, "native/linux/breeze_linux.c")
 	initBody := cFuncBody(t, src, "bf_init")
 	for _, forbidden := range []string{
 		"pthread_create", "dlsym(", "dlopen(", "signal(", "alarm(",
-		"pthread_join", "pthread_mutex_lock", "sleep(", "usleep(", "dl_iterate_phdr",
+		"pthread_join", "pthread_mutex_lock", "sleep(", "usleep(",
+		"dl_iterate_phdr",
 	} {
 		require.NotContains(t, initBody, forbidden,
 			"constructor must not call %s during QQ's login-sensitive phase", forbidden)
@@ -178,30 +195,26 @@ func TestProxyConstructorDoesNotDisturbLoader(t *testing.T) {
 	require.Contains(t, initBody, `getenv("BF_SCAN_DELAY")`)
 }
 
-func TestProxyUsesDlopenInterposeOnly(t *testing.T) {
+func TestInjectionSupportsPreloadAndGdbAttach(t *testing.T) {
 	t.Parallel()
-	src, ok := readOptional(t, "native/linux/breeze_proxy.c")
-	if !ok {
-		t.Skip("native/linux/breeze_proxy.c not present (ignored local source)")
-	}
+	src := mustRead(t, "native/linux/breeze_linux.c")
 	code := stripCComments(src)
 
-	// No poll/epoll interposition, no signal based scan triggers.
-	require.NotContains(t, code, "epoll_wait")
-	require.NotContains(t, code, "SIGALRM")
-	require.NotContains(t, code, "sigaction")
-	require.NotRegexp(t, `(?m)^int\s+poll\s*\(`, code)
-	require.NotContains(t, code, "dl_iterate_phdr")
-
-	// Exported dlopen interposition captures wrapper.node after real dlopen.
+	// The same pure-C SO exposes the dlopen interpose and the gdb attach entry.
 	require.Regexp(t, `(?s)__attribute__\(\(visibility\("default"\)\)\)\s*void\s*\*\s*dlopen\s*\(const char \*filename, int flags\)\s*\{`, code)
+	require.Regexp(t, `(?s)__attribute__\(\(visibility\("default"\)\)\)\s*void\s+breeze_attach\s*\(void\)\s*\{`, code)
+
 	dl := cFuncBody(t, src, "dlopen")
 	require.Contains(t, dl, `dlsym(RTLD_NEXT, "dlopen")`)
 	require.Contains(t, dl, `strstr(filename, "wrapper.node")`)
 	require.Contains(t, dl, "pthread_create(&th, NULL, bf_worker, NULL)")
 	requireOrder(t, dl, "real_dlopen(filename, flags)", "pthread_create(&th, NULL, bf_worker, NULL)")
 
-	// Worker ordering: patch -> resolve napi -> dlopen goq -> boot -> bridge -> ready.
+	attach := cFuncBody(t, src, "breeze_attach")
+	require.Contains(t, attach, "g_attach_mode = 1")
+	require.Contains(t, attach, "pthread_create(&th, NULL, bf_worker, NULL)")
+
+	// Worker ordering: patch -> resolve napi -> load goq SO -> boot -> bridge -> ready.
 	w := cFuncBody(t, src, "bf_worker")
 	requireOrder(t, w,
 		"patch_object(lm, h)",
@@ -210,9 +223,18 @@ func TestProxyUsesDlopenInterposeOnly(t *testing.T) {
 		"goq_boot_fn()",
 		"goq_recv_bridge_fn(b)",
 		"BF_STORE(&g_goq_booted, 1)")
-	require.Contains(t, w, "usleep((useconds_t)(wait_ms * 1000))",
-		"worker must wait out the login window")
 	require.Contains(t, w, "dlinfo(h, RTLD_DI_LINKMAP, &lm)")
+
+	// The goq core is a separate post-login dlopen, not statically embedded.
+	resolve := cFuncBody(t, src, "resolve_goq")
+	require.Contains(t, resolve, `getenv("BF_GOQ_SO")`)
+	require.Contains(t, resolve, "breeze_goq.so")
+	require.Contains(t, resolve, "dlopen(so, RTLD_NOW | RTLD_GLOBAL)")
+	require.Contains(t, resolve, `dlsym(h, "goq_boot")`)
+	require.Contains(t, resolve, `dlsym(h, "goq_recv_napi")`)
+	require.Contains(t, resolve, `dlsym(h, "goq_recv_bridge")`)
+	require.NotContains(t, code, "_rt0_amd64_linux_lib",
+		"pure-C injection SO must not manually boot Go runtime")
 
 	// Originals are looked up through the module handle, never a lazy slot.
 	patch := cFuncBody(t, src, "patch_object")
@@ -239,63 +261,17 @@ func TestProxyUsesDlopenInterposeOnly(t *testing.T) {
 	}
 }
 
-func TestProxyHasNoDeadBranches(t *testing.T) {
+func TestGoqCoreIsSharedLibrary(t *testing.T) {
 	t.Parallel()
-	src, ok := readOptional(t, "native/linux/breeze_proxy.c")
-	if !ok {
-		t.Skip("native/linux/breeze_proxy.c not present (ignored local source)")
+	if ps, ok := readOptional(t, "scripts/build-linux-goq.ps1"); ok {
+		require.Contains(t, ps, "buildmode=c-shared")
+		require.Contains(t, ps, "breeze_goq.so")
+		require.NotContains(t, ps, "preprocess_goq.py")
 	}
-	for _, dead := range []string{
-		"bf_maybe_boot", "goq_thread", "scan_cb", "sigalrm_handler", "on_segv",
-		"bf_libc_sym", "real_poll_fn", "real_epoll_wait_fn", "g_detour_fired",
-		"g_boot_fallback_ms", "g_boot_delay_ms", "bf_start_goq", "g_patch_total",
-		"looks_like_target", "sigalrm",
-	} {
-		require.NotContains(t, src, dead, "dead symbol %s left in breeze_proxy.c", dead)
-	}
-	require.Contains(t, src, "static void *bf_worker(void *arg) {")
-	require.Contains(t, src, "int64_t g_scan_delay_ms = 12000;")
-	require.Contains(t, src, `getenv("BF_GOQ_SO")`)
-}
-
-func TestFullArtifactGdbPathIsClean(t *testing.T) {
-	t.Parallel()
-	src, ok := readOptional(t, "native/linux/breeze_linux.c")
-	if !ok {
-		t.Skip("native/linux/breeze_linux.c not present (ignored local source)")
-	}
-	for _, dead := range []string{
-		"real_dlopen", "g_interpose_armed", "g_in_hook", "scan_cb", "scan_thread",
-		"bf_spawn_scanner", "bf_start_goq", "goq_thread", "on_segv", "g_patch_total",
-		"SIGSEGV", "signal(", "void *dlopen(", "looks_like_target",
-	} {
-		require.NotContains(t, src, dead, "dead logic %s left in breeze_linux.c", dead)
-	}
-
-	w := cFuncBody(t, src, "goq_worker")
-	requireOrder(t, w,
-		"find_cb",
-		"patch_object(lm, h)",
-		"resolve_napi()",
-		"goq_boot()",
-		"goq_recv_bridge(b)",
-		"BF_STORE(&g_goq_booted, 1)")
-	require.Contains(t, w, "usleep(200 * 1000)")
-	require.Contains(t, w, "dlinfo(h, RTLD_DI_LINKMAP, &lm)")
-
-	patch := cFuncBody(t, src, "patch_object")
-	requireOrder(t, patch, "dlsym(handle, name)", "set_orig(name, orig)", "write_ptr_set(slot, detour_for(name))")
-
-	napi := cFuncBody(t, src, "resolve_napi")
-	require.Contains(t, napi, `dlsym(RTLD_DEFAULT, "napi_create_function")`)
-	require.Contains(t, napi, `dlsym(RTLD_DEFAULT, "napi_define_class")`)
-
-	initBody := cFuncBody(t, src, "bf_init")
-	require.Contains(t, initBody, "pthread_create(&th, NULL, goq_worker, NULL)")
-	for _, forbidden := range []string{
-		"pthread_join", "pthread_mutex_lock", "dl_iterate_phdr", "sleep(", "usleep(",
-	} {
-		require.NotContains(t, initBody, forbidden, "constructor must not call %s", forbidden)
+	if sh, ok := readOptional(t, "scripts/build-linux-goq.sh"); ok {
+		require.Contains(t, sh, "buildmode=c-shared")
+		require.Contains(t, sh, "breeze_goq.so")
+		require.NotContains(t, sh, "objcopy")
 	}
 }
 

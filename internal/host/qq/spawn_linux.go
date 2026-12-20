@@ -6,5 +6,5 @@ package qq
 import "fmt"
 
 func SpawnAndInject(qqPath, dllPath string) (uint32, error) {
-	return 0, fmt.Errorf("qq: spawn injection is windows-only; use injectMode=external with the LD_PRELOAD bridge")
+	return 0, fmt.Errorf("qq: spawn injection is windows-only; use injectMode=auto or preload on Linux")
 }

@@ -6,15 +6,14 @@
 #   ./start.sh -uin 12345       bind an account
 #   ./start.sh -logs            follow the running daemon's log (starts nothing)
 #
-# Injection model (Linux):
-#   - Single launch path: LD_PRELOAD=bin/breeze-linux-<arch>.so — ONE .so with
-#     goq statically embedded (mirrors the Windows single DLL). goq's Go runtime
-#     does NOT auto-start at load (its .init_array is renamed at build time); the
-#     proxy catches wrapper.node via an interposed dlopen(), waits out login,
-#     then manually boots the Go runtime and goq post-login.
-#   - One artifact total. No gdb/attach path, no separate goq core.
-#   - If a QQ process is already running without the bridge, start.sh restarts
-#     it under preload rather than attaching.
+# Injection model (Linux, two SOs):
+#   - bin/breeze-linux-<arch>.so is a pure-C injection layer. It is loaded by
+#     LD_PRELOAD at QQ start, or by gdb dlopen after login, and then loads the
+#     standalone goq core (bin/breeze_goq.so) only after login.
+#   - injectMode=auto (default) adapts from process state: try gdb hot-inject
+#     for a running client, fall back to preload when gdb is missing or fails.
+#   - injectMode=preload or gdb forces that strategy; external is a legacy alias
+#     for auto. Preload covers proot where ptrace/gdb is unavailable.
 set -u
 cd "$(dirname "$0")" || exit 1
 ROOT="$PWD"
@@ -76,11 +75,46 @@ find_first() {
   done
   return 1
 }
-# Single .so (goq statically embedded, Go runtime boots post-login); this is the
-# default launch path.
+
+# Read instances[].source.injectMode from obrt.json before touching QQ.
+read_inject_mode() {
+  local cfg="$1"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "  config: python3 unavailable; defaulting injectMode to auto" >&2
+    return 0
+  fi
+  python3 - "$cfg" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+    instances = data.get("instances") or []
+    inst = next((x for x in instances if x.get("id") == "qq"), instances[0] if instances else {})
+    source = (inst or {}).get("source") or {}
+    print((source.get("injectMode") or "").strip().lower())
+except Exception:
+    pass
+PY
+}
+
+INJECT_MODE=$(read_inject_mode "$CONFIG")
+INJECT_MODE=${INJECT_MODE:-auto}
+case "$INJECT_MODE" in
+  auto|external|preload|gdb) ;;
+  *)
+    echo "unsupported injectMode on Linux: $INJECT_MODE (expected auto, preload, gdb, or legacy external)" >&2
+    exit 2
+    ;;
+esac
+
+# Pure-C injection SO, loaded by LD_PRELOAD or gdb dlopen.
 PROXY_SO=$(find_first \
   "$ROOT/bin/breeze-linux-$ARCH.so" "$ROOT/breeze-linux-$ARCH.so" \
   "$ROOT/bin/breeze.so" "$ROOT/breeze.so" || true)
+# Standalone goq core; loaded by the injection SO only after login.
+GOQ_SO=$(find_first \
+  "$ROOT/bin/breeze_goq.so" "$ROOT/breeze_goq.so" \
+  "$ROOT/bin/breeze_goq-$ARCH.so" "$ROOT/breeze_goq-$ARCH.so" || true)
 PROFILE="${BF_PROFILE:-$ROOT/.runtime}"
 BF_LOG_FILE="$PROFILE/breeze.log"
 
@@ -173,6 +207,43 @@ wait_log_after() {
   return 1
 }
 
+# Gdb hot-inject into a running client that lacks the bridge. Success is only
+# reported after the worker logs goq ready or obrtd receives its IPC hello.
+inject_bridge() {
+  local qpid breeze_base daemon_base
+  [ -f "$PROXY_SO" ] || { echo "  attach: injection module missing ($PROXY_SO)" >&2; return 1; }
+  [ -f "$GOQ_SO" ] || { echo "  attach: goq core missing ($GOQ_SO)" >&2; return 1; }
+  command -v gdb >/dev/null 2>&1 || { echo "  attach: gdb not available" >&2; return 1; }
+  qpid=$(client_pid)
+  [ -n "${qpid:-}" ] || { echo "  attach: client pid unknown" >&2; return 1; }
+  mkdir -p "$PROFILE"
+  breeze_base=$(log_count "$BF_LOG_FILE")
+  daemon_base=$(log_count "$ROOT/data/obrtd.log")
+  timeout 90 gdb -p "$qpid" -batch \
+    -ex "set confirm off" \
+    -ex "call (void*)dlopen(\"$PROXY_SO\", 258)" \
+    -ex "sharedlibrary" \
+    -ex "call (void)breeze_attach()" \
+    -ex "detach" -ex quit >"$PROFILE/gdb.log" 2>&1
+  if ! grep -q detached "$PROFILE/gdb.log"; then
+    echo "  attach: gdb did not detach cleanly; see $PROFILE/gdb.log" >&2
+    return 1
+  fi
+  if ! kill -0 "$qpid" 2>/dev/null; then
+    echo "  attach: client pid $qpid exited during injection" >&2
+    return 1
+  fi
+  if wait_log_after "$BF_LOG_FILE" "$breeze_base" "goq ready (booted=1)" 20 || \
+     wait_log_after "$ROOT/data/obrtd.log" "$daemon_base" "goq ipc: hello received, ready" 20; then
+    echo "  attach: injected into pid $qpid (bridge reported ready)"
+    return 0
+  fi
+  echo "  attach: injection into pid $qpid did not take effect" >&2
+  echo "  attach: no goq ready in $BF_LOG_FILE and no new goq ipc hello in $ROOT/data/obrtd.log" >&2
+  echo "  attach: see $PROFILE/breeze.log and $PROFILE/gdb.log" >&2
+  return 1
+}
+
 # Env shared by any client process (HOME/profile/DISPLAY stay unchanged so the
 # existing login ticket in the profile is reused).
 client_env() {
@@ -182,15 +253,22 @@ client_env() {
   export BF_LOG="$BF_LOG_FILE"
   # goq dials BF_GOQ_SOCK at goq_boot; obrtd must listen before that.
   export BF_GOQ_SOCK="${BF_GOQ_SOCK:-/tmp/breezeflow-goq.sock}"
+  # The injection layer dlopens the standalone goq core after login.
+  export BF_GOQ_SO="${BF_GOQ_SO:-$GOQ_SO}"
 }
 
-# Default launch path: LD_PRELOAD the single .so (goq embedded). The
-# Chromium/QQ flags stay exactly as before; only the injection env changes.
+# Default launch path: LD_PRELOAD the pure-C injection SO. The Chromium/QQ
+# flags stay exactly as before; only the injection env changes.
 launch_preload() {
   if [ -z "$PROXY_SO" ]; then
     echo "  preload module missing (looked for bin/breeze-linux-$ARCH.so)" >&2
     return 1
   fi
+  if [ -z "$GOQ_SO" ]; then
+    echo "  preload goq core missing (looked for bin/breeze_goq.so)" >&2
+    return 1
+  fi
+  export BF_GOQ_SO="${BF_GOQ_SO:-$GOQ_SO}"
   export LD_PRELOAD="$PROXY_SO"
   setsid --fork "$QQ_BIN" --no-sandbox --disable-gpu --in-process-gpu \
     --disable-gpu-compositing --disable-dev-shm-usage \
@@ -211,16 +289,54 @@ if client_running; then
     kill_daemon; sleep 2
     start_daemon
   else
-    echo "  client: running without the proxy bridge (pid $QPID)"
-    kill_daemon; sleep 2
-    start_daemon
-    echo "  restart: relaunching the client under preload"
-    pkill -x qq 2>/dev/null
-    sleep 3
-    client_env
-    launch_preload || exit 1
+    echo "  client: running without the bridge (pid $QPID); injectMode=$INJECT_MODE"
+    case "$INJECT_MODE" in
+      gdb)
+        kill_daemon; sleep 2
+        start_daemon
+        if ! inject_bridge; then
+          echo "  attach: injectMode=gdb failed; not falling back to preload" >&2
+          exit 1
+        fi
+        ;;
+      preload)
+        kill_daemon; sleep 2
+        start_daemon
+        echo "  restart: injectMode=preload relaunching the client under preload"
+        pkill -x qq 2>/dev/null
+        sleep 3
+        client_env
+        launch_preload || exit 1
+        ;;
+      auto|external)
+        kill_daemon; sleep 2
+        start_daemon
+        ATTACHED=0
+        if command -v gdb >/dev/null 2>&1 && [ -f "$PROXY_SO" ] && [ -f "$GOQ_SO" ]; then
+          echo "  attach: gdb available, trying hot-inject"
+          if inject_bridge; then
+            ATTACHED=1
+          else
+            echo "  attach failed: restarting the client under preload (not claiming injection)"
+          fi
+        else
+          echo "  attach: skipped (no usable gdb); a running client is never injected"
+          echo "  restart: relaunching the client under preload"
+        fi
+        if [ "$ATTACHED" -ne 1 ]; then
+          pkill -x qq 2>/dev/null
+          sleep 3
+          client_env
+          launch_preload || exit 1
+        fi
+        ;;
+    esac
   fi
 else
+  if [ "$INJECT_MODE" = "gdb" ]; then
+    echo "  attach: injectMode=gdb requires QQ already running and logged in" >&2
+    exit 1
+  fi
   if [ ! -x "$QQ_BIN" ]; then
     echo "  client: no client at $QQ_BIN, running the protocol side only"
     kill_daemon; sleep 2

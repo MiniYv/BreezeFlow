@@ -2,7 +2,6 @@ package manager
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 
 	"obrt/internal/host/qq"
@@ -57,8 +56,8 @@ func (s *qzoneQQSource) PSKey(ctx context.Context, domain string) (string, error
 	if err != nil {
 		return "", err
 	}
-	if domain != "qzone.qq.com" {
-		return "", fmt.Errorf("unsupported credential domain %q", domain)
+	if domain == "" {
+		domain = "qzone.qq.com"
 	}
 	return svc.QzonePSKey(ctx, domain)
 }

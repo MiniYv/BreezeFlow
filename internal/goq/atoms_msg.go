@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,7 +27,26 @@ type msgAtom struct {
 	mcache sync.Map
 	// fillInFlight dedups concurrent background fills for the same key.
 	fillInFlight sync.Map
+	// outcomes maps sendToken to the background sendMsg promise result.
+	outcomes sync.Map
 }
+
+// pendingSend is one native sendMsg promise being awaited in the background.
+type pendingSend struct {
+	done chan struct{}
+	out  sendOutcome
+}
+
+// sendOutcome is the native sendMsg promise result surfaced to the host.
+type sendOutcome struct {
+	Done   bool   `json:"done"`
+	Result int    `json:"result"`
+	ErrMsg string `json:"errMsg"`
+	MsgID  string `json:"msgId"`
+	Err    string `json:"err,omitempty"`
+}
+
+var sendSeq atomic.Int64
 
 // registerMsg wires the message + forward atoms into the action table. It is a
 // separate function so the family files never edit boot.go; the summary wiring
@@ -48,6 +68,7 @@ func registerMsg(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["recentMsgs"] = a.recentMsgs
 	actions["msgsBySeq"] = a.msgsBySeq
 	actions["downloadMedia"] = a.downloadMedia
+	actions["awaitSend"] = a.awaitSend
 }
 
 // --- argument parsing --------------------------------------------------------
@@ -1390,12 +1411,73 @@ func (a *msgAtom) sendMsgFast(m NapiValue, chatType int, peerUID string, element
 		}
 		return nil, err
 	}
-	// The helper issued msgs.sendMsg synchronously, so the send is already in
-	// flight. Drop the promise without awaiting: the host confirms delivery from
-	// the onAddSendMsg echo and reads its message_id from the clock, not from the
-	// promise result.
+	// Keep the fast send path non-blocking, but keep the native promise result
+	// in Go so a rejection can be returned instead of becoming an echo timeout.
+	token := strconv.FormatInt(sendSeq.Add(1), 10)
+	p := &pendingSend{done: make(chan struct{})}
+	a.outcomes.Store(token, p)
+	go a.finishSend(token, r, p)
+	return map[string]any{"result": 0, "accepted": true, "sendToken": token}, nil
+}
+
+func (a *msgAtom) finishSend(token string, r NapiValue, p *pendingSend) {
+	out := sendOutcome{Done: true}
+	v, err := a.napi.AwaitPromiseTimeout(r, 30*time.Second)
 	release(r)
-	return map[string]any{"result": 0, "accepted": true}, nil
+	switch {
+	case err != nil:
+		out.Err = err.Error()
+	case v == 0:
+		out.Err = "__goqSendMsg await returned null"
+	default:
+		s, serr := a.napi.ReadString(v)
+		release(v)
+		if serr != nil {
+			out.Err = serr.Error()
+		} else {
+			var packed struct {
+				Result int    `json:"result"`
+				ErrMsg string `json:"errMsg"`
+				MsgID  string `json:"msgId"`
+			}
+			if json.Unmarshal([]byte(s), &packed) != nil {
+				out.Err = "__goqSendMsg returned invalid JSON"
+			} else {
+				out.Result = packed.Result
+				out.ErrMsg = packed.ErrMsg
+				out.MsgID = packed.MsgID
+			}
+		}
+	}
+	p.out = out
+	close(p.done)
+	time.AfterFunc(2*time.Minute, func() { a.outcomes.Delete(token) })
+}
+
+// awaitSend waits for the background native sendMsg promise result of a token
+// returned by sendMsg. It is bounded so a stalled promise cannot wedge the host.
+func (a *msgAtom) awaitSend(params json.RawMessage) (any, error) {
+	args, err := parseArgs(params)
+	if err != nil {
+		return nil, err
+	}
+	token := argString(args, 0)
+	if token == "" {
+		return map[string]any{"done": false}, nil
+	}
+	v, ok := a.outcomes.Load(token)
+	if !ok {
+		return map[string]any{"done": false}, nil
+	}
+	p := v.(*pendingSend)
+	timer := time.NewTimer(6 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return p.out, nil
+	case <-timer.C:
+		return map[string]any{"done": false}, nil
+	}
 }
 
 // hasMedia reports whether any element carries a rich-media payload (image,

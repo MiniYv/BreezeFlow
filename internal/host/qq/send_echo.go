@@ -30,9 +30,7 @@ type echoWaiter struct {
 }
 
 // sendEchoTimeout bounds how long a non-media send waits for the echo before
-// falling back. The echo trails the native commit by roughly the kernel send
-// time (measured 150-300ms, occasionally higher), so 800ms covers the normal
-// jitter and only truly stalled sends hit the recentMsgs fallback.
+// checking the native sendMsg promise outcome and then recent history.
 const sendEchoTimeout = 800 * time.Millisecond
 
 // echoFallbackTimeout bounds the recentMsgs reconciliation used when the echo
@@ -73,12 +71,39 @@ func (s *Service) sendTextConfirmed(ctx context.Context, chat int, peer string, 
 	case <-timer.C:
 	}
 
+	if reply.SendToken != "" {
+		if out, aerr := s.awaitSendOutcome(ctx, reply.SendToken); aerr == nil && out.Done {
+			if out.Err != "" {
+				return "", fmt.Errorf("QQ sendMsg failed: %s", out.Err)
+			}
+			if out.Result != 0 {
+				return "", fmt.Errorf("QQ rejected the message: result=%d %s", out.Result, out.ErrMsg)
+			}
+			return out.MsgID, nil
+		}
+	}
 	if key != "" {
 		// The echo can arrive after QQ accepted the message (a slow native send).
 		// Reconcile from local history and keep listening for the late echo.
 		return s.confirmSendByPoll(ctx, chat, peer, key, sendStart, waiter)
 	}
 	return "", fmt.Errorf("send not confirmed: no echo for unidentifiable message")
+}
+
+// sendOutcomeReply is the native sendMsg promise result recorded by goq after
+// the fire-and-forget helper call; awaitSend blocks until it settles or times out.
+type sendOutcomeReply struct {
+	Done   bool   `json:"done"`
+	Result int    `json:"result"`
+	ErrMsg string `json:"errMsg"`
+	MsgID  string `json:"msgId"`
+	Err    string `json:"err"`
+}
+
+func (s *Service) awaitSendOutcome(ctx context.Context, token string) (sendOutcomeReply, error) {
+	var out sendOutcomeReply
+	err := s.Call("awaitSend", token).Do(ctx, &out)
+	return out, err
 }
 
 // confirmSendByPoll reconciles a fingerprintable message from recent history.

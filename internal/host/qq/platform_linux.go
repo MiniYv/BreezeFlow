@@ -79,6 +79,11 @@ func Inject(uint32, string) error {
 	return fmt.Errorf("qq: use dlopen injection on linux")
 }
 
+// InjectAttach is unsupported on Linux; start.sh owns insertion.
+func InjectAttach(uint32, string) error {
+	return fmt.Errorf("qq: use dlopen injection on linux")
+}
+
 // DialPipe is not used on this platform; the module dials out to us over TCP.
 func DialPipe(string, int) (session.Conn, error) {
 	return nil, fmt.Errorf("qq: the hook dials in over tcp on linux")

@@ -475,8 +475,15 @@ func TestActionFailureMapping(t *testing.T) {
 
 // fakeQzoneProvider records the host uin passed to Comment, stubbing the rest.
 type fakeQzoneProvider struct {
-	commentHost string
-	commented   bool
+	commentHost     string
+	commented       bool
+	cookiesByDomain map[string]map[string]string
+	cookieCalls     []string
+}
+
+func (p *fakeQzoneProvider) CookiesForDomain(_ context.Context, domain string) (map[string]string, error) {
+	p.cookieCalls = append(p.cookieCalls, domain)
+	return p.cookiesByDomain[domain], nil
 }
 
 func (p *fakeQzoneProvider) List(context.Context, string, int, int) (qzone.Response, error) {

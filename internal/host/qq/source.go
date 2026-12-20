@@ -140,7 +140,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 			s.cfg.Log.Warnf("temporary bfwinmm.dll remains locked until QQ exits")
 		}
 	}()
-	if mode == "external" {
+	if IsExternalInjectMode(mode) {
 		conn, err := s.acceptExternal(ctx)
 		if err != nil {
 			return nil, err
@@ -278,7 +278,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 		tr.Addf("inject dll=%s STAT FAILED: %v", s.cfg.DLLPath, statErr)
 	}
 	injectStart := time.Now()
-	if err := Inject(pid, s.cfg.DLLPath); err != nil {
+	if err := InjectAttach(pid, s.cfg.DLLPath); err != nil {
 		tr.Addf("LoadLibrary injection rejected after %s: %v", time.Since(injectStart).Round(time.Millisecond), err)
 		dumpAndLogPID(tr, s.cfg.Log, ReasonInjectFail, pid)
 		s.recordAttachError(err)

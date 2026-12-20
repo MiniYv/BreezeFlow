@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -43,6 +44,39 @@ func TestServeReconnectHandsNewConn(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("reconnect loop did not stop after opener returned nil")
+	}
+}
+
+func TestServeReconnectRetriesInitialOpenError(t *testing.T) {
+	cli, srv := net.Pipe()
+	calls := 0
+	open := func() (io.ReadWriteCloser, error) {
+		calls++
+		switch calls {
+		case 1:
+			return nil, errors.New("pipe absent")
+		case 2:
+			return cli, nil
+		default:
+			return nil, nil
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		serveReconnect(nil, map[string]Action{}, nil, open)
+		close(done)
+	}()
+
+	// The first dial fails; the loop must keep retrying and serve the second.
+	assertHello(t, srv)
+	_ = srv.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("reconnect loop did not stop after opener returned nil")
+	}
+	if calls < 2 {
+		t.Fatalf("opener calls=%d, want at least 2", calls)
 	}
 }
 

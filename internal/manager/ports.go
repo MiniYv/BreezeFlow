@@ -45,9 +45,9 @@ func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
 		}
 		return session.StartStdio(cfg.Addr, max)
 	case "qq":
-		// External mode never injects (Linux goq: the module is dlopen'd by
-		// start.sh), so a dllPath is only required for the local-injection modes.
-		if cfg.DLLPath == "" && !strings.EqualFold(cfg.InjectMode, "external") {
+		// External-style modes never inject inside obrtd (Linux start.sh owns
+		// injection), so a dllPath is only required for local-injection modes.
+		if cfg.DLLPath == "" && !qq.IsExternalInjectMode(cfg.InjectMode) {
 			return nil, fmt.Errorf("manager: qq source requires source.dllPath")
 		}
 		return qq.New(qq.Config{

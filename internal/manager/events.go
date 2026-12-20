@@ -841,11 +841,12 @@ func (l *qqLink) buddyReqEvents(payload []json.RawMessage, svc *qq.Service, self
 	}
 	var notify struct {
 		BuddyReqs []struct {
-			FriendUID  string `json:"friendUid"`
-			FriendNick string `json:"friendNick"`
-			ExtWords   string `json:"extWords"`
-			ReqTime    string `json:"reqTime"`
-			IsDecide   bool   `json:"isDecide"`
+			FriendUID   string `json:"friendUid"`
+			FriendNick  string `json:"friendNick"`
+			ExtWords    string `json:"extWords"`
+			ReqTime     string `json:"reqTime"`
+			IsDecide    bool   `json:"isDecide"`
+			IsInitiator bool   `json:"isInitiator"`
 		} `json:"buddyReqs"`
 	}
 	if json.Unmarshal(payload[0], &notify) != nil {
@@ -853,7 +854,10 @@ func (l *qqLink) buddyReqEvents(payload []json.RawMessage, svc *qq.Service, self
 	}
 	var out []model.Event
 	for _, r := range notify.BuddyReqs {
-		if r.IsDecide {
+		// buddyReqs also carries requests this account sent. isInitiator marks
+		// those outgoing requests; treating them as inbound reverses the
+		// direction and attributes our own verification text to the peer.
+		if r.IsDecide || r.IsInitiator {
 			continue
 		}
 		// A startup pull re-delivers the whole pending list; only requests made

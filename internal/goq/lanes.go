@@ -30,6 +30,7 @@ var (
 // fastActions are lock-free: each touches only its own refs and sync.Maps.
 var fastActions = map[string]bool{
 	"recentMsgs":       true,
+	"awaitSend":        true,
 	"msgsBySeq":        true,
 	"privateFileUrl":   true,
 	"mediaPath":        true,
@@ -186,6 +187,7 @@ var qzoneActions = map[string]bool{
 	"qzoneClientKey":      true,
 	"qzoneClientKeyForce": true,
 	"qzoneCookies":        true,
+	"cookiesForDomain":    true,
 	"qzoneSKey":           true,
 	"qzonePSkey":          true,
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"obrt/internal/bridge/qqsrc"
+	"obrt/internal/host/qq"
 	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/onebot"
@@ -312,7 +313,7 @@ func (i *instance) Start(parent context.Context) error {
 
 	// autoInject=false keeps the control plane available without touching QQ.
 	// The panel inject action temporarily enables the capture path for this run.
-	if i.cfg.Source.Kind == "qq" && !i.cfg.Source.AutoInject && i.cfg.Source.InjectMode != "external" {
+	if i.cfg.Source.Kind == "qq" && !i.cfg.Source.AutoInject && !qq.IsExternalInjectMode(i.cfg.Source.InjectMode) {
 		i.mu.Lock()
 		ctx, cancel := context.WithCancel(context.Background())
 		i.cancel = cancel

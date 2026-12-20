@@ -66,24 +66,48 @@ if [ "$OS" = "linux" ]; then
 fi
 
 echo "[3/4] runtime pieces"
-# Linux releases use the curated prebuilt bridge for the target architecture.
+# Linux releases use the two-SO layout: pure-C injection SO + standalone goq core.
 if [ "$OS" = "linux" ]; then
-  bridge=""
-  if [ -n "${BF_BRIDGE:-}" ]; then bridge="$BF_BRIDGE"; fi
-  if [ -z "$bridge" ] && [ -f "$ROOT/native/prebuilt/linux-$ARCH/breeze.so" ]; then bridge="$ROOT/native/prebuilt/linux-$ARCH/breeze.so"; fi
-  if [ -z "$bridge" ] && [ -f "$ROOT/bin/breeze.so" ]; then bridge="$ROOT/bin/breeze.so"; fi
-  if [ -z "$bridge" ] && [ -f "$ROOT/breeze.so" ]; then bridge="$ROOT/breeze.so"; fi
-  if [ -z "$bridge" ]; then
-    echo "Linux release requires a native breeze.so bridge; refusing incomplete package" >&2
+  proxy=""
+  if [ -n "${BF_INJECT:-}" ]; then proxy="$BF_INJECT"; fi
+  if [ -z "$proxy" ] && [ -n "${BF_BRIDGE:-}" ]; then proxy="$BF_BRIDGE"; fi
+  for cand in \
+    "$ROOT/build/breeze-linux-$ARCH.so" \
+    "$ROOT/native/prebuilt/linux-$ARCH/breeze-linux-$ARCH.so" \
+    "$ROOT/bin/breeze-linux-$ARCH.so"; do
+    if [ -z "$proxy" ] && [ -f "$cand" ]; then proxy="$cand"; fi
+  done
+  goq=""
+  if [ -n "${BF_GOQ_CORE:-}" ]; then goq="$BF_GOQ_CORE"; fi
+  for cand in \
+    "$ROOT/build/breeze_goq-$ARCH.so" \
+    "$ROOT/build/breeze_goq.so" \
+    "$ROOT/native/prebuilt/linux-$ARCH/breeze_goq.so" \
+    "$ROOT/bin/breeze_goq.so"; do
+    if [ -z "$goq" ] && [ -f "$cand" ]; then goq="$cand"; fi
+  done
+  if [ -z "$proxy" ]; then
+    echo "Linux release requires the pure-C injection SO breeze-linux-$ARCH.so; refusing incomplete package" >&2
     exit 1
   fi
-  bridge_info=$(file "$bridge")
+  if [ -z "$goq" ]; then
+    echo "Linux release requires the goq core breeze_goq.so; refusing incomplete package" >&2
+    exit 1
+  fi
   case "$ARCH" in
-    amd64) echo "$bridge_info" | grep -E 'ELF 64-bit.*x86-64' >/dev/null || { echo "wrong breeze.so architecture: $bridge_info" >&2; exit 1; } ;;
-    arm64) echo "$bridge_info" | grep -E 'ELF 64-bit.*ARM aarch64' >/dev/null || { echo "wrong breeze.so architecture: $bridge_info" >&2; exit 1; } ;;
+    amd64) expected='ELF 64-bit.*x86-64' ;;
+    arm64) expected='ELF 64-bit.*ARM aarch64' ;;
+    *) expected='ELF 64-bit' ;;
   esac
-  cp "$bridge" "$OUT/bin/breeze.so"
-  echo "  native bridge ok: $bridge_info"
+  proxy_info=$(file "$proxy")
+  goq_info=$(file "$goq")
+  echo "$proxy_info" | grep -E "$expected" >/dev/null || { echo "wrong injection SO architecture: $proxy_info" >&2; exit 1; }
+  echo "$goq_info" | grep -E "$expected" >/dev/null || { echo "wrong goq core architecture: $goq_info" >&2; exit 1; }
+  cp "$proxy" "$OUT/bin/breeze-linux-$ARCH.so"
+  cp "$goq" "$OUT/bin/breeze_goq.so"
+  chmod +x "$OUT/bin/breeze-linux-$ARCH.so" "$OUT/bin/breeze_goq.so"
+  echo "  injection SO ok: $proxy_info"
+  echo "  goq core ok: $goq_info"
 elif [ -f "$ROOT/bin/breeze.so" ]; then
   cp "$ROOT/bin/breeze.so" "$OUT/bin/breeze.so"
 elif [ -f "$ROOT/breeze.so" ]; then
@@ -122,9 +146,9 @@ chmod +x "$OUT/start.sh" "$OUT/bin/obrtd"
       "source": {
         "kind": "qq",
         "autoInject": true,
-        "injectMode": "external",
+        "injectMode": "auto",
         "processName": "QQ",
-        "dllPath": "bin/breeze.so",
+        "dllPath": "__INJECT_SO__",
         "pipeName": "breezeflow24",
         "maxFrameBytes": 1048576
       },
@@ -146,11 +170,23 @@ chmod +x "$OUT/start.sh" "$OUT/bin/obrtd"
           "role": "Universal"
         },
         "servers": []
+      },
+      "qzone": {
+        "enabled": true,
+        "credentialTtlSec": 300,
+        "pollEnabled": false,
+        "pollIntervalSec": 60,
+        "requestTimeoutMs": 15000
       }
     }
   ]
 }
 JSON
+  if [ "$OS" = "linux" ]; then
+    sed -i "s|__INJECT_SO__|bin/breeze-linux-$ARCH.so|g" "$OUT/obrt.json"
+  else
+    sed -i "s|__INJECT_SO__|bin/breeze.so|g" "$OUT/obrt.json"
+  fi
   echo "  obrt.json template written"
 
 if [ -f "$ROOT/README.md" ]; then

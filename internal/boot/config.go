@@ -43,11 +43,11 @@ type SourceConfig struct {
 	// AutoInject controls whether startup probes, launches, or injects QQ.
 	// False leaves the QQ source dormant until the panel explicitly injects.
 	AutoInject bool `json:"autoInject"`
-	// InjectMode picks the hook path: auto chooses reuse/attach/spawn from the
-	// process state; explicit spawn and attach remain available for diagnosis.
+	// InjectMode picks the hook path. On Linux auto is the adaptive start.sh
+	// strategy (preload/gdb); on Windows it chooses reuse/attach/spawn.
 	InjectMode string `json:"injectMode,omitempty"`
-	// SessionAddr is the TCP listener an external injector (Linux LD_PRELOAD)
-	// connects to; used with injectMode "external".
+	// SessionAddr is the TCP listener an external injector connects to; Linux
+	// auto/preload/gdb and the legacy external alias use this listener.
 	SessionAddr  string `json:"sessionAddr,omitempty"`
 	UISendScript string `json:"uiSendScript,omitempty"`
 }

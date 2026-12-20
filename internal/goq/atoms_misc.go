@@ -49,12 +49,13 @@ type miscAtom struct {
 	mcache sync.Map
 	// fillInFlight dedups concurrent background fills for the same key.
 	fillInFlight sync.Map
+	selfUin      string
 }
 
 // registerMisc wires the family into the action table. boot.go calls it once;
 // the summary wiring keeps this file free of boot.go edits.
 func registerMisc(actions map[string]Action, eng *Engine, ctx *BootCtx) {
-	a := &miscAtom{napi: eng}
+	a := &miscAtom{napi: eng, selfUin: ctx.SelfUin}
 	actions["fetchFavEmoji"] = a.fetchFavEmoji
 	actions["addFavEmoji"] = a.addFavEmoji
 	actions["deleteFavEmoji"] = a.deleteFavEmoji
@@ -64,7 +65,6 @@ func registerMisc(actions map[string]Action, eng *Engine, ctx *BootCtx) {
 	actions["qzoneClientKey"] = a.qzoneClientKey
 	actions["qzoneClientKeyForce"] = a.qzoneClientKeyForce
 	actions["setQQAvatar"] = a.setQQAvatar
-	actions["qzoneCookies"] = a.qzoneCookies
 	actions["qzoneSKey"] = a.qzoneSKey
 	actions["qzonePSkey"] = a.qzonePSkey
 }
@@ -109,6 +109,9 @@ func (a *miscAtom) profileService() (NapiValue, error) {
 }
 
 func (a *miscAtom) selfUinGlobal() string {
+	if a.selfUin != "" {
+		return a.selfUin
+	}
 	g, err := a.napi.GetGlobal()
 	if err != nil {
 		return ""
@@ -1826,211 +1829,6 @@ func (a *miscAtom) setQQAvatar(params json.RawMessage) (any, error) {
 		response = raw
 	}
 	return map[string]any{"result": 0, "response": response}, nil
-}
-
-// qzoneCookies reads the filtered Electron cookie store. The require('electron')
-// route is the injected __bf_rq function; partitions are probed the same names
-// goq tried, and every session's cookies.get is run for each QZone url.
-func (a *miscAtom) qzoneCookies(params json.RawMessage) (any, error) {
-	const key = "qzoneCookies"
-	const expKey = "qzoneCookiesExp"
-	const ttl = 20 * time.Minute
-	if v, ok := a.mcache.Load(key); ok {
-		exp, _ := a.mcache.Load(expKey)
-		if e, ok := exp.(int64); ok && time.Now().Unix() < e {
-			return v, nil
-		}
-	}
-	// The cookie walk is a synchronous Electron IPC; keep it off the request
-	// path but wait up to 6s for the first fill (the reduced 3-store/1-url walk
-	// usually finishes in a few seconds) so the first Qzone action is not sent
-	// down the slow client-key fallback.
-	if _, loaded := a.fillInFlight.LoadOrStore("qzcFill", true); !loaded {
-		go func() {
-			defer a.fillInFlight.Delete("qzcFill")
-			out, err := a.qzoneCookiesSync()
-			if err != nil {
-				return
-			}
-			if m, ok := out.(map[string]any); ok && len(m) > 0 {
-				a.mcache.Store(key, out)
-				a.mcache.Store(expKey, time.Now().Add(ttl).Unix())
-			}
-		}()
-	}
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
-		if v, ok := a.mcache.Load(key); ok {
-			exp, _ := a.mcache.Load(expKey)
-			if e, ok := exp.(int64); ok && time.Now().Unix() < e {
-				return v, nil
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if v, ok := a.mcache.Load(key); ok {
-		return v, nil
-	}
-	return nil, fmt.Errorf("qzone cookies warming up")
-}
-
-func (a *miscAtom) qzoneCookiesSync() (any, error) {
-	g, err := a.napi.GetGlobal()
-	if err != nil {
-		return nil, fmt.Errorf("electron cookie store unavailable")
-	}
-	defer release(g)
-	rq, err := a.napi.GetNamedProperty(g, "__bf_rq")
-	if err != nil {
-		return nil, fmt.Errorf("electron cookie store unavailable")
-	}
-	defer release(rq)
-	mod, err := a.napi.String("electron")
-	if err != nil {
-		return nil, err
-	}
-	defer release(mod)
-	electronMod, err := a.napi.CallFunction(g, rq, []NapiValue{mod})
-	if err != nil {
-		return nil, fmt.Errorf("electron cookie store unavailable")
-	}
-	defer release(electronMod)
-	base, err := a.napi.GetNamedProperty(electronMod, "session")
-	if err != nil {
-		diagLog("qzoneCookies: electron.session missing")
-		return nil, fmt.Errorf("electron cookie store unavailable")
-	}
-	defer release(base)
-	diagLog("qzoneCookies: electron.session present")
-	defaultSession, err := a.napi.GetNamedProperty(base, "defaultSession")
-	if err != nil {
-		return nil, fmt.Errorf("electron cookie store unavailable")
-	}
-	defer release(defaultSession)
-	preferred := []struct {
-		name string
-		ses  NapiValue
-	}{}
-	if fp, err := a.napi.GetNamedProperty(base, "fromPartition"); err == nil && a.isFunction(fp) {
-		defer release(fp)
-		for _, name := range []string{"persist:qq", "persist:QQ"} {
-			nv, err := a.napi.String(name)
-			if err != nil {
-				continue
-			}
-			store, err := a.napi.CallFunction(base, fp, []NapiValue{nv})
-			release(nv)
-			if err != nil {
-				continue
-			}
-			preferred = append(preferred, struct {
-				name string
-				ses  NapiValue
-			}{name, store})
-		}
-	}
-	preferred = append(preferred, struct {
-		name string
-		ses  NapiValue
-	}{"defaultSession", defaultSession})
-	// QQ's Electron cookies.get blocks the JS thread for seconds per call, so
-	// probe one store at a time and stop at the first store holding the auth
-	// cookies; the old 3-store Promise.all paid 3 blocking IPCs per walk.
-	deadline := time.Now().Add(8 * time.Second)
-	for _, st := range preferred {
-		if time.Now().After(deadline) {
-			break
-		}
-		t0 := time.Now()
-		p, perr := a.cookieGetPromise(st.ses, "https://qzone.qq.com")
-		if perr != nil {
-			continue
-		}
-		lists, aerr := a.awaitReply(p)
-		if aerr != nil || lists == 0 {
-			release(lists)
-			diagLog(fmt.Sprintf("qzoneCookies store=%s await err=%v cost=%dms", st.name, aerr, time.Since(t0).Milliseconds()))
-			continue
-		}
-		raw, jerr := a.jsonOf(lists)
-		release(lists)
-		if jerr != nil || len(raw) == 0 {
-			continue
-		}
-		out := a.filterCookies(raw)
-		names := make([]string, 0, len(out))
-		for k := range out {
-			names = append(names, k)
-		}
-		diagLog(fmt.Sprintf("qzoneCookies store=%s cost=%dms names=%v", st.name, time.Since(t0).Milliseconds(), names))
-		if out["skey"] != "" || out["p_skey"] != "" || len(out) >= 2 {
-			return out, nil
-		}
-	}
-	diagLog("qzoneCookies: no auth cookies found in any store")
-	return map[string]any{}, nil
-} // cookieGetPromise runs one session.cookies.get({url}) and returns the promise.
-func (a *miscAtom) cookieGetPromise(ses NapiValue, url string) (NapiValue, error) {
-	cookies, err := a.napi.GetNamedProperty(ses, "cookies")
-	if err != nil {
-		return 0, err
-	}
-	defer release(cookies)
-	getFn, err := a.napi.GetNamedProperty(cookies, "get")
-	if err != nil || !a.isFunction(getFn) {
-		return 0, fmt.Errorf("cookies.get unavailable")
-	}
-	defer release(getFn)
-	urlObj, err := a.napi.Object()
-	if err != nil {
-		return 0, err
-	}
-	defer release(urlObj)
-	uv, err := a.napi.String(url)
-	if err != nil {
-		return 0, err
-	}
-	defer release(uv)
-	if err := a.napi.SetNamedProperty(urlObj, "url", uv); err != nil {
-		return 0, err
-	}
-	return a.napi.CallFunction(cookies, getFn, []NapiValue{urlObj})
-}
-
-// filterCookies keeps only the credential allowlist and merges them into one map.
-func (a *miscAtom) filterCookies(raw json.RawMessage) map[string]any {
-	var root any
-	if json.Unmarshal(raw, &root) != nil {
-		return map[string]any{}
-	}
-	allowed := map[string]bool{
-		"p_uin": true, "uin": true, "skey": true,
-		"p_skey": true, "pt4_token": true, "pt_local_token": true,
-	}
-	out := map[string]any{}
-	var walk func(any)
-	walk = func(x any) {
-		switch t := x.(type) {
-		case []any:
-			for _, e := range t {
-				walk(e)
-			}
-		case map[string]any:
-			if name, ok := t["name"].(string); ok {
-				if allowed[name] {
-					if val := a.toStr(t["value"]); val != "" {
-						out[name] = val
-					}
-				}
-				return
-			}
-			for _, vv := range t {
-				walk(vv)
-			}
-		}
-	}
-	walk(root)
-	return out
 }
 
 // qzoneSKey runs the ptlogin2 jump over Go's net/http (the only non-napi atom:

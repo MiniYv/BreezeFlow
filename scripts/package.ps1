@@ -50,11 +50,25 @@ if ($LASTEXITCODE -ne 0) { throw "go build failed" }
 Write-Host ("  bin\obrtd.exe " + [math]::Round((Get-Item (Join-Path $out "bin\obrtd.exe")).Length / 1MB, 1) + " MB")
 
 Write-Host "[3/4] runtime pieces (winmm, start.bat, ffmpeg/ffprobe, config)"
-# The injected module ships beside the daemon so the runtime finds it without a path.
-$dll = Join-Path $root "native\prebuilt\windows-amd64\winmm.dll"
-if (-not (Test-Path $dll -PathType Leaf)) { throw "missing Windows x64 bridge: $dll" }
+# The injected module ships beside the daemon so the runtime finds it without
+# a path. Prefer the freshly built winmm (embeds goq); the old 60KB prebuilt
+# bridge has no goq and is not a valid runtime for this daemon.
+$dllCandidates = @(
+    (Join-Path $root "build\winmm.dll"),
+    (Join-Path $root "native\prebuilt\windows-amd64\winmm.dll")
+)
+$dll = $null
+foreach ($cand in $dllCandidates) {
+    if ((Test-Path $cand -PathType Leaf) -and ((Get-Item $cand).Length -gt 1MB)) {
+        $dll = $cand
+        break
+    }
+}
+if (-not $dll) {
+    throw "missing current Windows x64 bridge (build\winmm.dll with goq). Rebuild with scripts\build-winmm.ps1 first."
+}
 Copy-Item $dll (Join-Path $out "bin\winmm.dll") -Force
-Write-Host "  bin\winmm.dll from native\prebuilt\windows-amd64"
+Write-Host "  bin\winmm.dll from $dll"
 Copy-Item (Join-Path $root "start.bat") (Join-Path $out "start.bat")
 
 # Media conversion and video probing require both tools. Fail the package if either

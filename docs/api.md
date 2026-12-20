@@ -25,25 +25,25 @@
 
 | 接口名 | 参数 | 返回 | 说明 |
 | --- | --- | --- | --- |
-| comment_qzone | target_uin(string, 可选) 说说作者 QQ 号，不填使用当前账号<br>tid(string, 必填) 说说 ID<br>content(string, 必填) 评论内容<br>comment_id(string, 可选) 一级父评论 ID，与 comment_uin 同时提供<br>comment_uin(string, 可选) 一级父评论作者 QQ 号，与 comment_id 同时提供<br>reply_uin(string, 可选) 楼中楼被回复者 QQ 号，与 reply_name 同时提供<br>reply_name(string, 可选) 楼中楼被回复者昵称，与 reply_uin 同时提供<br>images(string[], 可选) 图片数组，本地路径、Base64、Data URI 或 HTTP 地址<br>richval(string, 可选) 图片评论 richval | - | 评论说说 |
-| delete_qzone_msg | tid(string, 必填) 说说 ID | - | 删除说说 |
-| get_cookies | domain(string, 可选) 域名，默认 qzone.qq.com | - | 获取 QQ 空间登录 Cookies |
-| get_qzone_blocked_visitors | pos(integer, 可选) 起始位置，默认 0<br>num(integer, 可选) 条数，默认 20，上限 100<br>mod(integer, 可选) 访问模块维度，默认 0<br>clear(integer, 可选) 是否清除未读被挡标记，默认 0<br>fupdate(integer, 可选) 是否强制刷新，默认 1<br>cursor(string, 可选) 翻页游标 | - | 获取被挡访客（黄钻专属） |
-| get_qzone_feeds | page_num(integer, 可选) 页码，默认 1<br>count(integer, 可选) 每页条数，默认 10，上限 50<br>cursor(string, 可选) 翻页游标 | - | 获取好友动态 |
-| get_qzone_home_feeds | target_uin(string, 可选) 目标 QQ 号，不填使用当前账号<br>cursor(string, 可选) 翻页游标 | - | 获取主页动态 |
-| get_qzone_msg_detail | target_uin(string, 可选) 说说所属 QQ 号，不填使用当前账号<br>tid(string, 必填) 说说 ID<br>pos(integer, 可选) 评论起始位置，默认 0<br>num(integer, 可选) 评论条数，默认 20 | - | 获取说说详情 |
-| get_qzone_msg_list | target_uin(string, 可选) 目标 QQ 号，不填使用当前账号<br>pos(integer, 可选) 起始位置，默认 0<br>num(integer, 可选) 条数，默认 20，上限 100 | - | 获取说说列表 |
-| get_qzone_profile | target_uin(string, 可选) 目标 QQ 号，不填使用当前账号 | - | 获取 QQ 空间资料 |
-| get_qzone_public_feeds | cursor(string, 可选) 翻页游标 | - | 获取公域动态 |
-| get_qzone_visitors | type(string, 可选) 访客类型：normal 看过我的，blocked 被挡访客（黄钻专属），默认 normal<br>pos(integer, 可选) 起始位置，默认 0<br>num(integer, 可选) 条数，默认 20，上限 100<br>mask(integer, 可选) 来源过滤位掩码，默认 2<br>mod(integer, 可选) 访问模块维度，默认 0<br>clear(integer, 可选) 是否清除未读标记，默认 0<br>fupdate(integer, 可选) 是否强制刷新，默认 1<br>cursor(string, 可选) 翻页游标 | - | 获取空间访客 |
-| like_qzone | tid(string, 必填) 说说 ID<br>target_uin(string, 可选) 说说作者 QQ 号，不填使用当前账号<br>abstime(integer, 可选) 说说发布时间，秒级时间戳 | - | 给说说点赞 |
-| reply_qzone_comment | target_uin(string, 必填) 说说作者 QQ 号，兼容 host_uin<br>tid(string, 必填) 说说 ID<br>content(string, 必填) 回复内容<br>comment_id(string, 必填) 评论 ID<br>comment_uin(string, 必填) 被回复者 QQ 号<br>reply_uin(string, 可选) 楼中楼被回复者 QQ 号<br>reply_name(string, 可选) 楼中楼被回复者昵称 | - | 回复说说评论 |
-| send_qzone_msg | content(string, 必填) 说说内容<br>ugc_right(integer, 可选) 可见范围，1 所有人，4 好友，64 仅自己可见<br>target_uins(string[], 可选) 部分可见时的 QQ 号列表<br>publish_time(integer, 可选) 定时发布 Unix 时间戳（秒），与 delay 互斥<br>delay(integer, 可选) 延迟发布秒数，与 publish_time 互斥 | - | 发表文字说说，默认仅自己可见 |
-| send_qzone_msg_full | content(string, 必填) 说说内容<br>richvals(string[], 可选) 上传图片返回的 richval 列表<br>ugc_right(integer, 可选) 可见范围，默认仅自己可见 | - | 发表带图片的说说 |
-| set_qzone_like | target_uin(string, 必填) 说说作者 QQ 号<br>tid(string, 必填) 说说 ID<br>like(boolean, 可选) 是否点赞，默认 true<br>abstime(integer, 可选) 说说发布时间，秒级时间戳 | - | 给说说点赞或取消点赞 |
-| set_qzone_msg_right | tid(string, 必填) 说说 ID<br>ugc_right(integer, 必填) 可见范围<br>target_uins(string[], 可选) 部分可见或不可见时的 QQ 号列表 | - | 修改说说可见范围 |
-| unlike_qzone | tid(string, 必填) 说说 ID<br>target_uin(string, 可选) 说说作者 QQ 号，不填使用当前账号<br>abstime(integer, 可选) 说说发布时间，秒级时间戳 | - | 取消说说点赞 |
-| upload_qzone_image | file(string, 必填) 本地路径、Base64、Data URI 或 HTTP 地址 | - | 上传 QQ 空间图片 |
+| comment_qzone | target_uin(string, 可选) 说说作者 QQ 号，不填使用当前账号<br>tid(string, 必填) 说说 ID<br>content(string, 必填) 评论内容<br>comment_id(string, 可选) 一级父评论 ID，与 comment_uin 同时提供<br>comment_uin(string, 可选) 一级父评论作者 QQ 号，与 comment_id 同时提供<br>reply_uin(string, 可选) 楼中楼被回复者 QQ 号，与 reply_name 同时提供<br>reply_name(string, 可选) 楼中楼被回复者昵称，与 reply_uin 同时提供<br>images(string[], 可选) 图片数组，本地路径、Base64、Data URI 或 HTTP 地址<br>richval(string, 可选) 图片评论 richval | { comment_id, parent_comment_id, parent_comment_uin } | 评论说说 |
+| delete_qzone_msg | tid(string, 必填) 说说 ID | { code, message } | 删除说说 |
+| get_cookies | domain(string, 可选) 域名或 URL，默认 qzone.qq.com；其他域名读取 QQ 会话 Cookies，不回退 QQ 空间 | { cookies, bkn } | 获取指定域名的 Cookies（默认 QQ 空间） |
+| get_qzone_blocked_visitors | pos(integer, 可选) 起始位置，默认 0<br>num(integer, 可选) 条数，默认 20，上限 100<br>mod(integer, 可选) 访问模块维度，默认 0<br>clear(integer, 可选) 是否清除未读标记，默认 0<br>fupdate(integer, 可选) 是否强制刷新，默认 1<br>cursor(string, 可选) 翻页游标 | { total, today_count, visitors: [{ uin, nickname, time, online, yellow, supervip, mod, src, flag }], has_more, next_cursor, modvisitcount, calvisitcount, qzone_vip } | 获取被挡访客（黄钻专属） |
+| get_qzone_feeds | page_num(integer, 可选) 页码，默认 1<br>count(integer, 可选) 每页条数，默认 10，上限 50<br>cursor(string, 可选) 翻页游标 | { feeds: [{ uin, nickname, time, appid, key, html, tid, content, content_complete, images, like_count, comment_count }], has_more, next_cursor } | 获取好友动态 |
+| get_qzone_home_feeds | target_uin(string, 可选) 目标 QQ 号，不填使用当前账号<br>cursor(string, 可选) 翻页游标 | { feeds: [cell], has_more, next_cursor } | 获取主页动态 |
+| get_qzone_msg_detail | target_uin(string, 可选) 说说所属 QQ 号，不填使用当前账号<br>tid(string, 必填) 说说 ID<br>pos(integer, 可选) 评论起始位置，默认 0<br>num(integer, 可选) 评论条数，默认 20 | { tid, uin, content, time, images, comment_num, comments: [{ uin, name, time, content, comment_id, replies: [{ uin, name, time, content, comment_id, parent_comment_id, parent_comment_uin }] }] } | 获取说说详情 |
+| get_qzone_msg_list | target_uin(string, 可选) 目标 QQ 号，不填使用当前账号<br>pos(integer, 可选) 起始位置，默认 0<br>num(integer, 可选) 条数，默认 20，上限 100 | { total, pos, num, msglist: [{ tid, content, time, comment_num, is_private, images }] } | 获取说说列表 |
+| get_qzone_profile | target_uin(string, 可选) 目标 QQ 号，不填使用当前账号 | { name, description, avatar, signature, uin } | 获取 QQ 空间资料 |
+| get_qzone_public_feeds | cursor(string, 可选) 翻页游标 | { feeds: [cell], has_more, next_cursor } | 获取公域动态 |
+| get_qzone_visitors | type(string, 可选) 访客类型：normal 看过我的，blocked 被挡访客（黄钻专属），默认 normal<br>pos(integer, 可选) 起始位置，默认 0<br>num(integer, 可选) 条数，默认 20，上限 100<br>mask(integer, 可选) 来源过滤位掩码，默认 2<br>mod(integer, 可选) 访问模块维度，默认 0<br>clear(integer, 可选) 是否清除未读标记，默认 0<br>fupdate(integer, 可选) 是否强制刷新，默认 1<br>cursor(string, 可选) 翻页游标 | { total, today_count, visitors: [{ uin, nickname, time, online, yellow, supervip, mod, src, flag }], has_more, next_cursor, modvisitcount, calvisitcount, qzone_vip } | 获取空间访客 |
+| like_qzone | tid(string, 必填) 说说 ID<br>target_uin(string, 可选) 说说作者 QQ 号，不填使用当前账号<br>abstime(integer, 可选) 说说发布时间，秒级时间戳 | { code, message } | 给说说点赞 |
+| reply_qzone_comment | target_uin(string, 必填) 说说作者 QQ 号，兼容 host_uin<br>tid(string, 必填) 说说 ID<br>content(string, 必填) 回复内容<br>comment_id(string, 必填) 评论 ID<br>comment_uin(string, 必填) 被回复者 QQ 号<br>reply_uin(string, 可选) 楼中楼被回复者 QQ 号<br>reply_name(string, 可选) 楼中楼被回复者昵称 | { comment_id, parent_comment_id, parent_comment_uin } | 回复说说评论 |
+| send_qzone_msg | content(string, 必填) 说说内容<br>ugc_right(integer, 可选) 可见范围，1 所有人，4 好友，64 仅自己可见<br>target_uins(string[], 可选) 部分可见时的 QQ 号列表<br>publish_time(integer, 可选) 定时发布 Unix 时间戳（秒），与 delay 互斥<br>delay(integer, 可选) 延迟发布秒数，与 publish_time 互斥 | { tid, time } | 发表文字说说，默认仅自己可见 |
+| send_qzone_msg_full | content(string, 必填) 说说内容<br>richvals(string[], 可选) 上传图片返回的 richval 列表<br>ugc_right(integer, 可选) 可见范围，默认仅自己可见 | { code, tid, t1_tid, t1_time } | 发表带图片的说说 |
+| set_qzone_like | target_uin(string, 必填) 说说作者 QQ 号<br>tid(string, 必填) 说说 ID<br>like(boolean, 可选) 是否点赞，默认 true<br>abstime(integer, 可选) 说说发布时间，秒级时间戳 | { code, message } | 给说说点赞或取消点赞 |
+| set_qzone_msg_right | tid(string, 必填) 说说 ID<br>ugc_right(integer, 必填) 可见范围<br>target_uins(string[], 可选) 部分可见或不可见时的 QQ 号列表 | { tid, ugc_right, target_uins, confirmed } | 修改说说可见范围 |
+| unlike_qzone | tid(string, 必填) 说说 ID<br>target_uin(string, 可选) 说说作者 QQ 号，不填使用当前账号<br>abstime(integer, 可选) 说说发布时间，秒级时间戳 | { code, message } | 取消说说点赞 |
+| upload_qzone_image | file(string, 必填) 本地路径、Base64、Data URI 或 HTTP 地址 | { code, data: { url, richval, pic_id } } | 上传 QQ 空间图片 |
 
 ## 信息
 

@@ -26,6 +26,11 @@ func Inject(uint32, string) error {
 	return fmt.Errorf("qq: host injection is only implemented on windows")
 }
 
+// InjectAttach is unsupported on this platform.
+func InjectAttach(uint32, string) error {
+	return fmt.Errorf("qq: host injection is only implemented on windows")
+}
+
 // DialPipe is unsupported on this platform.
 func DialPipe(string, int) (session.Conn, error) {
 	return nil, fmt.Errorf("qq: named pipes are only implemented on windows")

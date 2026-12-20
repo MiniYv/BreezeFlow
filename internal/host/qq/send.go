@@ -61,11 +61,11 @@ type Service struct {
 	cacheDirty bool
 	videoMu    sync.Mutex
 	forwardMu  sync.Mutex
-	// echoMu guards echoWaiters/echoSubbed; the echo waiter routes onAddSendMsg
-	// events to in-flight non-media sends.
+	// echoMu guards waiters for onAddSendMsg fast confirmation.
 	echoMu      sync.Mutex
 	echoWaiters map[echoKey][]*echoWaiter
 	echoSubbed  bool
+
 	// fileMeta caches file_id -> {busid, parent folder} learned from listings.
 	fileMeta sync.Map
 	// sentFiles maps an uploaded file element back to its staged local path so
@@ -201,16 +201,10 @@ func (s *Service) SetQQAvatar(ctx context.Context, path string) error {
 	return nil
 }
 
-// QzoneCookies returns the filtered Electron cookie store for Qzone auth.
+// QzoneCookies is retained for the credential-source interface; Qzone auth
+// now comes from the native jump/pskey provider instead of a cookie store.
 func (s *Service) QzoneCookies(ctx context.Context) (map[string]string, error) {
-	var out map[string]string
-	if err := s.Call("qzoneCookies").Do(ctx, &out); err != nil {
-		return nil, err
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("qq: empty qzone cookie store")
-	}
-	return out, nil
+	return nil, fmt.Errorf("qq: native qzone cookie store disabled")
 }
 
 // QzoneClientKey returns the short-lived client key from QQ's login service.
@@ -463,8 +457,10 @@ func (s *Service) ResolveUID(uin string) (string, error) {
 // (5 was observed for a duplicate msgId), so the caller must check it rather
 // than treat "the call returned" as success.
 type sendReply struct {
-	Result int    `json:"result"`
-	ErrMsg string `json:"errMsg"`
+	Result    int    `json:"result"`
+	ErrMsg    string `json:"errMsg"`
+	MsgID     string `json:"msgId"`
+	SendToken string `json:"sendToken"`
 }
 
 // Sent describes a message that QQ accepted.
@@ -578,9 +574,6 @@ func (s *Service) SendElements(ctx context.Context, chatType int, peer string, e
 		sent.MessageID = time.Now().UnixNano() / 1000
 		return sent, nil
 	}
-	// Non-media send: the goq atom is fire-and-forget now, so confirm delivery
-	// from the onAddSendMsg echo (with a bounded recentMsgs fallback) instead of
-	// awaiting QQ's promise. message_id stays a local timestamp either way.
 	id, err := s.sendTextConfirmed(ctx, chatType, peer, elems)
 	if err != nil {
 		return nil, err
