@@ -54,6 +54,13 @@ func (a *auditLog) record(info auditInfo, result string, retcode int) {
 		entry.Debugf("%s", text)
 		return
 	}
+	if retcode == model.RetUnknownAction {
+		// Unregistered names are scanners or typos, not policy violations; they
+		// would flood the console on any internet-exposed endpoint. Keep them
+		// debug-only, the structured audit row stays for the panel.
+		entry.Debugf("%s", text)
+		return
+	}
 	entry.Warnf("%s", text)
 }
 

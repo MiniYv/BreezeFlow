@@ -24,6 +24,7 @@ func TestLoadCachePolicyAndCoordinator(t *testing.T) {
 	}
 	log := obs.New(obs.Warn, 50, io.Discard)
 	m := New(log, dir, "test")
+	t.Cleanup(func() { m.StopAll(context.Background()) })
 	m.configPath = cfgPath
 
 	def := m.CachePolicy()

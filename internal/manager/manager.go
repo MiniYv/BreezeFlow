@@ -46,6 +46,9 @@ type Manager struct {
 	// registerAccount persists a discovered account; set by the composition
 	// root (manager must not import config).
 	registerAccount func(uin int64, nickname, profileDir string) error
+
+	// auditLog is the dedicated audit-file logger (shared ring, own file sink).
+	auditLog *obs.Logger
 }
 
 func New(root *obs.Logger, dataDir, version string) *Manager {
@@ -53,7 +56,14 @@ func New(root *obs.Logger, dataDir, version string) *Manager {
 		log: root, dataDir: dataDir, configPath: "obrt.json", version: version, started: time.Now(),
 		insts: map[string]*instance{}, used: map[int]string{},
 	}
-	svc, err := permission.NewService(permission.Options{Log: root, Actions: m.actionCatalog})
+	// The audit channel writes its own daily file but shares the ring/console,
+	// so the panel can list audits separately while failures land in audit.log.
+	auditLog := root
+	if dataDir != "" {
+		auditLog = root.WithFileSink(filepath.Join(dataDir, "audit.log"), "")
+	}
+	m.auditLog = auditLog
+	svc, err := permission.NewService(permission.Options{Log: root, AuditLog: auditLog, Actions: m.actionCatalog})
 	if err != nil && root != nil {
 		root.Warnf("permission init: %v", err)
 	}
@@ -175,6 +185,9 @@ func (m *Manager) StopAll(ctx context.Context) {
 	if m.goqWatchDone != nil {
 		close(m.goqWatchDone)
 		m.goqWatchDone = nil
+	}
+	if m.auditLog != nil {
+		m.auditLog.CloseFile()
 	}
 	m.mu.RLock()
 	ids := append([]string(nil), m.order...)

@@ -99,6 +99,10 @@ type Options struct {
 	Actions func() []model.PermissionActionInfo
 	Now     func() time.Time
 	Wait    time.Duration
+	// AuditLog, when set, is a logger whose file sink is the dedicated audit
+	// file. It shares the ring/console with Log but writes its own daily file,
+	// so the panel can show audits separately and failures land in audit.log.
+	AuditLog *obs.Logger
 }
 
 // Request is one action authorization request handed to the guard.

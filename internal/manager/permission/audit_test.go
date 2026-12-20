@@ -148,7 +148,7 @@ func TestAuditUnknownActionRecorded(t *testing.T) {
 
 
 func TestAuditUnknownActionWordingDoesNotSayGroupDisabled(t *testing.T) {
-	log := obs.New(obs.Warn, 4000, io.Discard)
+	log := obs.New(obs.Debug, 4000, io.Discard)
 	svc, _ := newTestService(t, Options{Log: log, Now: newFakeClock().Now, Wait: 60 * time.Millisecond})
 	ctx := model.WithPrincipal(context.Background(), externalPrincipal("i1", "ws", DefaultGroupID))
 	svc.AuditUnknown(ctx, "i1", "fetch_sys_faces", map[string]json.RawMessage{})

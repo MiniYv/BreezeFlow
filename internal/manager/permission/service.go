@@ -45,9 +45,13 @@ func NewService(opts Options) (*Service, error) {
 	if opts.Actions != nil {
 		st.SetActionCatalog(opts.Actions)
 	}
+	auditLog := opts.AuditLog
+	if auditLog == nil {
+		auditLog = opts.Log
+	}
 	s := &Service{
 		log: opts.Log, actions: opts.Actions, limiter: newRateLimiter(),
-		conc: newConcurrencyManager(), audit: newAuditLog(opts.Log, opts.Now),
+		conc: newConcurrencyManager(), audit: newAuditLog(auditLog, opts.Now),
 		now: opts.Now, wait: opts.Wait,
 		instances: map[string]model.ConcurrencyLimit{},
 		policies:  map[string]EndpointPolicy{},

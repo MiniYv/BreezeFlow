@@ -11,9 +11,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// RetentionDays is how many days a rotated log file is kept before deletion.
+// Every channel (system, instance, audit) shares this one value; only the file
+// names differ.
+const RetentionDays = 30
 
 // fileSink writes one line per entry and rotates when the local date changes.
 type fileSink struct {
@@ -71,7 +78,8 @@ func (s *fileSink) stampedPath(day string) string {
 
 // rotateIfNeededLocked retires the active file if it belongs to an earlier day.
 // The rename only happens when the active file exists and is not empty, so a
-// fresh install does not produce empty dated files.
+// fresh install does not produce empty dated files. After a rotation the stale
+// day files beyond RetentionDays are pruned.
 func (s *fileSink) rotateIfNeededLocked() {
 	if s.f != nil {
 		s.f.Close()
@@ -85,6 +93,41 @@ func (s *fileSink) rotateIfNeededLocked() {
 		_ = os.Rename(s.activePath(), s.stampedPath(s.date))
 	}
 	s.date = now
+	s.pruneLocked()
+}
+
+// pruneLocked deletes rotated files older than RetentionDays. It matches only
+// this sink's own <stem>-YYYY-MM-DD[.ext] files, never the active one.
+func (s *fileSink) pruneLocked() {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	ext := filepath.Ext(s.base)
+	stem := s.base[:len(s.base)-len(ext)]
+	prefix := stem + "-"
+	cutoff := time.Now().AddDate(0, 0, -RetentionDays).Format("2006-01-02")
+	var stale []string
+	for _, e := range entries {
+		name := e.Name()
+		if name == s.base || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rest := strings.TrimSuffix(name[len(prefix):], ext)
+		// Names are YYYY-MM-DD (10 chars) or YYYY-MM-DD-NNN; the date is the
+		// leading 10 characters.
+		if len(rest) > 10 {
+			rest = rest[:10]
+		}
+		if len(rest) != 10 || rest >= cutoff {
+			continue
+		}
+		stale = append(stale, filepath.Join(s.dir, name))
+	}
+	sort.Strings(stale)
+	for _, p := range stale {
+		_ = os.Remove(p)
+	}
 }
 
 // write appends one rendered line, rotating first if the day changed.

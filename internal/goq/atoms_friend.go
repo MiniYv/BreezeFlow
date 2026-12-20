@@ -2197,14 +2197,21 @@ func (a *friendAtom) buddyLike(params json.RawMessage) (any, error) {
 	if count == 0 {
 		count = 1
 	}
+	friendUid := argString(args, 0)
 	pl, err := a.profileLikeService()
 	diagLog(fmt.Sprintf("buddyLike service cost=%dms", time.Since(t0).Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
+	if pl == 0 {
+		return nil, fmt.Errorf("buddyLike: profileLikeService is nil")
+	}
+	if friendUid == "" {
+		return nil, fmt.Errorf("buddyLike: empty friendUid (target uid not resolved)")
+	}
 	t1 := time.Now()
 	objJSON, err := json.Marshal(map[string]any{
-		"friendUid":       argString(args, 0),
+		"friendUid":       friendUid,
 		"sourceId":        71,
 		"doLikeCount":     count,
 		"doLikeTollCount": 0,
@@ -2217,15 +2224,21 @@ func (a *friendAtom) buddyLike(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if obj == 0 {
+		return nil, fmt.Errorf("buddyLike: fromJSON returned nil object")
+	}
 	t2 := time.Now()
 	// setBuddyProfileLike answers {result, errMsg, succCounts} synchronously; the
 	// 10ms heartbeat + FNAwait removed the submitC stall that once made this
 	// await hang 34s, so await it to surface the real like count and the daily
 	// limit errMsg (instead of fire-and-forget's constant succCounts=0).
 	r, rerr := a.ser.callAndSer(pl, "setBuddyProfileLike", obj)
+	if rerr != nil {
+		return nil, fmt.Errorf("buddyLike: callAndSer(pl=%d obj=%d uid=%q): %w", uintptr(pl), uintptr(obj), friendUid, rerr)
+	}
 	if b, jerr := json.Marshal(r); jerr == nil {
 		diagLog(fmt.Sprintf("buddyLike callAndSer result=%s", string(b)))
 	}
 	diagLog(fmt.Sprintf("buddyLike callAndSer cost=%dms", time.Since(t2).Milliseconds()))
-	return r, rerr
+	return r, nil
 }

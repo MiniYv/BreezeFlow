@@ -141,9 +141,12 @@ func parseStickerRows(raw []byte) ([]stickerRow, error) {
 	return rows, nil
 }
 
+// stickerLog is send-path telemetry for the sticker polling/confirmation loop.
+// It stays at debug: the send itself already answers through the action retcode,
+// so this per-row polling noise never belongs on the operator console.
 func (s *Service) stickerLog(format string, args ...any) {
 	if s.log != nil {
-		s.log.Infof(format, args...)
+		s.log.Debugf(format, args...)
 	}
 }
 

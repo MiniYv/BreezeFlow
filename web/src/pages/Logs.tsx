@@ -32,6 +32,7 @@ export default function Logs() {
   const { t, messages } = useLocale();
   const { instanceId, setInstanceId } = useInstanceScope();
   const [level, setLevel] = useState("info");
+  const [channel, setChannel] = useState<"all" | "system" | "audit">("all");
   const [rows, setRows] = useState<LogEntry[]>([]);
   const [follow, setFollow] = useState(true);
   const [live, setLive] = useState(false);
@@ -175,6 +176,18 @@ export default function Logs() {
             ))}
           </select>
 
+          <select
+            value={channel}
+            data-testid="logs-channel"
+            aria-label={t("logs.filters.channel")}
+            onChange={(event) => setChannel(event.target.value as "all" | "system" | "audit")}
+            className="rounded-lg border border-black/10 bg-white px-3 py-1.5 text-sm outline-none"
+          >
+            <option value="all">{t("logs.channel.all")}</option>
+            <option value="system">{t("logs.channel.system")}</option>
+            <option value="audit">{t("logs.channel.audit")}</option>
+          </select>
+
           <Button size="sm" variant="ghost" onClick={() => setFollow((prev) => !prev)}>
             {follow ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
             {t("logs.filters.follow")}
@@ -190,11 +203,16 @@ export default function Logs() {
             <p className="py-8 text-center text-sm text-flow-mute">{t("logs.empty")}</p>
           ) : (
             <ul className="space-y-1 font-mono text-xs">
-              {rows.map((row) => (
-                <li key={`${row.id}-${row.time}`} className={lineTone(row)}>
-                  {row.line || `${new Date(row.time).toLocaleTimeString()} ${row.level} ${row.msg}`}
-                </li>
-              ))}
+              {rows
+                .filter(
+                  (row) =>
+                    channel === "all" || (channel === "audit") === (row.scope === "audit"),
+                )
+                .map((row) => (
+                  <li key={`${row.id}-${row.time}`} className={lineTone(row)}>
+                    {row.line || `${new Date(row.time).toLocaleTimeString()} ${row.level} ${row.msg}`}
+                  </li>
+                ))}
             </ul>
           )}
         </div>

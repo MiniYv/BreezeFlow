@@ -33,9 +33,10 @@ func (e *Engine) Execute(ctx context.Context, req model.ActionRequest) (res mode
 			e.perm.AuditUnknown(ctx, e.cfg.InstanceID, req.Action, req.Params)
 		}
 		// An unknown name used to bump the counter with no log line, so a panel
-		// number could not be traced back to anything. Name it here.
+		// number could not be traced back to anything. Name it here, but at
+		// debug: an internet-exposed endpoint sees these from scanners in bulk.
 		if e.log != nil {
-			e.log.Warnf("action %s failed retcode=%d wording=%q (not registered)",
+			e.log.Debugf("action %s failed retcode=%d wording=%q (not registered)",
 				req.Action, model.RetUnknownAction, "unknown action")
 		}
 		return model.Fail(model.RetUnknownAction, "unknown action: %s", req.Action).WithEcho(req.Echo)

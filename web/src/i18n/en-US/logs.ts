@@ -1,11 +1,13 @@
 export default {
-  title: "Live logs",
+
+  channel: { all: "All", system: "System", audit: "Audit" },  title: "Live logs",
   subtitle: "Records held in the ring buffer",
   filters: {
     level: "Level",
     scope: "Scope",
     keyword: "Keyword",
     keywordPlaceholder: "Search log text",
+    channel: "Channel",
     follow: "Follow",
   },
   stream: {
