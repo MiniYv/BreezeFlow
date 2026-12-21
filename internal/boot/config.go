@@ -3,6 +3,7 @@ package boot
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -307,6 +308,15 @@ func Load(path string) (*FileConfig, error) {
 	return c, nil
 }
 
+// listener is one address the runtime will bind. The primary HTTP/WS slots, the
+// servers list and the panel are collected into one set so an overlap is
+// reported at load time instead of as a bind error halfway through startup.
+type listener struct {
+	what string
+	host string
+	port int
+}
+
 func (c *FileConfig) Validate() error {
 	if c.WebUI.Port <= 0 || c.WebUI.Port > 65535 {
 		return fmt.Errorf("boot: webui.port out of range: %d", c.WebUI.Port)
@@ -318,8 +328,32 @@ func (c *FileConfig) Validate() error {
 	if c.WebUI.Token != "" && !isLoopbackHost(c.WebUI.Host) && len(c.WebUI.Token) < 8 {
 		return fmt.Errorf("boot: webui.host %q is not loopback and the token is too short", c.WebUI.Host)
 	}
+	if err := validateLog(c.Log); err != nil {
+		return err
+	}
+
+	var listeners []listener
+	addListener := func(l listener) error {
+		if l.port == 0 {
+			// Port 0 asks the kernel for a free port, so it cannot collide.
+			return nil
+		}
+		for _, prev := range listeners {
+			if listenerOverlap(prev, l) {
+				return fmt.Errorf("boot: %s and %s both bind %s",
+					prev.what, l.what, net.JoinHostPort(l.host, strconv.Itoa(l.port)))
+			}
+		}
+		listeners = append(listeners, l)
+		return nil
+	}
+	if c.WebUI.Enabled {
+		if err := addListener(listener{what: "webui", host: c.WebUI.Host, port: c.WebUI.Port}); err != nil {
+			return err
+		}
+	}
+
 	seenID := map[string]bool{}
-	seenPort := map[int]string{}
 	for _, inst := range c.Instances {
 		if inst.ID == "" {
 			return fmt.Errorf("boot: instance id is required")
@@ -328,32 +362,152 @@ func (c *FileConfig) Validate() error {
 			return fmt.Errorf("boot: duplicate instance id %q", inst.ID)
 		}
 		seenID[inst.ID] = true
-		for _, p := range []struct {
-			port int
-			name string
-		}{{inst.OneBot.HTTP.Port, "http"}, {inst.OneBot.WS.Port, "ws"}} {
-			if p.port == 0 {
-				continue
-			}
-			if p.port < 0 || p.port > 65535 {
-				return fmt.Errorf("boot: instance %s %s.port out of range: %d", inst.ID, p.name, p.port)
-			}
-			if owner, ok := seenPort[p.port]; ok {
-				return fmt.Errorf("boot: port %d used by both %s and %s", p.port, owner, inst.ID)
-			}
-			seenPort[p.port] = inst.ID
-		}
-		if inst.Qzone.RequestTimeoutMs < 100 || inst.Qzone.RequestTimeoutMs > 120000 {
-			return fmt.Errorf("boot: instance %s qzone.requestTimeoutMs out of range", inst.ID)
-		}
-		if inst.Qzone.CredentialTtlSec < 1 || inst.Qzone.CredentialTtlSec > 3600 {
-			return fmt.Errorf("boot: instance %s qzone.credentialTtlSec out of range", inst.ID)
-		}
-		if inst.Qzone.PollIntervalSec < 10 || inst.Qzone.PollIntervalSec > 86400 {
-			return fmt.Errorf("boot: instance %s qzone.pollIntervalSec out of range", inst.ID)
+		if err := validateInstance(inst, addListener); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateLog(c LogConfig) error {
+	switch strings.ToLower(strings.TrimSpace(c.Level)) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("boot: log.level %q is not one of debug|info|warn|error", c.Level)
+	}
+	if c.RingSize < 0 || c.RingSize > 200000 {
+		return fmt.Errorf("boot: log.ringSize out of range: %d", c.RingSize)
+	}
+	return nil
+}
+
+// validateInstance checks the fields that used to surface only when the
+// instance started: an unknown source kind, a missing injector path, or a
+// server entry that cannot be dialled. Finding them at load time keeps the
+// error next to the config key instead of a half-started runtime.
+func validateInstance(inst InstanceConfig, addListener func(listener) error) error {
+	where := "instance " + inst.ID
+	switch inst.Source.Kind {
+	case "", "tcp", "fake":
+	case "unix":
+		if inst.Source.Addr == "" {
+			return fmt.Errorf("boot: %s source.kind unix requires source.addr", where)
+		}
+	case "stdio":
+		if inst.Source.Addr == "" {
+			return fmt.Errorf("boot: %s source.kind stdio requires source.addr", where)
+		}
+	case "qq":
+		if inst.Source.DLLPath == "" {
+			return fmt.Errorf("boot: %s source.kind qq requires source.dllPath", where)
+		}
+	default:
+		return fmt.Errorf("boot: %s source.kind %q is not one of tcp|unix|stdio|qq|fake", where, inst.Source.Kind)
+	}
+	if inst.Source.MaxFrameBytes != 0 && (inst.Source.MaxFrameBytes < 512 || inst.Source.MaxFrameBytes > 64<<20) {
+		return fmt.Errorf("boot: %s source.maxFrameBytes out of range: %d", where, inst.Source.MaxFrameBytes)
+	}
+	if inst.OneBot.CommandTimeoutMs != 0 && (inst.OneBot.CommandTimeoutMs < 1000 || inst.OneBot.CommandTimeoutMs > 600000) {
+		return fmt.Errorf("boot: %s onebot.commandTimeoutMs out of range: %d", where, inst.OneBot.CommandTimeoutMs)
+	}
+
+	httpCfg := inst.OneBot.HTTP
+	if httpCfg.Port < 0 || httpCfg.Port > 65535 {
+		return fmt.Errorf("boot: %s onebot.http.port out of range: %d", where, httpCfg.Port)
+	}
+	if httpCfg.MaxBody != 0 && (httpCfg.MaxBody < 1024 || httpCfg.MaxBody > 512<<20) {
+		return fmt.Errorf("boot: %s onebot.http.maxBodyBytes out of range: %d", where, httpCfg.MaxBody)
+	}
+	if httpCfg.Enabled {
+		if err := addListener(listener{what: where + " onebot.http", host: httpCfg.Host, port: httpCfg.Port}); err != nil {
+			return err
+		}
+	}
+
+	wsCfg := inst.OneBot.WS
+	if wsCfg.Port < 0 || wsCfg.Port > 65535 {
+		return fmt.Errorf("boot: %s onebot.ws.port out of range: %d", where, wsCfg.Port)
+	}
+	if wsCfg.MaxPayload != 0 && (wsCfg.MaxPayload < 1024 || wsCfg.MaxPayload > 512<<20) {
+		return fmt.Errorf("boot: %s onebot.ws.maxPayloadBytes out of range: %d", where, wsCfg.MaxPayload)
+	}
+	if wsCfg.Enabled {
+		if err := addListener(listener{what: where + " onebot.ws", host: wsCfg.Host, port: wsCfg.Port}); err != nil {
+			return err
+		}
+	}
+
+	seenServer := map[string]bool{}
+	for _, srv := range inst.OneBot.Servers {
+		label := fmt.Sprintf("%s servers[%s]", where, srv.ID)
+		if srv.ID == "" {
+			return fmt.Errorf("boot: %s servers entry has no id", where)
+		}
+		if seenServer[srv.ID] {
+			return fmt.Errorf("boot: %s duplicate server id %q", where, srv.ID)
+		}
+		seenServer[srv.ID] = true
+		switch srv.Kind {
+		case "http", "ws-server", "ws-client", "http-client":
+		default:
+			return fmt.Errorf("boot: %s kind %q is not one of http|ws-server|ws-client|http-client", label, srv.Kind)
+		}
+		switch srv.Role {
+		case "", "Api", "Event", "Universal":
+		default:
+			return fmt.Errorf("boot: %s role %q is not one of Api|Event|Universal", label, srv.Role)
+		}
+		if srv.Kind == "ws-client" && strings.TrimSpace(srv.Target) == "" {
+			return fmt.Errorf("boot: %s ws-client requires target", label)
+		}
+		if srv.Port < 0 || srv.Port > 65535 {
+			return fmt.Errorf("boot: %s port out of range: %d", label, srv.Port)
+		}
+		if srv.MaxPayload != 0 && (srv.MaxPayload < 1024 || srv.MaxPayload > 512<<20) {
+			return fmt.Errorf("boot: %s maxPayloadBytes out of range: %d", label, srv.MaxPayload)
+		}
+		if srv.MaxBody != 0 && (srv.MaxBody < 1024 || srv.MaxBody > 512<<20) {
+			return fmt.Errorf("boot: %s maxBodyBytes out of range: %d", label, srv.MaxBody)
+		}
+		// Entries with id http/ws mirror a primary slot: the loader builds those
+		// from onebot.http/ws and skips the copy, so counting it here would flag
+		// every config the panel ever saved as a self-conflict.
+		if srv.ID == "http" || srv.ID == "ws" {
+			continue
+		}
+		if srv.Enabled && (srv.Kind == "http" || srv.Kind == "ws-server") {
+			if err := addListener(listener{what: label, host: srv.Host, port: srv.Port}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// listenerOverlap reports whether two bind addresses can never be held at the
+// same time. An empty or 0.0.0.0 host is every interface, so it overlaps
+// everything on that port; otherwise the hosts must match exactly, which keeps
+// 127.0.0.1:3000 and 192.168.1.5:3000 legal.
+func listenerOverlap(a, b listener) bool {
+	if a.port != b.port {
+		return false
+	}
+	ha, hb := normalizeBindHost(a.host), normalizeBindHost(b.host)
+	if ha == "*" || hb == "*" {
+		return true
+	}
+	return ha == hb
+}
+
+func normalizeBindHost(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch h {
+	case "", "0.0.0.0", "::", "[::]":
+		return "*"
+	case "localhost":
+		return "127.0.0.1"
+	}
+	return h
 }
 
 func (c *FileConfig) Save(path string) error {
