@@ -54,6 +54,8 @@ export PATH="/usr/local/go/bin:$PATH"
 export GOCACHE="${GOCACHE:-$ROOT/.build/gocache}"
 export GOMODCACHE="${GOMODCACHE:-$ROOT/.build/gomod}"
 export GOFLAGS=-mod=mod
+echo "[docs] generating docs/api.md from the action registry"
+"$GO_BIN" run ./cmd/genapidocs
 # The version baked in here is what the panel and the OneBot version query
 # report, so it must match the archive name. Generated configs leave the
 # version empty, keeping this value in effect.

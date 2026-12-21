@@ -1,0 +1,44 @@
+name: breezeflow
+
+services:
+  breezeflow:
+    image: breezeflow:${TAG:-latest}
+    pull_policy: never
+    restart: unless-stopped
+    # Share the host PID namespace so account discovery can see QQ processes.
+    pid: host
+    ports:
+      - "127.0.0.1:${WEBUI_PORT:-9420}:9420"
+      # OneBot listeners are disabled by default; enable a port in the panel or
+      # in config/instances/<id>/instance.json, then add the matching mapping:
+      # - "127.0.0.1:${HTTP_PORT:-3000}:3000"
+      # - "127.0.0.1:${WS_PORT:-3001}:3001"
+    environment:
+      OBRT_WEBUI_HOST: "0.0.0.0"
+      OBRT_WEBUI_PORT: "9420"
+      OBRT_WEBUI_TOKEN: "${WEBUI_TOKEN:-}"
+      OBRT_DATA_DIR: "/opt/breezeflow/data"
+      OBRT_LOG_LEVEL: "${LOG_LEVEL:-info}"
+      BF_GOQ_SOCK: "/run/breezeflow/goq.sock"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - bf-data:/opt/breezeflow/data
+      - ./config:/opt/breezeflow/config
+      - /run/breezeflow:/run/breezeflow
+      - ${QQ_PROFILE_DIR:-/root/obrt-work/.runtime/.config/QQ}:${QQ_PROFILE_DIR:-/root/obrt-work/.runtime/.config/QQ}:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -m 4 http://127.0.0.1:9420/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    # obrtd logs go to stdout/stderr (docker logs/compose logs work directly);
+    # keep the json-file driver bounded on long-running hosts.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  bf-data:

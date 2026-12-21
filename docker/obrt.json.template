@@ -1,0 +1,61 @@
+{
+  "version": "",
+  "dataDir": "${DATA_DIR}",
+  "webui": {
+    "enabled": true,
+    "host": "${WEBUI_HOST}",
+    "port": ${WEBUI_PORT},
+    "openBrowser": false,
+    "token": "",
+    "mcpEnabled": false,
+    "mcpToken": ""
+  },
+  "log": {
+    "level": "${LOG_LEVEL}",
+    "ringSize": 2000
+  },
+  "instances": [
+    {
+      "id": "qq",
+      "enabled": true,
+      "identity": {
+        "uin": 0,
+        "nickname": ""
+      },
+      "qzone": {
+        "enabled": true,
+        "requestTimeoutMs": 15000,
+        "credentialTtlSec": 300,
+        "pollEnabled": false,
+        "pollIntervalSec": 60
+      },
+      "source": {
+        "kind": "qq",
+        "autoInject": false,
+        "injectMode": "external",
+        "processName": "qq",
+        "pipeName": "breezeflow24",
+        "maxFrameBytes": 1048576
+      },
+      "onebot": {
+        "messageFormat": "array",
+        "reportSelfMessage": true,
+        "commandTimeoutMs": 90000,
+        "http": {
+          "enabled": false,
+          "host": "0.0.0.0",
+          "port": 0,
+          "path": "/"
+        },
+        "ws": {
+          "enabled": false,
+          "host": "0.0.0.0",
+          "port": 0,
+          "path": "/",
+          "role": "Universal"
+        },
+        "servers": []
+      }
+    }
+  ]
+}

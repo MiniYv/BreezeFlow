@@ -128,19 +128,63 @@ func Assemble(opts Options) (*App, error) {
 	// The manager discovers accounts but must not own the config files; hand it
 	// the registrar so a found account lands in config/instances/.
 	mgr.SetAccountRegistrar(func(uin int64, nickname, profileDir string) error {
-		_, _, err := config.UpsertAccount(paths, uin, nickname, profileDir)
-		return err
+		acc, created, err := config.UpsertAccount(paths, uin, nickname, profileDir)
+		if err != nil {
+			return err
+		}
+		if created {
+			// Newly discovered account: load it into the running manager so the
+			// panel sees it immediately, without restarting the daemon.
+			if inst, lerr := config.LoadInstanceFile(paths.InstanceFile(acc.InstanceID)); lerr == nil {
+				mcfg := managerConfigFor(*inst, profileDir, version, cfgPath, opts.QRPage, cfg.WebUI.MCPEnabled)
+				if aerr := mgr.AddInstanceFromConfig(context.Background(), mcfg); aerr != nil {
+					log.Warnf("load discovered instance %s: %v", acc.InstanceID, aerr)
+				}
+			}
+		}
+		return nil
 	})
 	// config/obrt.json owns the MCP group binding; sync it into the runtime store.
 	if err := mgr.SetMCPPermissionGroup(cfg.WebUI.MCPPermissionGroupID); err != nil {
 		log.Warnf("mcp permission group %q rejected: %v", cfg.WebUI.MCPPermissionGroupID, err)
 	}
-	// A command-line account has to reach the instance before the manager builds
-	// it, so stamp it onto the loaded config here rather than after startup.
+	// A command-line account has to reach its own instance before the manager
+	// builds it. Never stamp other accounts, and create the account when a fresh
+	// install has no instance to bind yet (start.sh -uin on first boot).
 	if opts.UIN > 0 {
+		found := false
+		legacyIdx := -1
 		for i := range cfg.Instances {
-			if cfg.Instances[i].Source.Kind == "qq" {
-				cfg.Instances[i].Identity.UIN = opts.UIN
+			if cfg.Instances[i].Source.Kind != "qq" {
+				continue
+			}
+			if cfg.Instances[i].Identity.UIN == opts.UIN {
+				found = true
+				break
+			}
+			if legacyIdx < 0 && (cfg.Instances[i].Identity.UIN == 0 || cfg.Instances[i].ID == "qq") {
+				legacyIdx = i
+			}
+		}
+		if !found && legacyIdx >= 0 {
+			cfg.Instances[legacyIdx].Identity.UIN = opts.UIN
+			found = true
+		}
+		if !found {
+			if acc, created, uerr := config.UpsertAccount(paths, opts.UIN, "", ""); uerr != nil {
+				log.Warnf("create account %d: %v", opts.UIN, uerr)
+			} else {
+				if created {
+					// Explicit CLI bind: this account is meant to start/inject
+					// (QR login flow), unlike auto-discovered accounts.
+					if inst, lerr := config.LoadInstanceFile(paths.InstanceFile(acc.InstanceID)); lerr == nil {
+						inst.Source.AutoInject = true
+						_ = config.SaveInstanceFile(paths.InstanceFile(acc.InstanceID), inst)
+					}
+				}
+				if reloaded, lerr := config.LoadView(paths); lerr == nil {
+					cfg.Instances = reloaded.Instances
+				}
 			}
 		}
 	}
@@ -226,62 +270,13 @@ func (a *App) Start(ctx context.Context) error {
 	}
 	cfgs := make([]manager.Config, 0, len(a.Cfg.Instances))
 	for _, inst := range a.Cfg.Instances {
-		instanceConcurrency := inst.InstanceConcurrency
 		profileDir := inst.Source.ProfileDir
 		if profileDir == "" && inst.Source.Kind == "qq" && inst.Identity.UIN > 0 && reg != nil {
 			if acc, ok := reg.FindByUIN(inst.Identity.UIN); ok {
 				profileDir = acc.ProfileDir
 			}
 		}
-		cfgs = append(cfgs, manager.Config{
-			ID:      inst.ID,
-			Enabled: inst.Enabled,
-			Source: manager.SourceConfig{
-				Kind: inst.Source.Kind, Addr: inst.Source.Addr, MaxFrameBytes: inst.Source.MaxFrameBytes,
-				ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
-				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
-				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
-				ProfileDir: profileDir,
-			},
-			UIN:      inst.Identity.UIN,
-			QRPage:   a.QRPage,
-			Nickname: inst.Identity.Nickname,
-			Qzone: manager.QzoneConfig{
-				Enabled:        inst.Qzone.Enabled,
-				RequestTimeout: time.Duration(inst.Qzone.RequestTimeoutMs) * time.Millisecond,
-				CredentialTTL:  time.Duration(inst.Qzone.CredentialTtlSec) * time.Second,
-				PollEnabled:    inst.Qzone.PollEnabled,
-				PollInterval:   time.Duration(inst.Qzone.PollIntervalSec) * time.Second,
-			},
-			HTTP: manager.HTTPConfig{
-				Enabled: inst.OneBot.HTTP.Enabled, Host: inst.OneBot.HTTP.Host,
-				Port: inst.OneBot.HTTP.Port, Path: inst.OneBot.HTTP.Path,
-				AccessToken: inst.OneBot.HTTP.AccessToken, MaxBody: inst.OneBot.HTTP.MaxBody,
-				PermissionGroupID: inst.OneBot.HTTP.PermissionGroupID,
-				RateLimit:         inst.OneBot.HTTP.RateLimit,
-				Concurrency:       inst.OneBot.HTTP.Concurrency,
-			},
-			WS: manager.WSConfig{
-				Enabled: inst.OneBot.WS.Enabled, Host: inst.OneBot.WS.Host,
-				Port: inst.OneBot.WS.Port, Path: inst.OneBot.WS.Path,
-				AccessToken: inst.OneBot.WS.AccessToken, Role: inst.OneBot.WS.Role,
-				MaxPayload:        inst.OneBot.WS.MaxPayload,
-				PermissionGroupID: inst.OneBot.WS.PermissionGroupID,
-				RateLimit:         inst.OneBot.WS.RateLimit,
-				Concurrency:       inst.OneBot.WS.Concurrency,
-			},
-			Servers:             serversFromBoot(inst.OneBot.Servers),
-			MessageFormat:       inst.OneBot.MessageFormat,
-			ReportSelf:          inst.OneBot.ReportSelfMessage,
-			RouteStatusCommands: inst.OneBot.RouteStatusCommands,
-			CommandTimeout:      time.Duration(inst.OneBot.CommandTimeoutMs) * time.Millisecond,
-			StorePath:           inst.Store.Path,
-			AppVersion:          a.version,
-			ConfigPath:          a.cfgPath,
-			MCPEnabled:          a.Cfg.WebUI.MCPEnabled,
-			UISendScript:        inst.Source.UISendScript,
-			InstanceConcurrency: &instanceConcurrency,
-		})
+		cfgs = append(cfgs, managerConfigFor(inst, profileDir, a.version, a.cfgPath, a.QRPage, a.Cfg.WebUI.MCPEnabled))
 	}
 	for _, err := range a.Manager.Load(ctx, cfgs) {
 		a.Log.Warnf("instance load failed: %v", err)
@@ -297,6 +292,61 @@ func (a *App) Start(ctx context.Context) error {
 		logPanelAddrs(a.Log, a.Web.BindHost(), a.Web.BindPort())
 	}
 	return nil
+}
+
+// managerConfigFor converts one loaded instance config into the manager's
+// runtime config (also used when a newly discovered account is loaded live).
+func managerConfigFor(inst config.InstanceConfig, profileDir, version, cfgPath string, qrPage, mcpEnabled bool) manager.Config {
+	instanceConcurrency := inst.InstanceConcurrency
+	return manager.Config{
+		ID:      inst.ID,
+		Enabled: inst.Enabled,
+		Source: manager.SourceConfig{
+			Kind: inst.Source.Kind, Addr: inst.Source.Addr, MaxFrameBytes: inst.Source.MaxFrameBytes,
+			ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
+			PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
+			AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
+			ProfileDir: profileDir,
+		},
+		UIN:      inst.Identity.UIN,
+		QRPage:   qrPage,
+		Nickname: inst.Identity.Nickname,
+		Qzone: manager.QzoneConfig{
+			Enabled:        inst.Qzone.Enabled,
+			RequestTimeout: time.Duration(inst.Qzone.RequestTimeoutMs) * time.Millisecond,
+			CredentialTTL:  time.Duration(inst.Qzone.CredentialTtlSec) * time.Second,
+			PollEnabled:    inst.Qzone.PollEnabled,
+			PollInterval:   time.Duration(inst.Qzone.PollIntervalSec) * time.Second,
+		},
+		HTTP: manager.HTTPConfig{
+			Enabled: inst.OneBot.HTTP.Enabled, Host: inst.OneBot.HTTP.Host,
+			Port: inst.OneBot.HTTP.Port, Path: inst.OneBot.HTTP.Path,
+			AccessToken: inst.OneBot.HTTP.AccessToken, MaxBody: inst.OneBot.HTTP.MaxBody,
+			PermissionGroupID: inst.OneBot.HTTP.PermissionGroupID,
+			RateLimit:         inst.OneBot.HTTP.RateLimit,
+			Concurrency:       inst.OneBot.HTTP.Concurrency,
+		},
+		WS: manager.WSConfig{
+			Enabled: inst.OneBot.WS.Enabled, Host: inst.OneBot.WS.Host,
+			Port: inst.OneBot.WS.Port, Path: inst.OneBot.WS.Path,
+			AccessToken: inst.OneBot.WS.AccessToken, Role: inst.OneBot.WS.Role,
+			MaxPayload:        inst.OneBot.WS.MaxPayload,
+			PermissionGroupID: inst.OneBot.WS.PermissionGroupID,
+			RateLimit:         inst.OneBot.WS.RateLimit,
+			Concurrency:       inst.OneBot.WS.Concurrency,
+		},
+		Servers:             serversFromBoot(inst.OneBot.Servers),
+		MessageFormat:       inst.OneBot.MessageFormat,
+		ReportSelf:          inst.OneBot.ReportSelfMessage,
+		RouteStatusCommands: inst.OneBot.RouteStatusCommands,
+		CommandTimeout:      time.Duration(inst.OneBot.CommandTimeoutMs) * time.Millisecond,
+		StorePath:           inst.Store.Path,
+		AppVersion:          version,
+		ConfigPath:          cfgPath,
+		MCPEnabled:          mcpEnabled,
+		UISendScript:        inst.Source.UISendScript,
+		InstanceConcurrency: &instanceConcurrency,
+	}
 }
 
 func (a *App) managerVersion() string {

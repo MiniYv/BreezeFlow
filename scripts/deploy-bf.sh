@@ -465,9 +465,10 @@ ensure_bf() {
   # Config JSON is generated on first start under config/; packages ship none.
   mkdir -p "$ROOT"
   local same=0
-  if [ -x "$ROOT/bin/obrtd" ] && [ -f "$ROOT/bin/breeze.so" ] && [ -f "$ROOT/start.sh" ]; then
+  if [ -x "$ROOT/bin/obrtd" ] && [ -f "$ROOT/bin/breeze-linux-${arch}.so" ] && [ -f "$ROOT/bin/breeze_goq.so" ] && [ -f "$ROOT/start.sh" ]; then
     if [ "$(sha256sum "$ROOT/bin/obrtd" | awk '{print $1}')" = "$(sha256sum "$stage/bin/obrtd" | awk '{print $1}')" ] && \
-       [ "$(sha256sum "$ROOT/bin/breeze.so" | awk '{print $1}')" = "$(sha256sum "$stage/bin/breeze.so" | awk '{print $1}')" ] && \
+       [ "$(sha256sum "$ROOT/bin/breeze-linux-${arch}.so" | awk '{print $1}')" = "$(sha256sum "$stage/bin/breeze-linux-${arch}.so" | awk '{print $1}')" ] && \
+       [ "$(sha256sum "$ROOT/bin/breeze_goq.so" | awk '{print $1}')" = "$(sha256sum "$stage/bin/breeze_goq.so" | awk '{print $1}')" ] && \
        [ "$(sha256sum "$ROOT/start.sh" | awk '{print $1}')" = "$(sha256sum "$stage/start.sh" | awk '{print $1}')" ]; then
       same=1
     fi
@@ -511,42 +512,6 @@ EOF
   ok "常驻服务已创建（开机自启，未启动）"
 }
 
-patch_bf_wsclient() {
-  local cfg="${ROOT}/config/obrt.json" legacy="${ROOT}/obrt.json" tmp="${ROOT}/config/.obrt.json.tmp.$$"
-  mkdir -p "${ROOT}/config"
-  if [ ! -f "$cfg" ] && [ -f "$legacy" ]; then cp -a "$legacy" "$cfg"; fi
-  if [ ! -f "$cfg" ]; then
-    warn "BreezeFlow 配置尚未生成，跳过 WS 客户端配置；首次启动会自动生成 ${cfg}"
-    return 0
-  fi
-  if ! python3 - "$cfg" "$tmp" "$ASTPORT" <<'PY'
-import json,sys
-src,dst,port=sys.argv[1],sys.argv[2],sys.argv[3]
-with open(src,encoding='utf-8-sig') as f:
-    d=json.load(f)
-for inst in d.get('instances',[]):
-    ob=inst.setdefault('onebot',{})
-    ob['messageFormat']='array'
-    servers=ob.setdefault('servers',[])
-    target='ws://127.0.0.1:%s/ws'%port
-    hit=next((s for s in servers if isinstance(s,dict) and s.get('kind')=='ws-client' and s.get('id')=='ws-astrbot'),None)
-    if hit is None:
-        servers.append({'id':'ws-astrbot','kind':'ws-client','name':'astrbot','enabled':True,'target':target,'role':'Universal','path':'/','suffix':''})
-    else:
-        hit.update({'target':target,'enabled':True})
-with open(dst,'w',encoding='utf-8') as f:
-    json.dump(d,f,ensure_ascii=False,indent=2)
-PY
-  then
-    rm -f "$tmp"
-    die "无法解析或更新配置文件：$cfg（原文件未改动）"
-  fi
-  if ! mv -f "$tmp" "$cfg"; then
-    rm -f "$tmp"
-    die "无法原子替换配置文件：$cfg（原文件保留）"
-  fi
-}
-
 deploy_bf() {
   need_root
   say "==== 部署 BreezeFlow（脚本 ${QQ_DEPLOY_SCRIPT_VERSION}） ===="
@@ -558,7 +523,6 @@ deploy_bf() {
   ensure_qq
   ensure_bf
   write_bf_service
-  patch_bf_wsclient
   bump_count
   echo
   ok "部署完成。下一步：菜单 4 扫码登录（如需配 AI 先走菜单 3）"
@@ -815,16 +779,11 @@ EOF
   bump_count
   echo
   ok "AstrBot 已就位（配置和数据保留，未自动删除旧数据）"
-  say "OneBot 已配置为 WS 服务端 :${ASTPORT}/ws，消息格式 array；启动后即可与 BreezeFlow 对接"
+  say "OneBot 已配置为 WS 服务端 :${ASTPORT}/ws，消息格式 array；在 BreezeFlow 面板实例管理里添加指向 ws://127.0.0.1:${ASTPORT}/ws 的 WebSocket 客户端即可对接"
 }
 
 login_qr() {
   need_root
-  case "$(uname -m)" in
-    aarch64|arm64)
-      die "ARM64 当前不支持 QQ 注入与扫码登录：PRoot 中 QQ Chromium 地址空间初始化失败，ARM64 native bridge 尚未验证"
-      ;;
-  esac
   [ -x "${ROOT}/start.sh" ] || die "还没部署 BreezeFlow，先执行菜单 1"
   local status ready=0 ip
   printf '%s请输入 QQ 号: %s' "$BL" "$NC"

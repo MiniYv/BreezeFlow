@@ -58,8 +58,12 @@ func TestDefaultInstanceTemplate(t *testing.T) {
 	if inst.ID != "qq" || !inst.Enabled {
 		t.Fatalf("default instance = %+v", inst)
 	}
-	if !inst.OneBot.HTTP.Enabled || !inst.OneBot.WS.Enabled || !inst.OneBot.ReportSelfMessage {
-		t.Fatalf("default onebot endpoints = %+v", inst.OneBot)
+	if inst.OneBot.HTTP.Enabled || inst.OneBot.HTTP.Port != 0 ||
+		inst.OneBot.WS.Enabled || inst.OneBot.WS.Port != 0 {
+		t.Fatalf("default onebot endpoints must be disabled with empty ports: %+v", inst.OneBot)
+	}
+	if !inst.OneBot.ReportSelfMessage {
+		t.Fatalf("default reportSelfMessage = false, want true")
 	}
 	if inst.OneBot.HTTP.AccessToken != "" || inst.OneBot.WS.AccessToken != "" {
 		t.Fatalf("default onebot tokens must stay empty: http=%q ws=%q",

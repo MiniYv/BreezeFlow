@@ -25,15 +25,18 @@ type proxySidecarReleaser interface {
 	ProxySidecarReady()
 }
 
-// installGoqBinderFor installs the goq binder only when at least one qq-kind
-// instance exists, so fake/tcp test instances never start the named-pipe accept
-// loop.
+// installGoqBinderFor installs the goq binder when a qq-kind instance exists,
+// and also on a fresh install with zero instances so account discovery can run
+// (fake/tcp-only test configs still never start the named-pipe accept loop).
 func (m *Manager) installGoqBinderFor(cfgs []Config) {
 	for _, cfg := range cfgs {
 		if cfg.Source.Kind == "qq" {
 			m.installGoqBinder()
 			return
 		}
+	}
+	if len(cfgs) == 0 {
+		m.installGoqBinder()
 	}
 }
 

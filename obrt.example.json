@@ -1,5 +1,5 @@
 {
-  "version": "0.4.0",
+  "version": "",
   "dataDir": "data",
   "webui": {
     "enabled": true,
@@ -43,15 +43,15 @@
         "reportSelfMessage": true,
         "commandTimeoutMs": 90000,
         "http": {
-          "enabled": true,
+          "enabled": false,
           "host": "127.0.0.1",
-          "port": 3000,
+          "port": 0,
           "path": "/"
         },
         "ws": {
-          "enabled": true,
+          "enabled": false,
           "host": "127.0.0.1",
-          "port": 3001,
+          "port": 0,
           "path": "/",
           "role": "Universal"
         },

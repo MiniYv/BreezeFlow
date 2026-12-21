@@ -93,6 +93,10 @@ send_group_msg{}                        → isError，wording "group_id: is requ
 nope{}                                  → isError，wording "unknown action: nope"
 ```
 
+## 多账号实例选择
+
+多实例部署时，MCP 请求的 JSON-RPC 顶层可以带 `"instanceId": "<实例ID>"` 指定目标实例；省略时使用面板当前选中的实例；只有一个实例时自动落到它；多实例且未选择会报错（提示传 `instanceId` 或在面板选择实例）。
+
 ## 范围说明
 
 本轮只暴露 OneBot 动作。QZone 等扩展动作一旦注册进动作表，MCP 侧自动获得，无需改 MCP 代码。

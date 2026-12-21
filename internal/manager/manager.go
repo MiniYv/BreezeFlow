@@ -112,6 +112,19 @@ func (m *Manager) Load(ctx context.Context, cfgs []Config) []error {
 	return errs
 }
 
+// AddInstanceFromConfig loads one persisted instance into the running manager.
+// It is used when discovery registers a new account at runtime, so the panel
+// sees it without a daemon restart.
+func (m *Manager) AddInstanceFromConfig(ctx context.Context, cfg Config) error {
+	m.mu.RLock()
+	_, exists := m.insts[cfg.ID]
+	m.mu.RUnlock()
+	if exists {
+		return nil
+	}
+	return m.add(ctx, cfg)
+}
+
 func (m *Manager) add(ctx context.Context, cfg Config) error {
 	m.mu.Lock()
 	if _, exists := m.insts[cfg.ID]; exists {

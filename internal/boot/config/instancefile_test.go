@@ -341,6 +341,41 @@ func TestUpsertAccountUnknownThenKnown(t *testing.T) {
 }
 
 // Fresh accounts keep empty ports regardless of what other files declare.
+func TestUpsertAccountClaimsUnboundTemplateInstance(t *testing.T) {
+	paths := AtDir(t.TempDir())
+	if err := SaveRegistry(paths.Registry, NewRegistry()); err != nil {
+		t.Fatal(err)
+	}
+	inst := defaultInstance()
+	if err := SaveInstanceFile(paths.InstanceFile("qq"), &inst); err != nil {
+		t.Fatal(err)
+	}
+	acc, created, err := UpsertAccount(paths, 100001, "alpha", `C:\prof\a`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created || acc.InstanceID != "qq" {
+		t.Fatalf("template instance not claimed: created=%v id=%s", created, acc.InstanceID)
+	}
+	got, err := LoadInstanceFile(paths.InstanceFile("qq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Identity.UIN != 100001 || got.Source.ProfileDir != `C:\prof\a` {
+		t.Fatalf("claimed instance = %+v", got.Identity)
+	}
+	if got.OneBot.HTTP.Port != 0 || got.OneBot.WS.Port != 0 || got.OneBot.HTTP.Enabled || got.OneBot.WS.Enabled {
+		t.Fatalf("claimed instance ports changed: %+v", got.OneBot)
+	}
+	reg, err := LoadRegistry(paths.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.FindByUIN(100001); !ok {
+		t.Fatal("claim did not register the account")
+	}
+}
+
 func TestUpsertAccountIgnoresOtherPorts(t *testing.T) {
 	paths := AtDir(t.TempDir())
 	if err := SaveRegistry(paths.Registry, NewRegistry()); err != nil {

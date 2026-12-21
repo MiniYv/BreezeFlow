@@ -79,7 +79,8 @@ find_first() {
   return 1
 }
 
-# Read instances[].source.injectMode from config/obrt.json before touching QQ.
+# Read the qq instance injectMode before touching QQ: split config lives under
+# config/instances/<id>/instance.json, legacy root obrt.json is the fallback.
 read_inject_mode() {
   local cfg="$1"
   if ! command -v python3 >/dev/null 2>&1; then
@@ -87,14 +88,30 @@ read_inject_mode() {
     return 0
   fi
   python3 - "$cfg" <<'PY' 2>/dev/null || true
-import json, sys
+import glob, json, os, sys
 try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        data = json.load(f)
-    instances = data.get("instances") or []
-    inst = next((x for x in instances if x.get("id") == "qq"), instances[0] if instances else {})
-    source = (inst or {}).get("source") or {}
-    print((source.get("injectMode") or "").strip().lower())
+    cfg = sys.argv[1]
+    found = ""
+    inst_dir = os.path.join(os.path.dirname(cfg), "instances")
+    for p in sorted(glob.glob(os.path.join(inst_dir, "*", "instance.json"))):
+        try:
+            with open(p, encoding="utf-8") as f:
+                inst = json.load(f)
+        except Exception:
+            continue
+        if (inst.get("source") or {}).get("kind") != "qq":
+            continue
+        mode = ((inst.get("source") or {}).get("injectMode") or "").strip().lower()
+        if mode:
+            found = mode
+            break
+    if not found and os.path.exists(cfg):
+        with open(cfg, encoding="utf-8") as f:
+            data = json.load(f)
+        instances = data.get("instances") or []
+        inst = next((x for x in instances if x.get("id") == "qq"), instances[0] if instances else {})
+        found = (((inst or {}).get("source") or {}).get("injectMode") or "").strip().lower()
+    print(found)
 except Exception:
     pass
 PY
@@ -366,8 +383,11 @@ for i in $(seq 1 40); do
   sleep 2
   # The bridge call port now requires an auth token; probe the OneBot HTTP
   # endpoint instead, which has no token and proves the daemon is serving.
+  # Fresh installs have no OneBot port (empty default), so the WebUI port is
+  # accepted as proof that the daemon is up.
   if curl -s -m 3 -X POST http://127.0.0.1:3000/ \
-      -H 'content-type: application/json' -d '{"action":"get_login_info","params":{}}' | grep -q retcode; then
+      -H 'content-type: application/json' -d '{"action":"get_login_info","params":{}}' | grep -q retcode || \
+     curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:9420/ | grep -qE '^[2345][0-9][0-9]$'; then
     echo "READY"
     echo "  WebUI  http://127.0.0.1:9420"
     if [ -n "$QR_FLAG" ]; then

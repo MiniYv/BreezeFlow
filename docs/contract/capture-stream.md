@@ -1,93 +1,76 @@
-# 契约：捕获事件流（hook 层）
+# 契约：QQ 捕获与调用通道（native bridge + goq）
 
 ## 1. 概览
 
-hook DLL 在 QQ 主进程内捕获内部消息/事件，通过 Windows named pipe
-`\\.\pipe\breezeflow24.<QQ pid>` 以 wire/1 帧协议输出。消费方
-（`bridge/qqsrc`）轮询 `napi` op 拉取滚动采样环，分类为标准化帧。
+QQ 进程内的采集与调用由两部分协作：
 
-## 2. pipe 帧协议（wire/1）
+- **native bridge（C）**：注入 QQ 进程（Windows：`bin/winmm.dll`；Linux：`bin/breeze-linux-<arch>.so`），负责注册 QQ 监听器、调用 QQ 内部服务，并加载 goq 核心（Linux：`bin/breeze_goq.so`）；
+- **goq 核心（进程内 Go）**：封装 QQ 内部 napi 原子调用，负责事件推送与命令执行。
 
-- 帧头：4 字节大端长度，后接 UTF-8 JSON。
-- 连接后服务端先发 `hello`；客户端发 `command`，服务端回 `ack`。
+`obrtd` 不再轮询旧的 napi 字符串采样环；所有事件和动作通过 goq IPC 通道传输。
 
-### hello
+## 2. 传输
 
-```json
-{"v":1,"t":"hello","ts":0,"body":{"uin":0,"nickname":"breezeflow","protocol":"wire/1","features":["meta","napi"]}}
-```
-
-### napi 命令与应答
-
-请求（每轮询周期一次）：
-
-```json
-{"v":1,"t":"command","id":"r1","body":{"op":"napi"}}
-```
-
-应答 `body.data`：
-
-| 字段 | 类型 | 说明 |
-| --- | --- |
-| `classHook`/`fnHook`/`namedHook`/`callHook`/`cbHook`/`strHook` | int | 各 napi IAT 钩子状态：1 已挂载，2 导入不存在，0 未尝试 |
-| `classCalls`/`fnCalls`/`namedCalls`/`callCalls`/`cbCalls`/`strCalls` | int | 对应拦截调用累计计数 |
-| `classes` / `functions` / `named` / `events` | string[] | 启动期注册的类/函数/属性名（累计，上限 1024） |
-| `messages` | string[] | 滚动字符串采样环（最近 256 条，单条上限 1024 字节） |
-
-`messages` 每次应答即被消费（drain），下轮返回新采样。
-
-### ping 命令
-
-```json
-{"v":1,"t":"command","id":"p1","body":{"op":"ping"}}
-```
-
-应答：`{"ok":true,"data":{"uptimeMs":<ms>,"classHook":<int>,"strHook":<int>}}`
-
-## 3. 标准化帧（frames 分类层）
-
-`internal/protocol/frames.Classify` 将 `messages` 条目分类为标准化帧，
-对象形态字段：
-
-| 字段 | 类型 | 说明 |
+| 平台 | 通道 | 说明 |
 | --- | --- | --- |
-| `t` | string | 固定 `"event"` |
-| `name` | string | 事件名：`onRecvMsg`（消息）、`recentContactListChanged`、`msgHistory` 等 |
-| `peer` | int64 | 对端（群号或好友 uin；私聊=发送者） |
-| `uin` | int64 | 发送者 uin |
-| `sender` | string | 发送者昵称 |
-| `content` | string | 消息文本（仅 message 帧） |
-| `time` | int64 | unix 秒 |
-| `kind` | string | `message` / `event` |
-| `raw` | object | 原始 JSON 载荷（可解析时） |
-| `raw_text` | string | 原始文本载荷（截断 salvaged 时） |
+| Windows | 命名管道 `\\.\pipe\breezeflow-goq` | 固定名，无 pid 后缀；`obrtd` 监听，goq 连接 |
+| Linux | unix socket `BF_GOQ_SOCK`，默认 `/tmp/breezeflow-goq.sock` | 权限 `0600`；`obrtd` 监听，goq 连接 |
 
-数组形态由 `frames.Render(FormatArray)` 提供（紧凑数组帧，字段序
-`[name, peer, uin, sender, content, time, kind, raw]`，缺失数值为 `-1`、
-字符串为 `null`）——**当前仅 frames 包测试覆盖，bridge Reader 输出的是
-model.Event 而非数组帧**；接入消费方前不视为对外承诺。
+- 一个 `obrtd` 可同时接受多个 goq 连接（多 QQ 账号），每个连接对应一个登录账号；
+- 帧格式为 wire/1：4 字节大端长度 + UTF-8 JSON，单帧上限 1 MiB；
+- 信封字段：`v`（固定 1）、`t`（帧类型）、`id`（命令/应答配对）、`body`。
 
-## 4. 消息条目来源
+## 3. hello
 
-| QQ 内部流 | kind | 说明 |
-| --- | --- | --- |
-| `showMsgNotification` / `createNotification` / `notification show` | message | 消息通知（含 content/peerUin/senderUin/msgSeq 全字段 JSON） |
-| `contents->`（ChatStore setMsgCache） | message | 会话历史消息列表 |
-| `changedRecentContactTray` / `changedList` | event | 会话列表变更（contactId/sortedContactList） |
-| `nodeIKernelMsgListener-onRecvMsg` 等监听器名 | event | 内核监听器触发 |
-| `handleC2CAndGroupCntChange` | event | 未读数变更 |
+连接建立后 goq 立即发送：
 
-## 5. 采样语义
+```json
+{
+  "v": 1,
+  "t": "hello",
+  "body": {
+    "protocol": "wire/1",
+    "features": ["..."],
+    "uin": "123456789",
+    "pid": 12345
+  }
+}
+```
 
-- 字符串 hook 按 1/4 采样 + 消息特征优先。特征匹配项与 DLL `msg_hit` 一致：
-  `content` / `onRecvMsg` / `chatType` / `elements` / `peerUid` / `senderUid` /
-  `msgId` / `"text"` / UTF-8 CJK 字节（E4–E9 前缀）。滚动覆盖无停机。
-- 消息明文来源为 QQ 读取字符串的调用者缓冲；条目可能被 QQ 内部日志前缀
-  包裹，bridge 层负责剥离。
-- ring 容量 256 条；静默期（无 QQ 活动）messages 可为空数组。
+- `uin` 为空或 `0` 时连接保持 pending；`obrtd` 通过读取 QQ 主进程的 `--user-data-dir`（`Partitions` / `login.enc`）解析账号后用 pid 完成绑定；
+- `uin` 非空时按 `obrtd` 已登记的实例解析（uin → instance）；
+- 同一 uin 的新连接会接管旧连接（旧连接关闭、未完成命令失败）；
+- 登录切换时 goq 会重新发送 hello 重新绑定。
+
+## 4. command / ack
+
+`obrtd` 向 QQ 发起动作调用：
+
+```json
+{"v":1,"t":"command","id":"c1","body":{"op":"..."}}
+```
+
+goq 应答：
+
+```json
+{"v":1,"t":"ack","id":"c1","body":{"ok":true,"data":{}}}
+```
+
+失败时 `ok` 为 `false`、`err` 为错误信息；单次命令超时为 90 秒。
+
+## 5. event
+
+goq 主动推送 QQ 事件：
+
+```json
+{"v":1,"t":"event","body":{"name":"...","payload":{}}}
+```
+
+`obrtd` 按连接的 uin 路由到对应实例的事件处理器（未登记的 uin 回退到注册在 uin=0 的处理函数），再由 Go 层归一化为 `model.Event` 并投影为 OneBot v11 事件。
 
 ## 6. 稳定性契约
 
-- DLL 仅做数据页（IAT）挂钩，不修改 QQ 代码页。
-- 注入后 QQ 进程存活、不退出登录；hook 线程崩溃不影响 QQ 主进程。
-- pipe 4 实例并发；单连接断开后实例线程自动重新等待连接。
+- 事件按到达顺序处理；同一连接内的命令按 id 配对；
+- 连接断开后 goq 自动重连；`obrtd` 重启后 QQ 进程内的 hook 继续存在，重连即可恢复；
+- 多账号彼此独立：不同 uin 的连接、实例、事件处理器互不覆盖（同 uin 重连才接管）；
+- 旧版外部注入 TCP 会话（`127.0.0.1:6700`）仅在非 Linux 平台的兼容路径保留；Linux 使用上述 unix socket。

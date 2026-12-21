@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"obrt/internal/model"
 )
@@ -192,9 +193,28 @@ func persistAccountAt(path, instanceID string, uin int64, nickname string) error
 	if err != nil {
 		return err
 	}
-	instances, ok := raw["instances"].([]any)
-	if !ok {
-		return nil
+	instances, legacy := raw["instances"].([]any)
+	if !legacy {
+		// Split config: the identity lives in config/instances/<id>/instance.json.
+		file := instanceJSONPath(path, instanceID)
+		obj, rerr := readConfigMapAt(file)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				return nil
+			}
+			return rerr
+		}
+		identity, _ := obj["identity"].(map[string]any)
+		if identity == nil {
+			identity = map[string]any{}
+			obj["identity"] = identity
+		}
+		identity["uin"] = uin
+		obj["uin"] = uin
+		if nickname != "" {
+			identity["nickname"] = nickname
+		}
+		return writeConfigMapAt(file, obj)
 	}
 	for _, item := range instances {
 		obj, ok := item.(map[string]any)
@@ -398,6 +418,13 @@ func instanceConfigMap(cfg Config) map[string]any {
 			"ws":      map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload},
 			"servers": cfg.Servers, "messageFormat": cfg.MessageFormat, "reportSelfMessage": cfg.ReportSelf,
 		},
+		"qzone": map[string]any{
+			"enabled":          cfg.Qzone.Enabled,
+			"requestTimeoutMs": int(cfg.Qzone.RequestTimeout / time.Millisecond),
+			"credentialTtlSec": int(cfg.Qzone.CredentialTTL / time.Second),
+			"pollEnabled":      cfg.Qzone.PollEnabled,
+			"pollIntervalSec":  int(cfg.Qzone.PollInterval / time.Second),
+		},
 		"store": map[string]any{"path": cfg.StorePath},
 	}
 	if cfg.InstanceConcurrency != nil {
@@ -408,53 +435,32 @@ func instanceConfigMap(cfg Config) map[string]any {
 
 // BindAccount pins the QQ account for every qq-kind instance, writing it to the
 // config and to the in-memory config so a command-line start needs no editor.
+// BindAccount assigns uin to the unbound QQ instance (or confirms an existing
+// binding). Other accounts' identities are never overwritten.
 func (m *Manager) BindAccount(uin int64) error {
 	if uin <= 0 {
 		return nil
 	}
 	m.mu.RLock()
-	ids := make([]string, 0, 2)
+	var boundIDs, unboundIDs []string
 	for id, inst := range m.insts {
-		if inst.cfg.Source.Kind == "qq" {
-			ids = append(ids, id)
+		if inst.cfg.Source.Kind != "qq" {
+			continue
+		}
+		switch inst.cfg.UIN {
+		case uin:
+			boundIDs = append(boundIDs, id)
+		case 0:
+			unboundIDs = append(unboundIDs, id)
 		}
 	}
 	m.mu.RUnlock()
-	if len(ids) == 0 {
-		// Nothing is running yet (a startup-time bind), so write every qq entry
-		// in the file directly; the ids only matter for the in-memory copy.
-		raw, err := readConfigMapAt(m.configPath)
-		if err != nil {
-			return err
-		}
-		instances, ok := raw["instances"].([]any)
-		if !ok {
-			return fmt.Errorf("bind account: no instances in config")
-		}
-		touched := 0
-		for _, item := range instances {
-			obj, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			src, _ := obj["source"].(map[string]any)
-			if kind, _ := src["kind"].(string); kind != "qq" {
-				continue
-			}
-			identity, ok := obj["identity"].(map[string]any)
-			if !ok {
-				identity = map[string]any{}
-				obj["identity"] = identity
-			}
-			identity["uin"] = uin
-			touched++
-		}
-		if touched == 0 {
-			return fmt.Errorf("bind account: no qq instance in config")
-		}
-		return writeConfigMapAt(m.configPath, raw)
+	if len(boundIDs) > 0 {
+		return nil
 	}
-	for _, id := range ids {
+	// Loaded instances: bind at most the first unbound one.
+	if len(unboundIDs) > 0 {
+		id := unboundIDs[0]
 		if err := m.SaveIdentity(id, uin, ""); err != nil {
 			return err
 		}
@@ -463,6 +469,41 @@ func (m *Manager) BindAccount(uin int64) error {
 			inst.cfg.UIN = uin
 		}
 		m.mu.Unlock()
+		return nil
 	}
-	return nil
+	// Nothing loaded yet (startup-time bind): edit the split instance files.
+	dir := filepath.Join(filepath.Dir(m.configPath), "instances")
+	entries, derr := os.ReadDir(dir)
+	if derr != nil {
+		return fmt.Errorf("bind account: %v", derr)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		file := instanceJSONPath(m.configPath, e.Name())
+		obj, rerr := readConfigMapAt(file)
+		if rerr != nil {
+			continue
+		}
+		src, _ := obj["source"].(map[string]any)
+		if kind, _ := src["kind"].(string); kind != "qq" {
+			continue
+		}
+		identity, _ := obj["identity"].(map[string]any)
+		if identity == nil {
+			identity = map[string]any{}
+			obj["identity"] = identity
+		}
+		cur, _ := identity["uin"].(float64)
+		if int64(cur) == uin {
+			return nil
+		}
+		if cur == 0 {
+			identity["uin"] = uin
+			obj["uin"] = uin
+			return writeConfigMapAt(file, obj)
+		}
+	}
+	return fmt.Errorf("bind account: no unbound qq instance for %d", uin)
 }

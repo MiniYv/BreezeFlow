@@ -42,6 +42,9 @@ if (Test-Path (Join-Path $root "web\node_modules")) {
 }
 
 Write-Host "[2/4] binary"
+Write-Host "[docs] generating docs/api.md from the action registry"
+go run ./cmd/genapidocs
+if ($LASTEXITCODE -ne 0) { throw "genapidocs failed" }
 $zip = Join-Path $distRoot "$name.zip"
 if ((Test-Path $out -PathType Container) -or (Test-Path $zip -PathType Leaf)) {
     throw "release already exists: $name (refusing to overwrite)"

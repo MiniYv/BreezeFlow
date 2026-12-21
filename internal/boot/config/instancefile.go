@@ -244,19 +244,56 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 		return acc, false, nil
 	}
 
+	// A template-created unbound QQ instance (id qq, uin 0) is claimed by the
+	// first discovered account instead of leaving a duplicate instance behind.
+	if entries, derr := os.ReadDir(paths.InstancesDir); derr == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			file := paths.InstanceFile(e.Name())
+			inst, lerr := LoadInstanceFile(file)
+			if lerr != nil {
+				continue
+			}
+			if inst.ID != "qq" || inst.Source.Kind != "qq" || inst.Identity.UIN != 0 {
+				continue
+			}
+			inst.Identity.UIN = uin
+			if nickname != "" {
+				inst.Identity.Nickname = nickname
+			}
+			if profileDir != "" {
+				inst.Source.ProfileDir = profileDir
+			}
+			if serr := SaveInstanceFile(file, inst); serr != nil {
+				return Account{}, false, serr
+			}
+			acc := Account{
+				UIN:        uin,
+				InstanceID: inst.ID,
+				ProfileDir: inst.Source.ProfileDir,
+				AutoInject: inst.Source.AutoInject,
+				Nickname:   inst.Identity.Nickname,
+			}
+			if err := reg.Add(acc); err != nil {
+				return Account{}, false, err
+			}
+			if err := SaveRegistry(paths.Registry, reg); err != nil {
+				return Account{}, false, err
+			}
+			return acc, false, nil
+		}
+	}
+
 	id := InstanceIDFor(uin)
 	inst := defaultInstance()
 	inst.ID = id
 	inst.Identity = IdentityConfig{UIN: uin, Nickname: nickname}
 	inst.Source.ProfileDir = profileDir
+	// A discovered account stays dormant until the operator enables it; the
+	// default template already leaves both OneBot listeners disabled and empty.
 	inst.Source.AutoInject = false
-	// Default ports stay empty (0) and both OneBot servers start disabled:
-	// nothing is auto-allocated, nothing listens until the operator sets
-	// ports such as 3001/3002 in the panel. Existing rows keep their own ports.
-	inst.OneBot.HTTP.Port = 0
-	inst.OneBot.WS.Port = 0
-	inst.OneBot.HTTP.Enabled = false
-	inst.OneBot.WS.Enabled = false
 	normalizeInstance(&inst, 0)
 	if err := SaveInstanceFile(paths.InstanceFile(id), &inst); err != nil {
 		return Account{}, false, err

@@ -208,16 +208,23 @@ func (c *FileConfig) applyDefaults() bool {
 }
 
 func defaultInstance() InstanceConfig {
-	// Mirror the former release template: one enabled qq instance with the
-	// primary HTTP/WS endpoints on and Qzone enabled.
+	// Canonical template for a new QQ account: OneBot listeners stay disabled
+	// with empty ports (the operator sets 3000/3001 or any other pair); Qzone
+	// fields are present with working defaults.
 	inst := InstanceConfig{ID: "qq", Enabled: true}
 	inst.Source = defaultSource()
-	inst.OneBot.HTTP = OneBotHTTP{Enabled: true, Host: "127.0.0.1", Port: 3000, Path: "/", MaxBody: 4 << 20}
-	inst.OneBot.WS = OneBotWS{Enabled: true, Host: "127.0.0.1", Port: 3001, Path: "/", Role: "Universal"}
+	inst.OneBot.HTTP = OneBotHTTP{Enabled: false, Host: "127.0.0.1", Port: 0, Path: "/", MaxBody: 4 << 20}
+	inst.OneBot.WS = OneBotWS{Enabled: false, Host: "127.0.0.1", Port: 0, Path: "/", Role: "Universal"}
 	inst.OneBot.MessageFormat = "array"
 	inst.OneBot.ReportSelfMessage = true
 	inst.OneBot.CommandTimeoutMs = 90000
-	inst.Qzone.Enabled = true
+	inst.Qzone = QzoneConfig{
+		Enabled:           true,
+		RequestTimeoutMs:  15000,
+		CredentialTtlSec:  300,
+		PollEnabled:       false,
+		PollIntervalSec:   60,
+	}
 	inst.InstanceConcurrency = model.ConcurrencyLimit{Enabled: true, Max: model.DefaultInstanceConcurrency}
 	return inst
 }
@@ -572,10 +579,16 @@ func (c *FileConfig) Save(path string) error {
 }
 
 func applyEnv(c *FileConfig) {
+	if v := os.Getenv("OBRT_WEBUI_HOST"); v != "" {
+		c.WebUI.Host = v
+	}
 	if v := os.Getenv("OBRT_WEBUI_PORT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 65535 {
 			c.WebUI.Port = n
 		}
+	}
+	if v := os.Getenv("OBRT_WEBUI_TOKEN"); v != "" {
+		c.WebUI.Token = v
 	}
 	if v := os.Getenv("OBRT_LOG_LEVEL"); v != "" {
 		c.Log.Level = strings.ToLower(strings.TrimSpace(v))

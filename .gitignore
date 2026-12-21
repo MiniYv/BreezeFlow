@@ -107,3 +107,9 @@ obrt.json.bak.*
 
 # Runtime config (tokens, private ids, operator groups) is generated locally.
 /config/
+
+# Docker runtime files (scripts and template stay tracked).
+/docker/release/
+/docker/.env
+/docker/config/*
+!/docker/config/.gitkeep

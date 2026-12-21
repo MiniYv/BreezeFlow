@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | `message_type` | `private` \| `group` | |
 | `sub_type` | `friend` \| `group` \| `normal` | 私聊好友/临时会话，群聊固定 `normal` |
-| `message_id` | int32（可负） | 见 ADR 0003 |
+| `message_id` | int32（可负） | QQ 消息 ID（可能为负数或超出 int32 范围时按实际值输出） |
 | `message_seq` | int | 宿主序列，可能为 0 |
 | `user_id` | int | 发送者 |
 | `message` | array \| string | 由适配器 `messageFormat` 决定；string 形式为 CQ 码 |
@@ -70,7 +70,7 @@
 | `group` | `sub_type`(`add`/`invite`),`group_id`,`user_id`,`invited_id`(invite 且已知),`comment`,`flag` |
 
 `flag` 为不透明字符串，必须原样回传给 `set_friend_add_request` /
-`set_group_add_request`。当前动作注册表实现了 `set_group_add_request`；好友加好友请求处理动作未注册。
+`set_group_add_request`；两个处理动作均已注册。
 
 ## 5. meta_event
 
