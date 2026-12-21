@@ -73,8 +73,9 @@ func (m *Manager) installGoqBinder() {
 	})
 }
 
-// watchGoqPending periodically resolves the default-profile account and binds
-// any pending goq connection by pid. It exits when the manager stops.
+// watchGoqPending periodically resolves the accounts on every running QQ main
+// process and binds any pending goq connection by pid. It exits when the
+// manager stops.
 func (m *Manager) watchGoqPending() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -83,49 +84,97 @@ func (m *Manager) watchGoqPending() {
 		case <-m.goqWatchDone:
 			return
 		case <-ticker.C:
-			m.bindPendingByDefaultProfile()
+			m.bindPendingByProfiles()
 		}
 	}
 }
 
-// bindPendingByDefaultProfile binds a pending goq connection to the account in
-// the platform default QQ profile. It is the single-account fast path; multi-
-// account discovery adds per-user-data-dir resolution on top later.
-func (m *Manager) bindPendingByDefaultProfile() {
-	dir := qq.DefaultProfileDir()
+// bindPendingByProfiles walks every QQ main process (one per --user-data-dir
+// instance), reads each instance's user-data-dir, and binds a pending goq
+// connection for each logged-in account found there. It replaces the single
+// default-profile fast path so multi-open accounts are discovered too.
+func (m *Manager) bindPendingByProfiles() {
+	mains, err := qq.MainProcesses(qq.ProcessName())
+	if err != nil {
+		m.log.Debugf("goq pending bind: main processes err=%v", err)
+		return
+	}
+	for _, main := range mains {
+		m.bindPendingForMain(main)
+	}
+}
+
+func (m *Manager) bindPendingForMain(main qq.Process) {
+	cmd, err := qq.CommandLine(main.PID)
+	if err != nil {
+		m.log.Debugf("goq pending bind: cmdline pid=%d err=%v", main.PID, err)
+		return
+	}
+	dir := qq.ExtractUserDataDir(strings.Fields(cmd))
+	if dir == "" {
+		dir = qq.DefaultProfileDir()
+	}
 	if dir == "" {
 		return
 	}
-	acc, err := qq.DiscoverAccount(dir)
-	if err != nil {
-		m.log.Debugf("goq pending bind: discover %s err=%v", dir, err)
+	// Partitions is the per-instance signal (one qqnt_<uin> per user-data-dir,
+	// newest wins); login.enc is shared on Windows and only reports the last
+	// account that logged in anywhere, so it is a fallback, not the source.
+	uin := qq.DiscoverUINFromPartitions(dir)
+	nickname := ""
+	if uin <= 0 {
+		acc, aerr := qq.DiscoverAccount(dir)
+		if aerr != nil {
+			m.log.Debugf("goq pending bind: discover %s err=%v", dir, aerr)
+			return
+		}
+		uin, err = strconv.ParseInt(acc.UIN, 10, 64)
+		nickname = acc.Nickname
+	} else {
+		nickname = qq.NicknameFor(uin)
+	}
+	if err != nil || uin <= 0 {
+		m.log.Debugf("goq pending bind: uin invalid: %v", err)
 		return
 	}
-	uin, perr := strconv.ParseInt(acc.UIN, 10, 64)
-	if perr != nil || uin <= 0 {
-		m.log.Debugf("goq pending bind: uin %q invalid: %v", acc.UIN, perr)
+	// Register first: discovery must land the account even when it is not
+	// injected (no pending goq connection yet). Upsert is idempotent by uin, so
+	// this also covers a connection that announced its uin in the hello frame
+	// and was bound before the watcher saw it.
+	if m.registerAccount != nil {
+		if uerr := m.registerAccount(uin, nickname, dir); uerr != nil && m.log != nil {
+			m.log.Debugf("goq register account uin=%d: %v", uin, uerr)
+		}
+	}
+	hub := qq.StartGoqServer()
+	// Skip already-bound uins: BindByPID takes over (and closes) the previous
+	// connection, which makes QQ's reconnectLoop redial endlessly. Only bind a
+	// pending connection once.
+	if hub.BoundInstance(uin) != "" {
 		return
 	}
-	main, err := qq.MainProcess(qq.ProcessName())
-	if err != nil {
-		m.log.Debugf("goq pending bind: main process err=%v", err)
-		return
-	}
-	inst, berr := qq.StartGoqServer().BindByPID(main.PID, uin)
+	inst, berr := hub.BindByPID(main.PID, uin)
 	if berr != nil {
 		m.log.Debugf("goq pending bind: pid=%d uin=%d err=%v", main.PID, uin, berr)
 		return
 	}
 	m.log.Infof("goq pending bound: pid=%d uin=%d instance=%s", main.PID, uin, inst)
-	// Discovery registers the account too: a freshly logged-in QQ lands in the
-	// registry with autoInject=false, so the panel shows it without any manual
-	// config edit. The composition root supplies the registrar because the
-	// config files belong to it, not to the manager.
+}
+
+// registerAndBind persists a discovered account before attempting the goq
+// bind, so an account that is not injected is still registered when
+// BindByPID fails. A registrar error is logged and never blocks the bind.
+func (m *Manager) registerAndBind(pid uint32, uin int64, nickname, dir string, bind func(uint32, int64) (string, error)) (string, error) {
 	if m.registerAccount != nil {
-		if uerr := m.registerAccount(uin, acc.Nickname, dir); uerr != nil {
+		if uerr := m.registerAccount(uin, nickname, dir); uerr != nil && m.log != nil {
 			m.log.Debugf("goq register account uin=%d: %v", uin, uerr)
 		}
 	}
+	inst, berr := bind(pid, uin)
+	if berr != nil && m.log != nil {
+		m.log.Debugf("goq pending bind: pid=%d uin=%d err=%v", pid, uin, berr)
+	}
+	return inst, berr
 }
 
 func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {

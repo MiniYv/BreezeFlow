@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrNoAccount reports that login.enc is absent, corrupt or empty: there is no
@@ -147,6 +149,63 @@ func DefaultProfileDir() string {
 	default:
 		return ""
 	}
+}
+
+// DiscoverUINFromPartitions resolves the account logged in on one user-data-dir
+// from its Partitions directory: QQ writes one qqnt_<uin> partition per login
+// under <user-data-dir>/Partitions, so the most recently touched one is the
+// instance's current account. This works even when login.enc is shared across
+// instances (Windows keeps it in the default profile). Returns 0 when unknown.
+func DiscoverUINFromPartitions(profileDir string) int64 {
+	entries, err := os.ReadDir(filepath.Join(profileDir, "Partitions"))
+	if err != nil {
+		return 0
+	}
+	var best int64
+	var bestTime time.Time
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "qqnt_") {
+			continue
+		}
+		uin, perr := strconv.ParseInt(strings.TrimPrefix(name, "qqnt_"), 10, 64)
+		if perr != nil || uin < 10000 {
+			// qqnt_9210/9211/9212 are shared helper partitions, not accounts.
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			continue
+		}
+		if info.ModTime().After(bestTime) {
+			bestTime = info.ModTime()
+			best = uin
+		}
+	}
+	return best
+}
+
+// NicknameFor returns the remembered nickname for a uin from the default
+// profile's login.enc (the shared credential file), or "" when unknown.
+func NicknameFor(uin int64) string {
+	dir := DefaultProfileDir()
+	if dir == "" {
+		return ""
+	}
+	f, err := ReadLoginFile(dir)
+	if err != nil {
+		return ""
+	}
+	want := strconv.FormatInt(uin, 10)
+	for _, a := range f.LoginList {
+		if a.UIN == want {
+			return a.Nickname
+		}
+	}
+	return ""
 }
 
 // ResolveProfileDir picks a user-data-dir for one main process: its own command

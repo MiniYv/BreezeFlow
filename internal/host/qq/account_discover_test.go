@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 const loginEncSample = `{
@@ -172,5 +173,57 @@ func TestMainProcessAndChildrenMapping(t *testing.T) {
 	}
 	if _, ok := MainProcessInfo(nil); ok {
 		t.Fatal("empty process list must not yield a main process")
+	}
+}
+
+func writePartition(t *testing.T, profileDir, name string, mtime time.Time) {
+	t.Helper()
+	dir := filepath.Join(profileDir, "Partitions", name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dir, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDiscoverUINFromPartitionsNewestWins(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	recent := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	writePartition(t, dir, "qqnt_100001", old)
+	writePartition(t, dir, "qqnt_200002", recent)
+	if got := DiscoverUINFromPartitions(dir); got != 200002 {
+		t.Fatalf("uin = %d, want 200002", got)
+	}
+}
+
+func TestDiscoverUINFromPartitionsIgnoresHelperPartitions(t *testing.T) {
+	dir := t.TempDir()
+	writePartition(t, dir, "qqnt_9211", time.Now())
+	writePartition(t, dir, "qqnt_100001", time.Now())
+	if got := DiscoverUINFromPartitions(dir); got != 100001 {
+		t.Fatalf("uin = %d, want 100001 (helper qqnt_9211 must be ignored)", got)
+	}
+}
+
+func TestDiscoverUINFromPartitionsEmpty(t *testing.T) {
+	if got := DiscoverUINFromPartitions(t.TempDir()); got != 0 {
+		t.Fatalf("uin = %d, want 0", got)
+	}
+}
+
+func TestNicknameFor(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("NicknameFor reads the platform default profile")
+	}
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	writeLoginEnc(t, filepath.Join(dir, "QQ"), loginEncSample)
+	if got := NicknameFor(100001); got != "alpha" {
+		t.Fatalf("nickname = %q, want alpha", got)
+	}
+	if got := NicknameFor(999999999); got != "" {
+		t.Fatalf("unknown nickname = %q, want empty", got)
 	}
 }

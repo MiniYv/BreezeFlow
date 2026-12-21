@@ -99,3 +99,105 @@ func equalFold(a, b string) bool {
 	}
 	return true
 }
+
+// MainProcesses returns every Electron main process: the QQ processes that no
+// other QQ process lists as its parent. Several --user-data-dir instances each
+// contribute exactly one main process.
+func MainProcesses(name string) ([]Process, error) {
+	procs, err := FindProcesses(name)
+	if err != nil {
+		return nil, err
+	}
+	pids := make(map[uint32]bool, len(procs))
+	for _, p := range procs {
+		pids[p.PID] = true
+	}
+	var mains []Process
+	for _, p := range procs {
+		if !pids[p.ParentPID] {
+			mains = append(mains, p)
+		}
+	}
+	if len(mains) == 0 {
+		mains = procs
+	}
+	return mains, nil
+}
+
+// processBasicInformation is the 0-class info block NtQueryInformationProcess
+// returns; PebBaseAddress is the field we need.
+type processBasicInformation struct {
+	exitStatus      uintptr
+	pebBaseAddress  uintptr
+	affinityMask    uintptr
+	basePriority    uintptr
+	uniqueProcessID uintptr
+	inheritedFrom   uintptr
+}
+
+// unicodeString mirrors the NT UNICODE_STRING layout.
+type unicodeString struct {
+	length    uint16
+	maxLength uint16
+	buffer    uintptr
+}
+
+const processBasicInformationClass = 0
+
+var (
+	modNtdll                      = windows.NewLazySystemDLL("ntdll.dll")
+	procNtQueryInformationProcess = modNtdll.NewProc("NtQueryInformationProcess")
+)
+
+func ntQueryInformationProcess(h windows.Handle, class int32, info *processBasicInformation) error {
+	r1, _, _ := procNtQueryInformationProcess.Call(
+		uintptr(h), uintptr(class), uintptr(unsafe.Pointer(info)),
+		unsafe.Sizeof(*info), 0)
+	if r1 != 0 {
+		return fmt.Errorf("NtQueryInformationProcess status=%#x", r1)
+	}
+	return nil
+}
+
+func readProcMem(h windows.Handle, base uintptr, ptr unsafe.Pointer, size uintptr) error {
+	var read uintptr
+	err := windows.ReadProcessMemory(h, base, (*byte)(ptr), size, &read)
+	if err != nil {
+		return err
+	}
+	if read != size {
+		return fmt.Errorf("ReadProcessMemory short read %d/%d", read, size)
+	}
+	return nil
+}
+
+// CommandLine reads the full command line of a live process via its PEB
+// (x64 offsets: PEB.ProcessParameters at 0x20, CommandLine at 0x70).
+func CommandLine(pid uint32) (string, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, pid)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+
+	var pbi processBasicInformation
+	if err := ntQueryInformationProcess(h, processBasicInformationClass, &pbi); err != nil {
+		return "", err
+	}
+	var params uintptr
+	if err := readProcMem(h, pbi.pebBaseAddress+0x20, unsafe.Pointer(&params), unsafe.Sizeof(params)); err != nil {
+		return "", err
+	}
+	var cmd unicodeString
+	if err := readProcMem(h, params+0x70, unsafe.Pointer(&cmd), unsafe.Sizeof(cmd)); err != nil {
+		return "", err
+	}
+	if cmd.length == 0 || cmd.buffer == 0 {
+		return "", nil
+	}
+	buf := make([]uint16, cmd.length/2)
+	if err := readProcMem(h, cmd.buffer, unsafe.Pointer(&buf[0]), uintptr(len(buf))*2); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(buf), nil
+}
