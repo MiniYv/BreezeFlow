@@ -512,10 +512,13 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 
 	// Reuse wins for every mode. Never map a second copy into a process with a
 	// live Breezeflow pipe: duplicate IAT patching corrupts the target. When a
-	// profile is configured only that account's process may be reused.
-	if pid := s.ownerWithPipe(profilePID); pid != 0 {
-		t.Addf("selected existing hook pid=%d (reuse)", pid)
-		return pid, t, nil
+	// profile is configured only that account's process may be reused: an
+	// unmatched profile (profilePID == 0) must not reuse another account's hook.
+	if s.cfg.ProfileDir == "" || profilePID != 0 {
+		if pid := s.ownerWithPipe(profilePID); pid != 0 {
+			t.Addf("selected existing hook pid=%d (reuse)", pid)
+			return pid, t, nil
+		}
 	}
 
 	if mode == "auto" || mode == "attach" {

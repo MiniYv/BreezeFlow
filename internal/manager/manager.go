@@ -438,13 +438,17 @@ func (m *Manager) rehomePorts(id string, oldHTTP, oldWS, newHTTP, newWS int) {
 		if m.used[oldHTTP] == id {
 			delete(m.used, oldHTTP)
 		}
-		m.used[newHTTP] = id
+		if newHTTP > 0 {
+			m.used[newHTTP] = id
+		}
 	}
 	if oldWS != newWS {
 		if m.used[oldWS] == id {
 			delete(m.used, oldWS)
 		}
-		m.used[newWS] = id
+		if newWS > 0 {
+			m.used[newWS] = id
+		}
 	}
 }
 

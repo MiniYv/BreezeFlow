@@ -57,7 +57,32 @@ function Resolve-Instance($uin) {
     }
 }
 
+function Test-ProfileRunning($dir) {
+    $norm = [IO.Path]::GetFullPath($dir).TrimEnd('\').ToLowerInvariant()
+    $default = [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'QQ')).TrimEnd('\').ToLowerInvariant()
+    $procs = Get-CimInstance Win32_Process -Filter "Name='QQ.exe'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+        $cl = [string]$p.CommandLine
+        if ($cl -match '--type=') { continue }
+        $m = [regex]::Match($cl, '--user-data-dir=(?:"([^"]+)"|(\S+))')
+        if ($m.Success) {
+            $d = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+            $d = [IO.Path]::GetFullPath($d).TrimEnd('\').ToLowerInvariant()
+        } else { $d = $default }
+        if ($d -eq $norm) { return $true }
+    }
+    return $false
+}
+
 function Launch-One($info, [bool]$explicit) {
+    if (Test-ProfileRunning $info.ProfileDir) {
+        if ($script:dryRun) {
+            "dry-run: uin=$($info.UIN) -> skip (already running dir=$($info.ProfileDir))"
+        } else {
+            "skip uin=$($info.UIN): already running with dir=$($info.ProfileDir)"
+        }
+        return
+    }
     if ($script:dryRun) {
         if ($explicit) {
             "dry-run: single uin=$($info.UIN) -> launch (explicit)"

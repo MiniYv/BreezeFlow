@@ -230,7 +230,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 		})
 	}
 
-	if cfg.HTTP.Enabled {
+	if cfg.HTTP.Enabled && cfg.HTTP.Port > 0 {
 		httpGroup := groupOrDefault(cfg.HTTP.PermissionGroupID)
 		inst.http = transport.NewHTTP(transport.HTTPConfig{
 			Host: cfg.HTTP.Host, Port: cfg.HTTP.Port, Path: cfg.HTTP.Path,
@@ -248,7 +248,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 			status: "stopped", http: inst.http,
 		})
 	}
-	if cfg.WS.Enabled {
+	if cfg.WS.Enabled && cfg.WS.Port > 0 {
 		wsGroup := groupOrDefault(cfg.WS.PermissionGroupID)
 		inst.ws = transport.NewWS(transport.WSConfig{
 			Host: cfg.WS.Host, Port: cfg.WS.Port, Path: cfg.WS.Path,

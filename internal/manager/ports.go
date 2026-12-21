@@ -161,22 +161,6 @@ func (m *Manager) bindPendingForMain(main qq.Process) {
 	m.log.Infof("goq pending bound: pid=%d uin=%d instance=%s", main.PID, uin, inst)
 }
 
-// registerAndBind persists a discovered account before attempting the goq
-// bind, so an account that is not injected is still registered when
-// BindByPID fails. A registrar error is logged and never blocks the bind.
-func (m *Manager) registerAndBind(pid uint32, uin int64, nickname, dir string, bind func(uint32, int64) (string, error)) (string, error) {
-	if m.registerAccount != nil {
-		if uerr := m.registerAccount(uin, nickname, dir); uerr != nil && m.log != nil {
-			m.log.Debugf("goq register account uin=%d: %v", uin, uerr)
-		}
-	}
-	inst, berr := bind(pid, uin)
-	if berr != nil && m.log != nil {
-		m.log.Debugf("goq pending bind: pid=%d uin=%d err=%v", pid, uin, berr)
-	}
-	return inst, berr
-}
-
 func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
 	max := wire.ClampMaxFrameBytes(cfg.MaxFrameBytes)
 	switch cfg.Kind {

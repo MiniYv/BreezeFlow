@@ -8,6 +8,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -97,10 +98,13 @@ func (m *Manager) Inject(req ui.InjectRequest) (ui.InjectResult, error) {
 		if inst.cfg.Source.Kind != "qq" {
 			continue
 		}
-		if wantProfile != "" && inst.cfg.Source.ProfileDir != "" &&
-			strings.EqualFold(inst.cfg.Source.ProfileDir, wantProfile) {
-			target = inst
-			break
+		if wantProfile != "" {
+			if inst.cfg.Source.ProfileDir != "" &&
+				strings.EqualFold(filepath.Clean(inst.cfg.Source.ProfileDir), filepath.Clean(wantProfile)) {
+				target = inst
+				break
+			}
+			continue
 		}
 		if target == nil {
 			target = inst
