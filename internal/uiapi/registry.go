@@ -12,6 +12,7 @@ import (
 	"strconv"
 
 	"obrt/internal/boot/config"
+	"obrt/internal/ui"
 )
 
 // registryPaths resolves the config layout from the panel's obrt.json path.
@@ -100,6 +101,12 @@ func (s *Server) handleSetRegistryAutoInject(w http.ResponseWriter, r *http.Requ
 	if inst, lerr := config.LoadInstanceFile(paths.InstanceFile(acc.InstanceID)); lerr == nil {
 		inst.Source.AutoInject = body.AutoInject
 		_ = config.SaveInstanceFile(paths.InstanceFile(acc.InstanceID), inst)
+	}
+	// Push it into the running manager too, so a standalone API call takes
+	// effect without a daemon restart; a same-value push is a no-op there.
+	if s.host != nil {
+		v := body.AutoInject
+		_ = s.host.UpdateInstance(acc.InstanceID, ui.InstancePatch{AutoInject: &v})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"account": acc})
 }

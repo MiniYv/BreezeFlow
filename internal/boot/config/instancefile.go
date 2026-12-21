@@ -263,6 +263,8 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 	}
 	acc := Account{UIN: uin, InstanceID: id, ProfileDir: profileDir, AutoInject: false, Nickname: nickname}
 	if err := reg.Add(acc); err != nil {
+		// Do not leave an orphan instance file behind on a registry failure.
+		_ = os.Remove(paths.InstanceFile(id))
 		return Account{}, false, err
 	}
 	if err := SaveRegistry(paths.Registry, reg); err != nil {

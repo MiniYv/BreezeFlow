@@ -89,9 +89,6 @@ func (m *Manager) persistServers(inst *instance) error {
 		file := instanceJSONPath(m.configPath, instID)
 		obj, rerr := readConfigMapAt(file)
 		if rerr != nil {
-			if os.IsNotExist(rerr) {
-				return nil
-			}
 			return rerr
 		}
 		applyServersObject(obj, extras, primaryHTTP, primaryWS)

@@ -218,9 +218,21 @@ func Assemble(opts Options) (*App, error) {
 }
 
 func (a *App) Start(ctx context.Context) error {
+	// Accounts added by hand (uin only) carry no profileDir; fill it from the
+	// registry so multi-account injection still pins the right QQ process.
+	var reg *config.Registry
+	if paths, perr := config.Resolve(a.cfgPath); perr == nil {
+		reg, _ = config.LoadRegistry(paths.Registry)
+	}
 	cfgs := make([]manager.Config, 0, len(a.Cfg.Instances))
 	for _, inst := range a.Cfg.Instances {
 		instanceConcurrency := inst.InstanceConcurrency
+		profileDir := inst.Source.ProfileDir
+		if profileDir == "" && inst.Source.Kind == "qq" && inst.Identity.UIN > 0 && reg != nil {
+			if acc, ok := reg.FindByUIN(inst.Identity.UIN); ok {
+				profileDir = acc.ProfileDir
+			}
+		}
 		cfgs = append(cfgs, manager.Config{
 			ID:      inst.ID,
 			Enabled: inst.Enabled,
@@ -229,7 +241,7 @@ func (a *App) Start(ctx context.Context) error {
 				ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
 				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
 				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
-				ProfileDir: inst.Source.ProfileDir,
+				ProfileDir: profileDir,
 			},
 			UIN:      inst.Identity.UIN,
 			QRPage:   a.QRPage,
