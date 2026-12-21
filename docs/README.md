@@ -9,6 +9,7 @@
 - [API 动作清单](api.md)
 - [OneBot v11 动作](contract/onebot-api.md)
 - [OneBot v11 事件](contract/onebot-events.md)
+- [OneBot 12 支持](contract/onebot12.md)
 - [WebUI API](contract/webui.md)
 - [MCP](mcp.md)
 - [Docker 部署指南](docker部署指南.md)
