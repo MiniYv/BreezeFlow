@@ -87,7 +87,8 @@ export type ServerSpec = {
   target: string;
   retrySecond: number;
   messageFormat: string;
-  protocol: string;
+  // Optional on the wire: absent means OneBot 11, and older fixtures predate it.
+  protocol?: string;
   report: boolean;
   reportUrl: string;
   maxPayload: number;

@@ -134,13 +134,24 @@ func (c *principalCapture) ExecuteJSON(ctx context.Context, raw []byte) model.Ac
 	return model.OK(map[string]any{"ok": true})
 }
 
+func (c *principalCapture) ExecuteV12JSON(ctx context.Context, raw []byte) []byte {
+	c.mu.Lock()
+	c.last, c.has = model.PrincipalFrom(ctx)
+	c.calls++
+	c.mu.Unlock()
+	return []byte(`{"status":"ok","retcode":0,"data":null,"message":""}`)
+}
+
 func (c *principalCapture) Subscribe(buf int) (<-chan []byte, func()) { return nil, func() {} }
 func (c *principalCapture) SubscribeFormat(buf int, format string) (<-chan []byte, func()) {
 	return nil, func() {}
 }
-func (c *principalCapture) LifecycleFrame(subType string) []byte { return nil }
-func (c *principalCapture) SelfID() int64                        { return 10001 }
-func (c *principalCapture) StatusTuple() (bool, bool, int64)     { return true, true, 1 }
+func (c *principalCapture) SubscribeStyle(buf int, protocol, format string) (<-chan []byte, func()) {
+	return nil, func() {}
+}
+func (c *principalCapture) LifecycleFrame(protocol, subType string) []byte { return nil }
+func (c *principalCapture) SelfID() int64                                  { return 10001 }
+func (c *principalCapture) StatusTuple() (bool, bool, int64)               { return true, true, 1 }
 
 func (c *principalCapture) got() (model.Principal, bool, int) {
 	c.mu.Lock()
