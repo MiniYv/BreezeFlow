@@ -542,16 +542,28 @@ export default function Instances() {
                     </select>,
                   )
                 : null}
-              {field(t("instances.server.messageFormat"),
+              {field(t("instances.server.protocol"),
                 <select
-                  value={form.messageFormat || "array"}
-                  onChange={(event) => setForm({ ...form, messageFormat: event.target.value })}
+                  value={form.protocol || "11"}
+                  onChange={(event) => setForm({ ...form, protocol: event.target.value })}
                   className={inputClass}
                 >
-                  <option value="array">{t("instances.server.formats.array")}</option>
-                  <option value="string">{t("instances.server.formats.string")}</option>
+                  <option value="11">{t("instances.server.protocols.v11")}</option>
+                  <option value="12">{t("instances.server.protocols.v12")}</option>
                 </select>,
               )}
+              {(form.protocol || "11") !== "12"
+                ? field(t("instances.server.messageFormat"),
+                    <select
+                      value={form.messageFormat || "array"}
+                      onChange={(event) => setForm({ ...form, messageFormat: event.target.value })}
+                      className={inputClass}
+                    >
+                      <option value="array">{t("instances.server.formats.array")}</option>
+                      <option value="string">{t("instances.server.formats.string")}</option>
+                    </select>,
+                  )
+                : null}
               {form.kind === "ws-client" || form.kind === "http-client"
                 ? field(t("instances.server.retrySecond"),
                     <input

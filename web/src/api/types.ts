@@ -87,6 +87,7 @@ export type ServerSpec = {
   target: string;
   retrySecond: number;
   messageFormat: string;
+  protocol: string;
   report: boolean;
   reportUrl: string;
   maxPayload: number;

@@ -53,6 +53,11 @@ export default {
     off: "Disabled (toggle on again from the list after saving)",
     retrySecond: "Reconnect interval (seconds, 0 = default)",
     targetLabel: "Target URL",
+    protocol: "Protocol",
+    protocols: {
+      v11: "OneBot 11 (v11)",
+      v12: "OneBot 12 (v12)",
+    },
     messageFormat: "Message format",
   formats: {
     array: "Array",

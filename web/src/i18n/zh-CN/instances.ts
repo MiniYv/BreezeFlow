@@ -53,6 +53,11 @@ export default {
     off: "已停用（保存后可在列表再次开启）",
     retrySecond: "重连间隔（秒，0 为默认）",
     targetLabel: "目标地址",
+    protocol: "协议版本",
+    protocols: {
+      v11: "OneBot 11（v11）",
+      v12: "OneBot 12（v12）",
+    },
     messageFormat: "消息格式",
   formats: {
     array: "数组（array）",
