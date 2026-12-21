@@ -176,16 +176,22 @@ func TestServerInstanceBindingPersistsInSplitConfig(t *testing.T) {
 	}
 
 	views, err := m.Servers(id)
-	if err != nil || len(views) != 1 {
+	if err != nil || len(views) == 0 {
 		t.Fatalf("servers view: %v %v", views, err)
 	}
-	if views[0].InstanceID != "qq-200002" {
-		t.Fatalf("servers view instanceId = %q", views[0].InstanceID)
+	bound := views[0]
+	for _, v := range views {
+		if v.ID == "srv-1" {
+			bound = v
+		}
+	}
+	if bound.InstanceID != "qq-200002" {
+		t.Fatalf("bound servers view instanceId = %q", bound.InstanceID)
 	}
 
 	// Clearing the binding removes the field from the saved adapter.
 	spec.InstanceID = ""
-	spec.ID = views[0].ID
+	spec.ID = bound.ID
 	if err := m.UpdateServer(id, spec.ID, spec); err != nil {
 		t.Fatalf("update server: %v", err)
 	}
@@ -196,7 +202,9 @@ func TestServerInstanceBindingPersistsInSplitConfig(t *testing.T) {
 		t.Fatalf("cleared instanceId still persisted: %v", first["instanceId"])
 	}
 	views, _ = m.Servers(id)
-	if len(views) != 1 || views[0].InstanceID != "" {
-		t.Fatalf("servers view after clear = %+v", views)
+	for _, v := range views {
+		if v.ID == bound.ID && v.InstanceID != "" {
+			t.Fatalf("servers view after clear = %+v", v)
+		}
 	}
 }

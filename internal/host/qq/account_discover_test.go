@@ -137,6 +137,19 @@ func TestResolveProfileDir(t *testing.T) {
 	}
 }
 
+func TestSplitCommandLine(t *testing.T) {
+	got := SplitCommandLine(`"C:\prof\QQ.exe" --user-data-dir="C:\prof\a b\AppData\Roaming\QQ" --no-sandbox`)
+	if len(got) != 3 {
+		t.Fatalf("args = %q, want 3", got)
+	}
+	if got[0] != `C:\prof\QQ.exe` {
+		t.Fatalf("argv0 = %q", got[0])
+	}
+	if dir := ExtractUserDataDir(got); dir != `C:\prof\a b\AppData\Roaming\QQ` {
+		t.Fatalf("user-data-dir = %q", dir)
+	}
+}
+
 func TestDefaultProfileDirPlatform(t *testing.T) {
 	switch runtime.GOOS {
 	case "windows":

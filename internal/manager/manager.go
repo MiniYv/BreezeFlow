@@ -500,6 +500,15 @@ func (m *Manager) RestartInstance(id string) error {
 		_ = newInst.Stop(ctx)
 		return err
 	}
+	// Panel restart means "re-inject this one account": a dormant QQ instance
+	// (autoInject=false) only starts its control plane in Start, so open its
+	// capture path explicitly. Other accounts are untouched.
+	if cfg.Source.Kind == "qq" {
+		if err := newInst.startQQCapture(ctx); err != nil {
+			_ = newInst.Stop(ctx)
+			return err
+		}
+	}
 	m.mu.Lock()
 	m.insts[id] = newInst
 	m.mu.Unlock()

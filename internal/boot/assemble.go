@@ -253,7 +253,7 @@ func (a *App) Start(ctx context.Context) error {
 				Enabled: inst.OneBot.WS.Enabled, Host: inst.OneBot.WS.Host,
 				Port: inst.OneBot.WS.Port, Path: inst.OneBot.WS.Path,
 				AccessToken: inst.OneBot.WS.AccessToken, Role: inst.OneBot.WS.Role,
-				MaxPayload: inst.OneBot.WS.MaxPayload,
+				MaxPayload:        inst.OneBot.WS.MaxPayload,
 				PermissionGroupID: inst.OneBot.WS.PermissionGroupID,
 				RateLimit:         inst.OneBot.WS.RateLimit,
 				Concurrency:       inst.OneBot.WS.Concurrency,

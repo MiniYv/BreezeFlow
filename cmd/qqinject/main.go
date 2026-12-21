@@ -114,7 +114,7 @@ func attach(f *flags) (frameConn, uint32) {
 			}
 			path = resolved
 		}
-		pid, err := qq.SpawnAndInject(path, f.dll)
+		pid, err := qq.SpawnAndInject(path, f.dll, "")
 		if err != nil {
 			fail("spawn", err)
 		}

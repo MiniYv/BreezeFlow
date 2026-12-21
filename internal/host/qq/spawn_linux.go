@@ -5,6 +5,7 @@ package qq
 
 import "fmt"
 
-func SpawnAndInject(qqPath, dllPath string) (uint32, error) {
+func SpawnAndInject(qqPath, dllPath, userDataDir string) (uint32, error) {
+	_ = userDataDir
 	return 0, fmt.Errorf("qq: spawn injection is windows-only; use injectMode=auto or preload on Linux")
 }

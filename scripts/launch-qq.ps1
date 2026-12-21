@@ -7,8 +7,8 @@
 # Starts QQ.exe --user-data-dir=<profileDir> and detaches; obrtd's own injector
 # attaches to the new process. This script never enumerates or kills QQ.
 param(
-    [int]$QQ,
-    [switch]$DryRun,
+    [string]$QQ = "",
+    [Alias('dry-run')][switch]$DryRun,
     [switch]$WhatIf
 )
 
@@ -27,10 +27,10 @@ function Resolve-Instance($uin) {
     $registered = $false
 
     if (Test-Path $registry) {
-        $data = Get-Content $registry -Raw | ConvertFrom-Json
+        $data = Get-Content $registry -Raw -Encoding UTF8 | ConvertFrom-Json
         $acct = $null
         foreach ($a in $data.accounts) {
-            if ($a.uin -eq $uin) { $acct = $a; break }
+            if ("$($a.uin)" -eq "$uin") { $acct = $a; break }
         }
         if ($acct) {
             $registered = $true
@@ -42,7 +42,7 @@ function Resolve-Instance($uin) {
 
     $inst = Join-Path $root ("config\instances\qq-$uin\instance.json")
     if (Test-Path $inst) {
-        $idata = Get-Content $inst -Raw | ConvertFrom-Json
+        $idata = Get-Content $inst -Raw -Encoding UTF8 | ConvertFrom-Json
         if (-not $prof) { $prof = $idata.source.profileDir }
         if ($idata.source.qqPath) { $qqPath = $idata.source.qqPath }
         if (-not $instanceId) { $instanceId = $idata.id }
@@ -57,9 +57,9 @@ function Resolve-Instance($uin) {
     }
 }
 
-function Launch-One($info) {
+function Launch-One($info, [bool]$explicit) {
     if ($script:dryRun) {
-        if ($PSBoundParameters.ContainsKey('QQ')) {
+        if ($explicit) {
             "dry-run: single uin=$($info.UIN) -> launch (explicit)"
         } elseif ($info.AutoInject) {
             "dry-run: uin=$($info.UIN) -> launch (autoInject=true)"
@@ -72,29 +72,34 @@ function Launch-One($info) {
     "launched: uin=$($info.UIN) qq=$($info.QQPath) dir=$($info.ProfileDir)"
 }
 
-if ($QQ -ne 0) {
-    $info = Resolve-Instance $QQ
-    Launch-One $info
+if ($QQ -ne "") {
+    try {
+        $info = Resolve-Instance $QQ
+    } catch {
+        if ($script:dryRun) { "dry-run: uin=$QQ -> skip ($($_.Exception.Message))" } else { [Console]::Error.WriteLine("skip uin=${QQ}: $($_.Exception.Message)") }
+        exit 0
+    }
+    Launch-One $info $true
     exit 0
 }
 
 # auto mode: launch only autoInject=true accounts, skip the rest.
 if (-not (Test-Path $registry)) {
-    "registry not found: $registry; nothing to launch" >&2
+    [Console]::Error.WriteLine("registry not found: $registry; nothing to launch")
     exit 1
 }
-$data = Get-Content $registry -Raw | ConvertFrom-Json
+$data = Get-Content $registry -Raw -Encoding UTF8 | ConvertFrom-Json
 foreach ($acct in $data.accounts) {
-    $uin = [int]$acct.uin
+    $uin = "$($acct.uin)"
     if ([bool]$acct.autoInject -ne $true) {
         if ($script:dryRun) { "dry-run: uin=$uin -> skip (autoInject=false)" }
         continue
     }
     try {
         $info = Resolve-Instance $uin
-        Launch-One $info
+        Launch-One $info $false
     } catch {
-        "skip uin=$uin: $_" >&2
+        if ($script:dryRun) { "dry-run: uin=$uin -> skip ($($_.Exception.Message))" } else { [Console]::Error.WriteLine("skip uin=${uin}: $($_.Exception.Message)") }
     }
 }
 exit 0

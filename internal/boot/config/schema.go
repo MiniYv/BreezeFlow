@@ -75,15 +75,15 @@ type QzoneConfig struct {
 }
 
 type OneBotHTTP struct {
-	Enabled           bool                      `json:"enabled"`
-	Host              string                    `json:"host"`
-	Port              int                       `json:"port"`
-	Path              string                    `json:"path"`
-	AccessToken       string                    `json:"accessToken"`
-	MaxBody           int64                     `json:"maxBodyBytes"`
-	PermissionGroupID string                    `json:"permissionGroupId,omitempty"`
-	RateLimit         *model.RateLimitOverride  `json:"rateLimit,omitempty"`
-	Concurrency       *model.ConcurrencyLimit   `json:"concurrency,omitempty"`
+	Enabled           bool                     `json:"enabled"`
+	Host              string                   `json:"host"`
+	Port              int                      `json:"port"`
+	Path              string                   `json:"path"`
+	AccessToken       string                   `json:"accessToken"`
+	MaxBody           int64                    `json:"maxBodyBytes"`
+	PermissionGroupID string                   `json:"permissionGroupId,omitempty"`
+	RateLimit         *model.RateLimitOverride `json:"rateLimit,omitempty"`
+	Concurrency       *model.ConcurrencyLimit  `json:"concurrency,omitempty"`
 }
 
 type OneBotWS struct {

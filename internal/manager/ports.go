@@ -110,7 +110,7 @@ func (m *Manager) bindPendingForMain(main qq.Process) {
 		m.log.Debugf("goq pending bind: cmdline pid=%d err=%v", main.PID, err)
 		return
 	}
-	dir := qq.ExtractUserDataDir(strings.Fields(cmd))
+	dir := qq.ExtractUserDataDir(qq.SplitCommandLine(cmd))
 	if dir == "" {
 		dir = qq.DefaultProfileDir()
 	}
@@ -206,6 +206,7 @@ func openEndpoint(cfg SourceConfig, log *obs.Logger) (session.Endpoint, error) {
 			ProcessName: cfg.ProcessName, DLLPath: cfg.DLLPath, PipeName: cfg.PipeName,
 			QQPath: cfg.QQPath, PID: cfg.PID, MaxFrameBytes: max, Log: log,
 			InjectMode: cfg.InjectMode, SessionAddr: cfg.SessionAddr,
+			ProfileDir: cfg.ProfileDir,
 		}), nil
 	case "fake":
 		return session.NewFake(), nil

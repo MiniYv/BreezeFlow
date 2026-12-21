@@ -23,7 +23,7 @@ func startSplitServer(t *testing.T) (*Server, *ui.Stub, string) {
 }
 
 func TestPatchInstanceAutoInject(t *testing.T) {
-	srv, _, base := startSplitServer(t)
+	_, _, base := startSplitServer(t)
 	c := login(t, base, "tok")
 
 	if code, out := c.do(http.MethodPatch, "/api/instances/main",
@@ -71,14 +71,15 @@ func TestPatchInstanceAutoInject(t *testing.T) {
 }
 
 func TestServerInstanceBindingAPI(t *testing.T) {
-	srv, _, base := startSplitServer(t)
+	_, _, base := startSplitServer(t)
 	c := login(t, base, "tok")
 
 	body := map[string]any{
 		"kind": "http", "host": "127.0.0.1", "port": 3999, "path": "/",
 		"permissionGroupId": "default", "instanceId": "qq-200002", "enabled": false,
 	}
-	if code, out := c.do(http.MethodPost, "/api/instances/main/servers", body, true); code != http.StatusOK {
+	code, out := c.do(http.MethodPost, "/api/instances/main/servers", body, true)
+	if code != http.StatusOK {
 		t.Fatalf("create server: %d %+v", code, out)
 	}
 	list := out["servers"].([]any)
@@ -90,7 +91,7 @@ func TestServerInstanceBindingAPI(t *testing.T) {
 		t.Fatalf("created instanceId = %v", spec["instanceId"])
 	}
 
-	code, out := c.do(http.MethodGet, "/api/instances/main/servers", nil, false)
+	code, out = c.do(http.MethodGet, "/api/instances/main/servers", nil, false)
 	if code != http.StatusOK {
 		t.Fatalf("list servers: %d %+v", code, out)
 	}
@@ -104,12 +105,15 @@ func TestServerInstanceBindingAPI(t *testing.T) {
 		"id": spec["id"], "kind": "http", "host": "127.0.0.1", "port": 3999, "path": "/",
 		"permissionGroupId": "default", "instanceId": "", "enabled": false,
 	}
-	if code, out := c.do(http.MethodPatch, "/api/instances/main/servers/srv-1", update, true); code != http.StatusOK {
+	if code, out = c.do(http.MethodPatch, "/api/instances/main/servers/srv-1", update, true); code != http.StatusOK {
 		t.Fatalf("update server: %d %+v", code, out)
 	}
 	list = out["servers"].([]any)
-	if len(list) != 1 || list[0].(map[string]any)["instanceId"] != "" {
-		t.Fatalf("cleared instanceId: %+v", list)
+	if len(list) != 1 {
+		t.Fatalf("servers after clear: %+v", list)
+	}
+	if id, _ := list[0].(map[string]any)["instanceId"].(string); id != "" {
+		t.Fatalf("cleared instanceId still present: %+v", list[0])
 	}
 }
 

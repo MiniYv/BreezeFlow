@@ -29,13 +29,13 @@ type AdapterView struct {
 }
 
 type InstanceView struct {
-	ID       string `json:"id"`
-	Enabled  bool   `json:"enabled"`
+	ID      string `json:"id"`
+	Enabled bool   `json:"enabled"`
 	// AutoInject mirrors the persisted auto-injection flag; the panel uses it
 	// to tell a disabled account from a running but dormant one.
-	AutoInject bool  `json:"autoInject"`
-	UIN      int64  `json:"uin"`
-	Nickname string `json:"nickname"`
+	AutoInject bool   `json:"autoInject"`
+	UIN        int64  `json:"uin"`
+	Nickname   string `json:"nickname"`
 	// AvatarVersion changes whenever the cached picture file changes, so the
 	// panel can request a new URL instead of showing its stale copy first.
 	AvatarVersion int64         `json:"avatarVersion"`
@@ -148,12 +148,12 @@ type ServerView struct {
 }
 
 type InstancePatch struct {
-	Enabled             *bool                    `json:"enabled,omitempty"`
-	Source              *string                  `json:"source,omitempty"`
-	HTTPPort            *int                     `json:"httpPort,omitempty"`
-	WSPort              *int                     `json:"wsPort,omitempty"`
-	MessageFormat       *string                  `json:"messageFormat,omitempty"`
-	ReportSelf          *bool                    `json:"reportSelfMessage,omitempty"`
+	Enabled             *bool                   `json:"enabled,omitempty"`
+	Source              *string                 `json:"source,omitempty"`
+	HTTPPort            *int                    `json:"httpPort,omitempty"`
+	WSPort              *int                    `json:"wsPort,omitempty"`
+	MessageFormat       *string                 `json:"messageFormat,omitempty"`
+	ReportSelf          *bool                   `json:"reportSelfMessage,omitempty"`
 	InstanceConcurrency *model.ConcurrencyLimit `json:"instanceConcurrency,omitempty"`
 	// Per-account onebot permission group bindings.
 	HTTPPermissionGroupID *string `json:"httpPermissionGroupId,omitempty"`

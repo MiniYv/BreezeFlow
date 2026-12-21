@@ -29,6 +29,9 @@ type Config struct {
 	AttachTimeout time.Duration
 	// PID pins a specific process; 0 selects the first match.
 	PID uint32
+	// ProfileDir is the QQ --user-data-dir of this account. When set, process
+	// selection only considers the main process launched with that directory.
+	ProfileDir string
 	// QQPath is the client executable, launched when QQ is not running.
 	QQPath string
 	// SessionAddr is the TCP listener for external injectors (Linux).
@@ -315,15 +318,17 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 }
 
 // ownerWithPipe returns the pid of a running client whose hook pipe answers.
-//
-// QQ's process tree is not stable: the "main" process changes across restarts, so
-// the only reliable identity is the pipe name, which embeds the injected pid.
-func (s *Source) ownerWithPipe() uint32 {
+// When restrictPID is non-zero only that process is considered, so a
+// profile-pinned account never reuses another account's hook.
+func (s *Source) ownerWithPipe(restrictPID uint32) uint32 {
 	procs, err := FindProcesses(s.cfg.ProcessName)
 	if err != nil {
 		return 0
 	}
 	for _, p := range procs {
+		if restrictPID != 0 && p.PID != restrictPID {
+			continue
+		}
 		if s.hookAlreadyLive(p.PID) {
 			return p.PID
 		}
@@ -496,9 +501,19 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 		t.Addf("candidate pid=%d parent=%d image=%q hookPipe=%v", procs[i].PID, procs[i].ParentPID, procs[i].Exe, s.hookAlreadyLive(procs[i].PID))
 	}
 
+	// Multi-account: a configured profileDir pins the account to the main
+	// process launched with that --user-data-dir. Other QQ instances must never
+	// be selected, injected or reused for this account.
+	profilePID := uint32(0)
+	if s.cfg.ProfileDir != "" {
+		profilePID = MainPIDForProfile(s.cfg.ProcessName, s.cfg.ProfileDir)
+		t.Addf("profile=%q main pid=%d", s.cfg.ProfileDir, profilePID)
+	}
+
 	// Reuse wins for every mode. Never map a second copy into a process with a
-	// live Breezeflow pipe: duplicate IAT patching corrupts the target.
-	if pid := s.ownerWithPipe(); pid != 0 {
+	// live Breezeflow pipe: duplicate IAT patching corrupts the target. When a
+	// profile is configured only that account's process may be reused.
+	if pid := s.ownerWithPipe(profilePID); pid != 0 {
 		t.Addf("selected existing hook pid=%d (reuse)", pid)
 		return pid, t, nil
 	}
@@ -516,20 +531,32 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 				if selected == 0 {
 					return 0, t, fmt.Errorf("%s: selected pid %d is not a running QQ process", ReasonConflict, s.cfg.PID)
 				}
+			} else if s.cfg.ProfileDir != "" {
+				// Profile-pinned account: never fall back to another account's
+				// process. A miss means this account's QQ is not running.
+				selected = profilePID
+				if selected == 0 {
+					if mode == "attach" {
+						return 0, t, fmt.Errorf("%s: QQ for profile %s is not running", ReasonConflict, s.cfg.ProfileDir)
+					}
+					t.Addf("no running QQ for profile %q; spawning", s.cfg.ProfileDir)
+				}
 			} else if main, err := MainProcess(s.cfg.ProcessName); err == nil {
 				selected = main.PID
 			} else {
 				selected = procs[0].PID
 			}
-			if s.hookAlreadyLive(selected) {
+			if selected != 0 && s.hookAlreadyLive(selected) {
 				t.Addf("selected pid=%d has hook pipe; reuse", selected)
 				return selected, t, nil
 			}
-			if s.cfg.Log != nil {
-				s.cfg.Log.Infof("inject mode=%s selected running pid=%d (attach)", mode, selected)
+			if selected != 0 {
+				if s.cfg.Log != nil {
+					s.cfg.Log.Infof("inject mode=%s selected running pid=%d (attach)", mode, selected)
+				}
+				t.Addf("selected running pid=%d for attach; hook pipe confirmed absent", selected)
+				return selected, t, nil
 			}
-			t.Addf("selected running pid=%d for attach; hook pipe confirmed absent", selected)
-			return selected, t, nil
 		}
 		if mode == "attach" {
 			return 0, t, fmt.Errorf("%s: attach requested but no %s process is running", ReasonConflict, s.cfg.ProcessName)
@@ -537,8 +564,13 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 	}
 
 	if mode == "spawn" || mode == "auto" {
-		if len(procs) > 0 {
+		if len(procs) > 0 && s.cfg.ProfileDir == "" {
 			return 0, t, fmt.Errorf("%s: QQ is running without a hook; explicit spawn mode will not inject into it. Use auto/attach or stop QQ", ReasonConflict)
+		}
+		if s.cfg.ProfileDir != "" {
+			if existing := MainPIDForProfile(s.cfg.ProcessName, s.cfg.ProfileDir); existing != 0 {
+				return 0, t, fmt.Errorf("%s: QQ for profile %s is already running (pid %d) without a hook; stop it before a spawn injection", ReasonConflict, s.cfg.ProfileDir, existing)
+			}
 		}
 		qqPath := s.cfg.QQPath
 		if qqPath == "" {
@@ -554,7 +586,7 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 		if s.cfg.Log != nil {
 			s.cfg.Log.Infof("inject mode=%s spawning %s with early injection", mode, qqPath)
 		}
-		pid, err := SpawnAndInject(qqPath, s.cfg.DLLPath)
+		pid, err := SpawnAndInject(qqPath, s.cfg.DLLPath, s.cfg.ProfileDir)
 		if err != nil {
 			t.Addf("spawn+inject failed: %v", err)
 			return 0, t, fmt.Errorf("%s: %w", ReasonInjectFail, err)

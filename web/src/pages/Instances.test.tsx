@@ -361,8 +361,9 @@ describe("Instances server form and binding", () => {
     renderPage();
     await screen.findByTestId("instance-card-qq-100001");
     fireEvent.click(screen.getByRole("button", { name: "添加服务" }));
-    const bind = await screen.findByTestId("server-bind-instance");
-    await screen.findByRole("option", { name: "beta (200002)" });
+    const bind = (await screen.findByTestId("server-bind-instance")) as HTMLSelectElement;
+    const options = Array.from(bind.options).map((o) => ({ value: o.value, text: o.text }));
+    expect(options.map((o) => o.text)).toContain("beta (200002)");
     fireEvent.change(bind, { target: { value: "qq-200002" } });
 
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -399,7 +400,7 @@ describe("Instances server form and binding", () => {
     renderPage();
     const ownerSelect = (await screen.findByTestId("server-owner-select")) as HTMLSelectElement;
     expect(ownerSelect.value).toBe("qq-100001");
-    expect(mocks.servers).toHaveBeenCalledWith("qq-100001");
+    await waitFor(() => expect(mocks.servers).toHaveBeenCalledWith("qq-100001"));
 
     fireEvent.change(ownerSelect, { target: { value: "qq-200002" } });
     await waitFor(() => expect(mocks.servers).toHaveBeenCalledWith("qq-200002"));

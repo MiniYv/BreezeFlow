@@ -208,6 +208,65 @@ func NicknameFor(uin int64) string {
 	return ""
 }
 
+// SplitCommandLine splits a Windows-style command line into arguments,
+// honoring double quotes so paths with spaces stay one argument.
+func SplitCommandLine(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		switch {
+		case r == '"':
+			inQuote = !inQuote
+		case (r == ' ' || r == '\t') && !inQuote:
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return out
+}
+
+// MainPIDForProfile returns the PID of the QQ main process launched with
+// profileDir as --user-data-dir (case-insensitive). 0 when none matches.
+func MainPIDForProfile(processName, profileDir string) uint32 {
+	if profileDir == "" {
+		return 0
+	}
+	if processName == "" {
+		processName = ProcessName()
+	}
+	mains, err := MainProcesses(processName)
+	if err != nil {
+		return 0
+	}
+	want := filepath.Clean(profileDir)
+	for _, m := range mains {
+		cmd, cerr := CommandLine(m.PID)
+		if cerr != nil {
+			continue
+		}
+		dir := ExtractUserDataDir(SplitCommandLine(cmd))
+		if dir == "" {
+			dir = DefaultProfileDir()
+		}
+		if dir == "" {
+			continue
+		}
+		if strings.EqualFold(filepath.Clean(dir), want) {
+			return m.PID
+		}
+	}
+	return 0
+}
+
 // ResolveProfileDir picks a user-data-dir for one main process: its own command
 // line first, then its children's, then the platform default.
 func ResolveProfileDir(selfArgs []string, childArgs [][]string) string {

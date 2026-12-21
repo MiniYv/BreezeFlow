@@ -8,6 +8,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"obrt/internal/host/qq"
@@ -79,12 +80,30 @@ func (m *Manager) hooked(pid uint32) bool {
 // The panel calls this on a button press; nothing here restarts a client that is
 // already running, because a reconnect is enough to pick up an existing hook.
 func (m *Manager) Inject(req ui.InjectRequest) (ui.InjectResult, error) {
+	// When a pid is given, prefer the instance whose profileDir matches that
+	// process so multi-account injection never lands on the wrong account.
+	wantProfile := ""
+	if req.PID != 0 {
+		if cmd, cerr := qq.CommandLine(req.PID); cerr == nil {
+			wantProfile = qq.ExtractUserDataDir(qq.SplitCommandLine(cmd))
+			if wantProfile == "" {
+				wantProfile = qq.DefaultProfileDir()
+			}
+		}
+	}
 	m.mu.RLock()
 	var target *instance
 	for _, inst := range m.insts {
-		if inst.cfg.Source.Kind == "qq" {
+		if inst.cfg.Source.Kind != "qq" {
+			continue
+		}
+		if wantProfile != "" && inst.cfg.Source.ProfileDir != "" &&
+			strings.EqualFold(inst.cfg.Source.ProfileDir, wantProfile) {
 			target = inst
 			break
+		}
+		if target == nil {
+			target = inst
 		}
 	}
 	m.mu.RUnlock()

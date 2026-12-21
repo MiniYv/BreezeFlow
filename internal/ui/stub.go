@@ -116,7 +116,7 @@ func (s *Stub) CreateInstance(spec InstanceSpec) error {
 		ID: spec.ID, Enabled: spec.Enabled, UIN: spec.UIN, Source: spec.Source,
 		HTTPPort: spec.HTTPPort, WSPort: spec.WSPort,
 		InstanceConcurrency: model.ConcurrencyLimit{Enabled: true, Max: model.DefaultInstanceConcurrency},
-		Adapters: []AdapterView{{Kind: "http", Name: "onebot-http", Status: "disabled"}},
+		Adapters:            []AdapterView{{Kind: "http", Name: "onebot-http", Status: "disabled"}},
 	}}
 	return nil
 }

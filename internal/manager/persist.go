@@ -77,6 +77,15 @@ func (m *Manager) persistServers(inst *instance) error {
 
 	if !legacy {
 		// Split config: each account owns config/instances/<id>/instance.json.
+		// The primary http/ws slots live in onebot.http/ws; the loader skips
+		// same-id entries in the servers list, so do not write them twice.
+		extras := make([]map[string]any, 0, len(specs))
+		for _, spec := range specs {
+			if id, _ := spec["id"].(string); id == "http" || id == "ws" {
+				continue
+			}
+			extras = append(extras, spec)
+		}
 		file := instanceJSONPath(m.configPath, instID)
 		obj, rerr := readConfigMapAt(file)
 		if rerr != nil {
@@ -85,7 +94,7 @@ func (m *Manager) persistServers(inst *instance) error {
 			}
 			return rerr
 		}
-		applyServersObject(obj, specs, primaryHTTP, primaryWS)
+		applyServersObject(obj, extras, primaryHTTP, primaryWS)
 		return writeConfigMapAt(file, obj)
 	}
 
