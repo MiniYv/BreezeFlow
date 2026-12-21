@@ -182,24 +182,33 @@ func (m *Manager) Inject(req ui.InjectRequest) (ui.InjectResult, error) {
 	}, nil
 }
 
-// Detach stops the runtime without touching the client process.
+// Detach stops the runtime without touching the client process. With several
+// QQ accounts every account's capture is detached, matching the global button.
 func (m *Manager) Detach() error {
 	m.mu.RLock()
-	var target *instance
+	var targets []*instance
 	for _, inst := range m.insts {
 		if inst.cfg.Source.Kind == "qq" {
-			target = inst
-			break
+			targets = append(targets, inst)
 		}
 	}
 	m.mu.RUnlock()
-	if target == nil {
+	if len(targets) == 0 {
 		return fmt.Errorf("no qq instance configured")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if target.cfg.Source.Kind == "qq" {
-		return target.StopQQCapture(ctx)
+	var firstErr error
+	for _, target := range targets {
+		var err error
+		if target.cfg.Source.Kind == "qq" {
+			err = target.StopQQCapture(ctx)
+		} else {
+			err = target.Stop(ctx)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return target.Stop(ctx)
+	return firstErr
 }
