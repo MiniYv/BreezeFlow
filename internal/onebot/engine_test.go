@@ -362,7 +362,7 @@ func TestLifecycleAndHeartbeatFrames(t *testing.T) {
 		t.Fatalf("meta events missing: %+v", seen)
 	}
 
-	raw := e.LifecycleFrame("connect")
+	raw := e.LifecycleFrame(ProtocolV11, "connect")
 	if len(raw) == 0 {
 		t.Fatal("connect frame must be non-empty")
 	}
