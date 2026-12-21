@@ -1,6 +1,7 @@
 export default {
 
-  account: { title: "アカウント登録", hint: "ログインした QQ アカウントは自動登録されます。自動注入をオンにすると次回起動時に起動して注入します。", add: "手動追加", uinPlaceholder: "QQ 番号", invalidUin: "有効な QQ 番号を入力してください", added: "登録しました", none: "登録アカウントなし", autoInject: "自動注入" },  title: "インスタンス",
+  account: { title: "アカウント登録", hint: "ログインした QQ アカウントは自動登録されます。自動注入をオンにすると次回起動時に起動して注入します。", add: "手動追加", uinPlaceholder: "QQ 番号", invalidUin: "有効な QQ 番号を入力してください", added: "登録しました", none: "登録アカウントなし", autoInject: "自動注入" },
+  card: { profileDir: "プロファイル", concurrency: "同時実行上限" },  title: "インスタンス",
   subtitle: "有効化、無効化、アダプタ設定",
   columns: {
     id: "ID",
@@ -67,6 +68,10 @@ export default {
     permissionGroup: "権限グループ",
     permissionGroupHint: "未選択時は既定グループを使用します",
     boundGroup: "権限グループ",
+    boundInstance: "紐付けインスタンス",
+    ownerLabel: "サーバーの所属インスタンス",
+    bindInstance: "QQ インスタンスを紐付け",
+    bindInstanceNone: "なし",
     rateOverride: "レート制限の上書き",
     rateOverrideHint: "オフは権限グループの既定値を継承します",
     rateOverrideEnable: "レート制限の上書きを有効化",

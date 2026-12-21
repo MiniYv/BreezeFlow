@@ -123,6 +123,8 @@ type ServerConfig struct {
 	MaxBody       int64  `json:"maxBodyBytes,omitempty"`
 	// PermissionGroupID binds this endpoint to one permission group.
 	PermissionGroupID string `json:"permissionGroupId,omitempty"`
+	// InstanceID optionally binds this adapter to one QQ account.
+	InstanceID string `json:"instanceId,omitempty"`
 	// RateLimit optionally replaces the group default for inheritLimit actions.
 	RateLimit *model.RateLimitOverride `json:"rateLimit,omitempty"`
 	// Concurrency optionally replaces the group endpoint concurrency default.

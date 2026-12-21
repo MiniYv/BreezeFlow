@@ -132,6 +132,9 @@ func (s *Stub) UpdateInstance(id string, patch InstancePatch) error {
 		inst.view.Enabled = *patch.Enabled
 		inst.view.Online = *patch.Enabled
 	}
+	if patch.AutoInject != nil {
+		inst.view.AutoInject = *patch.AutoInject
+	}
 	if patch.Source != nil {
 		inst.view.Source = *patch.Source
 	}

@@ -31,6 +31,9 @@ type AdapterView struct {
 type InstanceView struct {
 	ID       string `json:"id"`
 	Enabled  bool   `json:"enabled"`
+	// AutoInject mirrors the persisted auto-injection flag; the panel uses it
+	// to tell a disabled account from a running but dormant one.
+	AutoInject bool  `json:"autoInject"`
 	UIN      int64  `json:"uin"`
 	Nickname string `json:"nickname"`
 	// AvatarVersion changes whenever the cached picture file changes, so the
@@ -40,6 +43,7 @@ type InstanceView struct {
 	Good          bool          `json:"good"`
 	UptimeSec     int64         `json:"uptimeSec"`
 	Source        string        `json:"source"`
+	ProfileDir    string        `json:"profileDir,omitempty"`
 	HTTPPort      int           `json:"httpPort"`
 	WSPort        int           `json:"wsPort"`
 	Adapters      []AdapterView `json:"adapters"`
@@ -128,6 +132,8 @@ type ServerSpec struct {
 	MaxBody       int64  `json:"maxBody"`
 	// PermissionGroupID binds the endpoint; empty means the built-in default group.
 	PermissionGroupID string `json:"permissionGroupId,omitempty"`
+	// InstanceID optionally names the QQ account this adapter belongs to.
+	InstanceID string `json:"instanceId,omitempty"`
 	// RateLimit overrides the group rate default; nil inherits, disabled is unlimited.
 	RateLimit *model.RateLimitOverride `json:"rateLimit,omitempty"`
 	// Concurrency overrides the group endpoint cap; nil inherits, disabled is unlimited.
@@ -152,6 +158,8 @@ type InstancePatch struct {
 	// Per-account onebot permission group bindings.
 	HTTPPermissionGroupID *string `json:"httpPermissionGroupId,omitempty"`
 	WSPermissionGroupID   *string `json:"wsPermissionGroupId,omitempty"`
+	// AutoInject toggles persistent auto-injection for this instance.
+	AutoInject *bool `json:"autoInject,omitempty"`
 }
 
 type Host interface {

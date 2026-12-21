@@ -46,6 +46,8 @@ type SourceConfig struct {
 	InjectMode  string
 	SessionAddr string
 	PID         uint32
+	// ProfileDir is the QQ user-data-dir of this account.
+	ProfileDir string
 }
 
 type HTTPConfig struct {
@@ -282,6 +284,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				Report: extra.Report, ReportURL: extra.ReportURL,
 				MaxPayload: extra.MaxPayload, MaxBody: extra.MaxBody,
 				PermissionGroupID: extra.PermissionGroupID, RateLimit: extra.RateLimit, Concurrency: extra.Concurrency,
+				InstanceID: extra.InstanceID,
 			},
 			status: "stopped",
 		})
@@ -723,6 +726,7 @@ func (i *instance) view() ui.InstanceView {
 	return ui.InstanceView{
 		ID: i.cfg.ID, Enabled: running, UIN: uin, Nickname: login.Nickname,
 		AvatarVersion: i.avatarVersion(uin),
+		AutoInject:    i.cfg.Source.AutoInject, ProfileDir: i.cfg.Source.ProfileDir,
 		Online:        st.Online, Good: st.Good, UptimeSec: st.Time,
 		Source:   i.cfg.Source.Kind + ":" + i.cfg.Source.Addr,
 		HTTPPort: i.portOf(i.http), WSPort: i.portOfWS(),

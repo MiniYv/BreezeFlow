@@ -19,6 +19,8 @@ export type InstanceView = {
   good: boolean;
   uptimeSec: number;
   source: string;
+  profileDir?: string;
+  autoInject?: boolean;
   httpPort: number;
   wsPort: number;
   adapters: AdapterView[];
@@ -90,6 +92,7 @@ export type ServerSpec = {
   maxPayload: number;
   maxBody: number;
   permissionGroupId?: string;
+  instanceId?: string;
   rateLimit?: RateLimitOverride | null;
   concurrency?: ConcurrencyLimit | null;
 };

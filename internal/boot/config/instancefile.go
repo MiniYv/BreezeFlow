@@ -189,66 +189,11 @@ func MigrateLegacyInstances(paths Paths) (MigrationResult, error) {
 // registry row plus an instance.json with autoInject disabled, while a known uin
 // only refreshes nickname and profileDir. It returns the account and whether it
 // was newly created.
-// probeInstancePorts reads an instance.json leniently: a file may fail full
-// validation while still declaring its OneBot ports, and a declared port is
-// taken regardless. Returns ok=false when the file cannot be read or parsed.
-func probeInstancePorts(path string) (http, ws int, ok bool) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return 0, 0, false
-	}
-	var probe struct {
-		OneBot struct {
-			HTTP struct{ Port int } `json:"http"`
-			WS   struct{ Port int } `json:"ws"`
-		} `json:"onebot"`
-	}
-	if err := json.Unmarshal(raw, &probe); err != nil {
-		return 0, 0, false
-	}
-	return probe.OneBot.HTTP.Port, probe.OneBot.WS.Port, true
-}
-
-// allocPorts picks an unused OneBot http/ws port pair for a new instance. A
-// port counts as taken when a registry row's instance file declares it, or
-// when any instance.json exists on disk under paths.InstancesDir: an orphan
-// file (no registry row, or a row whose InstanceID no longer matches the file
-// on disk) still holds its ports. The first free pair from 3000/3001 upward
-// in steps of 2 wins; paths are used verbatim so relative and absolute layouts
-// behave identically for both reading and writing. Returns 0, 0 when no pair
-// is left, in which case the caller must not fall back to 3000/3001.
-func allocPorts(paths Paths, reg *Registry) (int, int) {
-	used := map[int]bool{}
-	mark := func(http, ws int, ok bool) {
-		if !ok {
-			return
-		}
-		if http > 0 {
-			used[http] = true
-		}
-		if ws > 0 {
-			used[ws] = true
-		}
-	}
-	for _, acc := range reg.Accounts {
-		mark(probeInstancePorts(paths.InstanceFile(acc.InstanceID)))
-	}
-	if entries, err := os.ReadDir(paths.InstancesDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			mark(probeInstancePorts(filepath.Join(paths.InstanceDir(e.Name()), InstanceFileName)))
-		}
-	}
-	for base := 3000; base <= 65530; base += 2 {
-		if !used[base] && !used[base+1] {
-			return base, base + 1
-		}
-	}
-	return 0, 0
-}
-
+//
+// Fresh accounts are created with empty OneBot ports (http/ws default to 0 and
+// disabled): nothing is auto-allocated; the operator fills in ports such as
+// 3001/3002 through the panel. Existing rows keep their previously chosen ports
+// untouched on refresh.
 func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account, bool, error) {
 	if uin <= 0 {
 		return Account{}, false, fmt.Errorf("config: register uin must be positive")
@@ -289,15 +234,13 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 	inst.Identity = IdentityConfig{UIN: uin, Nickname: nickname}
 	inst.Source.ProfileDir = profileDir
 	inst.Source.AutoInject = false
-	// A fresh account gets the first free port pair and must never keep the
-	// default 3000/3001 when another instance already owns it; no free pair
-	// means the config directory is exhausted and we refuse to collide.
-	hp, wp := allocPorts(paths, reg)
-	if hp <= 0 {
-		return Account{}, false, fmt.Errorf("config: no free OneBot port pair for uin %d", uin)
-	}
-	inst.OneBot.HTTP.Port = hp
-	inst.OneBot.WS.Port = wp
+	// Default ports stay empty (0) and both OneBot servers start disabled:
+	// nothing is auto-allocated, nothing listens until the operator sets
+	// ports such as 3001/3002 in the panel. Existing rows keep their own ports.
+	inst.OneBot.HTTP.Port = 0
+	inst.OneBot.WS.Port = 0
+	inst.OneBot.HTTP.Enabled = false
+	inst.OneBot.WS.Enabled = false
 	normalizeInstance(&inst, 0)
 	if err := SaveInstanceFile(paths.InstanceFile(id), &inst); err != nil {
 		return Account{}, false, err

@@ -1,6 +1,7 @@
 export default {
 
-  account: { title: "Accounts", hint: "Logged-in QQ accounts register automatically; with autoInject on, the next start launches and injects them.", add: "Add manually", uinPlaceholder: "QQ number", invalidUin: "Enter a valid QQ number", added: "Registered", none: "No registered accounts", autoInject: "Auto inject" },  title: "Instances",
+  account: { title: "Accounts", hint: "Logged-in QQ accounts register automatically; with autoInject on, the next start launches and injects them.", add: "Add manually", uinPlaceholder: "QQ number", invalidUin: "Enter a valid QQ number", added: "Registered", none: "No registered accounts", autoInject: "Auto inject" },
+  card: { profileDir: "Profile dir", concurrency: "Concurrency" },  title: "Instances",
   subtitle: "Enable, disable and configure adapters",
   columns: {
     id: "ID",
@@ -67,6 +68,10 @@ export default {
     permissionGroup: "Permission group",
     permissionGroupHint: "Defaults to the built-in group when empty",
     boundGroup: "Permission group",
+    boundInstance: "Bound instance",
+    ownerLabel: "Owner instance",
+    bindInstance: "Bind QQ instance",
+    bindInstanceNone: "None",
     rateOverride: "Rate override",
     rateOverrideHint: "Off inherits the permission group default",
     rateOverrideEnable: "Enable rate override",

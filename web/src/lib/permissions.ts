@@ -148,6 +148,7 @@ export function blankServerForm(idSuffixPort: number): ServerFormState {
     maxPayload: 1048576,
     maxBody: 4194304,
     permissionGroupId: "default",
+    instanceId: "",
     rateOverrideOn: false,
     rateLimitEnabled: true,
     rateLimit: clampRate(DEFAULT_SERVER_RATE),
@@ -161,6 +162,7 @@ export function serverFormFromView(view: ServerView): ServerFormState {
   const merged: ServerFormState = {
     ...view,
     permissionGroupId: view.permissionGroupId || "default",
+    instanceId: view.instanceId || "",
     rateOverrideOn: Boolean(view.rateLimit),
     rateLimitEnabled: view.rateLimit ? view.rateLimit.enabled : true,
     rateLimit: clampRate(view.rateLimit ?? DEFAULT_SERVER_RATE),
@@ -194,6 +196,7 @@ export function serverSpecFromForm(form: ServerFormState): Partial<ServerSpec> {
   return {
     ...spec,
     permissionGroupId: spec.permissionGroupId || "default",
+    instanceId: spec.instanceId ?? "",
     rateLimit: rateLimitWire,
     concurrency: concurrencyWire,
   };

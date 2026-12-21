@@ -229,6 +229,7 @@ func (a *App) Start(ctx context.Context) error {
 				ProcessName: inst.Source.ProcessName, DLLPath: inst.Source.DLLPath,
 				PipeName: inst.Source.PipeName, QQPath: inst.Source.QQPath, PID: inst.Source.PID,
 				AutoInject: inst.Source.AutoInject, InjectMode: inst.Source.InjectMode, SessionAddr: inst.Source.SessionAddr,
+				ProfileDir: inst.Source.ProfileDir,
 			},
 			UIN:      inst.Identity.UIN,
 			QRPage:   a.QRPage,
@@ -572,6 +573,7 @@ func serversFromBoot(in []ServerConfig) []ui.ServerSpec {
 			Report: s.Report, ReportURL: s.ReportURL,
 			MaxPayload: s.MaxPayload, MaxBody: s.MaxBody,
 			PermissionGroupID: s.PermissionGroupID, RateLimit: s.RateLimit, Concurrency: s.Concurrency,
+			InstanceID: s.InstanceID,
 		})
 	}
 	return out

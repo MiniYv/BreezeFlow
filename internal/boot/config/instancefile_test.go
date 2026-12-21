@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,39 +9,32 @@ import (
 	"obrt/internal/model"
 )
 
-func TestAllocPortsPicksFreePair(t *testing.T) {
-	paths := AtDir(t.TempDir())
-	reg := &Registry{Version: RegistryVersion, Accounts: []Account{{UIN: 100001, InstanceID: "qq-100001"}}}
-	inst := defaultInstance()
-	inst.ID = "qq-100001"
-	inst.OneBot.HTTP.Port = 3000
-	inst.OneBot.WS.Port = 3001
-	if err := SaveInstanceFile(paths.InstanceFile("qq-100001"), &inst); err != nil {
-		t.Fatal(err)
-	}
-	hp, wp := allocPorts(paths, reg)
-	if hp != 3002 || wp != 3003 {
-		t.Fatalf("ports = %d/%d, want 3002/3003", hp, wp)
-	}
-}
-
-func TestUpsertAccountAllocatesFreePorts(t *testing.T) {
+// Fresh accounts get no ports: both OneBot servers stay disabled until the
+// operator sets them in the panel.
+func TestUpsertAccountEmptyPorts(t *testing.T) {
 	paths := AtDir(t.TempDir())
 	if err := SaveRegistry(paths.Registry, NewRegistry()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := UpsertAccount(paths, 100001, "alpha", `C:\a`); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := UpsertAccount(paths, 200002, "beta", `C:\b`); err != nil {
-		t.Fatal(err)
-	}
-	inst, err := LoadInstanceFile(paths.InstanceFile("qq-200002"))
+	acc, created, err := UpsertAccount(paths, 100001, "alpha", `C:\a`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inst.OneBot.HTTP.Port != 3002 || inst.OneBot.WS.Port != 3003 {
-		t.Fatalf("second account ports = %d/%d, want 3002/3003", inst.OneBot.HTTP.Port, inst.OneBot.WS.Port)
+	if !created {
+		t.Fatal("fresh uin was not created")
+	}
+	inst, err := LoadInstanceFile(paths.InstanceFile(acc.InstanceID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inst.Source.AutoInject {
+		t.Fatal("fresh uin must not auto-inject")
+	}
+	if inst.OneBot.HTTP.Port != 0 || inst.OneBot.WS.Port != 0 {
+		t.Fatalf("fresh account ports = %d/%d, want 0/0", inst.OneBot.HTTP.Port, inst.OneBot.WS.Port)
+	}
+	if inst.OneBot.HTTP.Enabled || inst.OneBot.WS.Enabled {
+		t.Fatal("fresh account OneBot servers must start disabled")
 	}
 }
 
@@ -312,45 +304,8 @@ func TestUpsertAccountUnknownThenKnown(t *testing.T) {
 	}
 }
 
-// allocPorts counts ports declared by an instance file on disk even when no
-// registry row mentions it (orphan file from an earlier attempt).
-func TestAllocPortsScansDiskOrphans(t *testing.T) {
-	paths := AtDir(t.TempDir())
-	reg := NewRegistry()
-	inst := defaultInstance()
-	inst.ID = "qq-100001"
-	inst.OneBot.HTTP.Port = 3000
-	inst.OneBot.WS.Port = 3001
-	if err := SaveInstanceFile(paths.InstanceFile("qq-100001"), &inst); err != nil {
-		t.Fatal(err)
-	}
-	hp, wp := allocPorts(paths, reg)
-	if hp != 3002 || wp != 3003 {
-		t.Fatalf("ports = %d/%d, want 3002/3003", hp, wp)
-	}
-}
-
-// allocPorts counts a disk file even when the registry row points at a
-// different instance id that has no file on disk.
-func TestAllocPortsIgnoresMissingRowTarget(t *testing.T) {
-	paths := AtDir(t.TempDir())
-	reg := &Registry{Version: RegistryVersion, Accounts: []Account{{UIN: 100001, InstanceID: "qq-ghost"}}}
-	inst := defaultInstance()
-	inst.ID = "qq-200002"
-	inst.OneBot.HTTP.Port = 3000
-	inst.OneBot.WS.Port = 3001
-	if err := SaveInstanceFile(paths.InstanceFile("qq-200002"), &inst); err != nil {
-		t.Fatal(err)
-	}
-	hp, wp := allocPorts(paths, reg)
-	if hp != 3002 || wp != 3003 {
-		t.Fatalf("ports = %d/%d, want 3002/3003", hp, wp)
-	}
-}
-
-// UpsertAccount never leaves a fresh instance on a pair taken by a file that
-// exists on disk but is not (yet) in the registry.
-func TestUpsertAccountAvoidsTakenPorts(t *testing.T) {
+// Fresh accounts keep empty ports regardless of what other files declare.
+func TestUpsertAccountIgnoresOtherPorts(t *testing.T) {
 	paths := AtDir(t.TempDir())
 	if err := SaveRegistry(paths.Registry, NewRegistry()); err != nil {
 		t.Fatal(err)
@@ -370,35 +325,7 @@ func TestUpsertAccountAvoidsTakenPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inst.OneBot.HTTP.Port != 3002 || inst.OneBot.WS.Port != 3003 {
-		t.Fatalf("ports = %d/%d, want 3002/3003", inst.OneBot.HTTP.Port, inst.OneBot.WS.Port)
-	}
-}
-
-// Fresh accounts take pairs in steps of 2 across several registrations.
-func TestUpsertAccountTakesNextPairs(t *testing.T) {
-	paths := AtDir(t.TempDir())
-	if err := SaveRegistry(paths.Registry, NewRegistry()); err != nil {
-		t.Fatal(err)
-	}
-	want := [][2]int{{3000, 3001}, {3002, 3003}, {3004, 3005}}
-	for i, uin := range []int64{100001, 200002, 999999999} {
-		acc, created, err := UpsertAccount(paths, uin, fmt.Sprintf("nick-%d", uin), fmt.Sprintf(`C:\prof\%d`, uin))
-		if err != nil {
-			t.Fatalf("upsert uin=%d: %v", uin, err)
-		}
-		if !created {
-			t.Fatalf("uin=%d was not created", uin)
-		}
-		inst, err := LoadInstanceFile(paths.InstanceFile(acc.InstanceID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if inst.Source.AutoInject {
-			t.Fatalf("uin=%d must not auto-inject", uin)
-		}
-		if inst.OneBot.HTTP.Port != want[i][0] || inst.OneBot.WS.Port != want[i][1] {
-			t.Fatalf("uin=%d ports = %d/%d, want %d/%d", uin, inst.OneBot.HTTP.Port, inst.OneBot.WS.Port, want[i][0], want[i][1])
-		}
+	if inst.OneBot.HTTP.Port != 0 || inst.OneBot.WS.Port != 0 {
+		t.Fatalf("ports = %d/%d, want 0/0", inst.OneBot.HTTP.Port, inst.OneBot.WS.Port)
 	}
 }

@@ -1,6 +1,7 @@
 export default {
 
-  account: { title: "账号登记", hint: "登录过的 QQ 号会自动登记；勾选自动注入后，下次启动会拉起并注入该号。", add: "手动添加", uinPlaceholder: "QQ 号", invalidUin: "请输入有效的 QQ 号", added: "已登记", none: "暂无登记账号", autoInject: "自动注入" },  title: "实例管理",
+  account: { title: "账号登记", hint: "登录过的 QQ 号会自动登记；勾选自动注入后，下次启动会拉起并注入该号。", add: "手动添加", uinPlaceholder: "QQ 号", invalidUin: "请输入有效的 QQ 号", added: "已登记", none: "暂无登记账号", autoInject: "自动注入" },
+  card: { profileDir: "QQ 目录", concurrency: "并发上限" },  title: "实例管理",
   subtitle: "启用、停用与端口配置",
   columns: {
     id: "标识",
@@ -67,6 +68,10 @@ export default {
     permissionGroup: "权限组",
     permissionGroupHint: "不选择时自动使用默认组",
     boundGroup: "权限组",
+    boundInstance: "绑定实例",
+    ownerLabel: "所属实例",
+    bindInstance: "绑定 QQ 实例",
+    bindInstanceNone: "不绑定",
     rateOverride: "限流覆盖",
     rateOverrideHint: "关闭表示沿用权限组默认限流",
     rateOverrideEnable: "启用限流覆盖",

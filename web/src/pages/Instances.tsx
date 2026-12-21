@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Pencil, Plus, Power, RotateCcw, Trash2 } from "lucide-react";
+import { KeyRound, Pencil, Plus, Power, RotateCcw, Trash2 } from "lucide-react";
 import { AppShell, PageHeader } from "@/components/layout/AppShell";
 import { Card } from "@/components/ui/Card";
+import { Avatar } from "@/components/ui/Avatar";
 import { Button } from "@/components/ui/Button";
 import { Badge, Dot } from "@/components/ui/Badge";
 import { Toggle } from "@/components/ui/Toggle";
@@ -12,7 +13,7 @@ import { errorMessage } from "@/api/errors";
 import { useLocale } from "@/i18n";
 import { generateStrongToken } from "@/lib/token";
 import { usePolling } from "@/hooks/usePolling";
-import type { ConcurrencyLimit, InstanceView, PermissionGroup, RegistryAccount, ServerView } from "@/api/types";
+import type { ConcurrencyLimit, InstanceView, PermissionGroup, ServerView } from "@/api/types";
 import {
   INSTANCE_CONCURRENCY,
   SERVER_CONCURRENCY,
@@ -45,9 +46,7 @@ export default function Instances() {
   const [busy, setBusy] = useState(false);
   const [permissionGroups, setPermissionGroups] = useState<PermissionGroup[]>([]);
   const [concurrencyDrafts, setConcurrencyDrafts] = useState<Record<string, ConcurrencyLimit>>({});
-  const [registry, setRegistry] = useState<RegistryAccount[]>([]);
-  const [addUin, setAddUin] = useState("");
-  const [registryBusy, setRegistryBusy] = useState(false);
+  const [ownerId, setOwnerId] = useState("");
 
   useEffect(() => {
     let alive = true;
@@ -62,50 +61,14 @@ export default function Instances() {
     };
   }, []);
 
-  const loadRegistry = useCallback(async () => (await api.registryAccounts()).accounts, []);
-  const regPoll = usePolling<RegistryAccount[]>(loadRegistry, 4000);
-
-  useEffect(() => {
-    if (regPoll.data) setRegistry(regPoll.data);
-  }, [regPoll.data]);
-
-  const addAccount = async () => {
-    const uin = Number(addUin.trim());
-    if (!Number.isInteger(uin) || uin <= 0) {
-      toast.show(t("instances.account.invalidUin"), "bad");
-      return;
-    }
-    setRegistryBusy(true);
-    try {
-      const reply = await api.addRegistryAccount(uin, "");
-      setRegistry((current) => {
-        const rest = current.filter((a) => a.uin !== reply.account.uin);
-        return [...rest, reply.account];
-      });
-      setAddUin("");
-      toast.show(t("instances.account.added"));
-    } catch (err) {
-      toast.show(errorMessage(err), "bad");
-    } finally {
-      setRegistryBusy(false);
-    }
-  };
-
-  const toggleAutoInject = async (uin: number, autoInject: boolean) => {
-    try {
-      const reply = await api.setRegistryAutoInject(uin, autoInject);
-      setRegistry((current) =>
-        current.map((a) => (a.uin === uin ? reply.account : a)),
-      );
-    } catch (err) {
-      toast.show(errorMessage(err), "bad");
-    }
-  };
-
   const loadInstances = useCallback(async () => (await api.instances()).instances, []);
   const instPoll = usePolling<InstanceView[]>(loadInstances, 2500);
   const rows = instPoll.data ?? [];
-  const instance = rows[0];
+  // Owner of the servers list: either the pinned account or the first account.
+  useEffect(() => {
+    setOwnerId((cur) => (cur && rows.some((row) => row.id === cur) ? cur : rows[0]?.id ?? ""));
+  }, [rows]);
+  const instance = rows.find((row) => row.id === ownerId) ?? null;
 
   const loadServers = useCallback(
     async () => (instance ? (await api.servers(instance.id)).servers : []),
@@ -171,10 +134,22 @@ export default function Instances() {
     }
   };
 
+  const isDisabled = (row: InstanceView) => !row.enabled && row.autoInject !== true;
+
   const toggle = async (row: InstanceView) => {
-    if (row.enabled && !window.confirm(t("instances.confirmDisable"))) return;
+    const enable = isDisabled(row);
+    if (!enable && !window.confirm(t("instances.confirmDisable"))) return;
     try {
-      await api.patchInstance(row.id, { enabled: !row.enabled });
+      // Persist both flags so the next launch and auto-inject skip this account
+      // until the panel re-enables it.
+      await api.patchInstance(row.id, { enabled: enable, autoInject: enable });
+      if (row.uin > 0) {
+        try {
+          await api.setRegistryAutoInject(row.uin, enable);
+        } catch {
+          // Best effort: legacy instances without a registry row still stop.
+        }
+      }
       toast.show(t("instances.updated"));
       instPoll.reload();
     } catch (err) {
@@ -220,6 +195,12 @@ export default function Instances() {
     return permissionGroups.find((group) => group.id === key)?.name ?? key;
   };
 
+  const instanceName = (id?: string) => {
+    if (!id) return t("instances.server.bindInstanceNone");
+    const row = rows.find((item) => item.id === id);
+    return row ? `${row.nickname || row.id} (${row.uin || row.id})` : id;
+  };
+
   const field = (label: string, node: React.ReactNode) => (
     <label className="block">
       <span className="mb-1 block text-xs font-medium text-flow-mute">{label}</span>
@@ -238,128 +219,81 @@ export default function Instances() {
     <AppShell>
       <PageHeader title={t("instances.title")} subtitle={t("instances.subtitle")} />
 
-      <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {rows.map((row) => (
-          <Card key={row.id}>
-            <div className="mb-3 flex items-center justify-between">
-              <span className="font-mono text-xs text-flow-mute">{row.id}</span>
-              <Badge tone={row.online ? "ok" : "mute"}>
-                <Dot tone={row.online ? "ok" : "mute"} />
-                {row.online ? t("common.status.online") : t("common.status.offline")}
-              </Badge>
-            </div>
-            <p className="font-medium">{row.uin || "-"}</p>
-            <p className="mb-4 text-xs text-flow-mute">{row.nickname}</p>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="ghost" onClick={() => void restart(row)}>
-                <RotateCcw className="h-3.5 w-3.5" />
-                {t("instances.actions.restart")}
-              </Button>
-              <Button
-                size="sm"
-                variant={row.enabled ? "danger" : "subtle"}
-                onClick={() => void toggle(row)}
-              >
-                <Power className="h-3.5 w-3.5" />
-                {row.enabled ? t("instances.actions.disable") : t("instances.actions.enable")}
-              </Button>
-            </div>
-          </Card>
-        ))}
-      </div>
-
-      <Card className="mb-6">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold">{t("instances.account.title")}</h2>
-            <p className="mt-1 text-xs text-flow-mute">{t("instances.account.hint")}</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              data-testid="registry-add-uin"
-              value={addUin}
-              onChange={(event) => setAddUin(event.target.value)}
-              placeholder={t("instances.account.uinPlaceholder")}
-              className="w-40 rounded-lg border border-black/10 bg-white px-3 py-2 text-sm outline-none focus:border-flow-teal"
-            />
-            <Button size="sm" onClick={() => void addAccount()} disabled={registryBusy}>
-              <Plus className="h-3.5 w-3.5" />
-              {t("instances.account.add")}
-            </Button>
-          </div>
-        </div>
-        {registry.length === 0 ? (
-          <p className="text-sm text-flow-mute">{t("instances.account.none")}</p>
-        ) : (
-          <ul className="flex flex-col gap-1.5">
-            {registry.map((acc) => (
-              <li
-                key={acc.uin}
-                data-testid={`registry-account-${acc.uin}`}
-                className="flex flex-wrap items-center gap-3 rounded-xl bg-black/[0.02] px-3 py-2"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium">
-                    {acc.nickname || acc.uin}
-                    {acc.instanceId ? (
-                      <span className="ml-2 font-mono text-xs text-flow-mute">{acc.instanceId}</span>
-                    ) : null}
-                  </p>
-                  {acc.profileDir ? (
-                    <p className="truncate text-xs text-flow-mute">{acc.profileDir}</p>
-                  ) : null}
-                </div>
-                <Toggle
-                  checked={acc.autoInject}
-                  label={t("instances.account.autoInject")}
-                  testId={`registry-auto-${acc.uin}`}
-                  onChange={(next) => void toggleAutoInject(acc.uin, next)}
-                />
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
-
       {rows.length > 0 ? (
-        <Card className="mb-6">
-          <h2 className="text-base font-semibold">{t("instances.server.instanceConcurrencyTitle")}</h2>
-          <p className="mt-1 text-xs text-flow-mute">
-            {t("instances.server.instanceConcurrencyHint")} · {t("instances.server.concurrencyWait")}
-          </p>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            {rows.map((row) => {
-              const limit = concurrencyOf(row);
-              return (
-                <div
-                  key={row.id}
-                  data-testid={`instance-concurrency-${row.id}`}
-                  className="rounded-xl bg-black/[0.02] px-4 py-3"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="font-mono text-xs text-flow-mute">
-                      {row.id} · {row.uin || "-"}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <Toggle
-                        checked={limit.enabled}
-                        label={t("instances.server.instanceConcurrencyEnable")}
-                        testId={`instance-concurrency-enabled-${row.id}`}
-                        onChange={(next) =>
-                          void updateInstanceConcurrency(row, { ...limit, enabled: next })
-                        }
-                      />
-                      <span className="text-xs text-flow-mute">
-                        {limit.enabled
-                          ? withCountSuffix(t("permissions.concurrency.value"), limit.max)
-                          : t("instances.server.instanceConcurrencyUnlimited")}
-                      </span>
+        <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {rows.map((row) => {
+            const disabled = isDisabled(row);
+            const limit = concurrencyOf(row);
+            return (
+              <Card key={row.id}>
+                <div data-testid={`instance-card-${row.id}`}>
+                  <div className="flex items-start gap-3">
+                    <Avatar uin={row.uin} size={48} version={row.avatarVersion ?? 0} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="truncate font-medium">{row.nickname || row.id}</p>
+                          <p className="font-mono text-xs text-flow-mute">{row.uin || "-"}</p>
+                        </div>
+                        <Badge tone={row.online ? "ok" : "mute"}>
+                          <Dot tone={row.online ? "ok" : "mute"} />
+                          {row.online ? t("common.status.online") : t("common.status.offline")}
+                        </Badge>
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <Badge tone={row.enabled ? "info" : "mute"}>
+                          {row.enabled ? t("common.status.running") : t("common.status.stopped")}
+                        </Badge>
+                        <Badge tone={row.online ? "ok" : "mute"}>
+                          {row.online ? t("common.status.injected") : t("common.status.notInjected")}
+                        </Badge>
+                        {disabled ? <Badge tone="warn">{t("common.status.disabled")}</Badge> : null}
+                      </div>
                     </div>
                   </div>
-                  <div className={`mt-2 flex items-center gap-2 ${limit.enabled ? "" : "opacity-50"}`}>
+
+                  <dl className="mt-4 space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-flow-mute">{t("instances.columns.ports")}</dt>
+                      <dd className="font-mono">
+                        {t("instances.ports.http")} {row.httpPort || "-"} / {t("instances.ports.ws")} {row.wsPort || "-"}
+                      </dd>
+                    </div>
+                    <div className="flex items-start justify-between gap-2">
+                      <dt className="shrink-0 text-flow-mute">{t("instances.card.profileDir")}</dt>
+                      <dd className="min-w-0 truncate font-mono" title={row.profileDir || ""}>
+                        {row.profileDir || "-"}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <div
+                    data-testid={`instance-concurrency-${row.id}`}
+                    className="mt-4 rounded-xl bg-black/[0.02] px-3 py-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-flow-mute">
+                        {t("instances.card.concurrency")}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Toggle
+                          checked={limit.enabled}
+                          label={t("instances.server.instanceConcurrencyEnable")}
+                          testId={`instance-concurrency-enabled-${row.id}`}
+                          onChange={(next) =>
+                            void updateInstanceConcurrency(row, { ...limit, enabled: next })
+                          }
+                        />
+                        <span className="text-xs text-flow-mute">
+                          {limit.enabled
+                            ? withCountSuffix(t("permissions.concurrency.value"), limit.max)
+                            : t("instances.server.instanceConcurrencyUnlimited")}
+                        </span>
+                      </div>
+                    </div>
                     <input
                       type="range"
-                      aria-label={t("instances.server.instanceConcurrencyTitle")}
+                      aria-label={`${t("instances.card.concurrency")} ${row.id}`}
                       data-testid={`instance-concurrency-slider-${row.id}`}
                       min={INSTANCE_CONCURRENCY.min}
                       max={INSTANCE_CONCURRENCY.max}
@@ -372,26 +306,66 @@ export default function Instances() {
                           max: Number(event.target.value),
                         })
                       }
-                      className="h-2 flex-1 accent-flow-teal disabled:cursor-not-allowed"
+                      className={`mt-2 h-2 w-full accent-flow-teal disabled:cursor-not-allowed ${
+                        limit.enabled ? "" : "opacity-50"
+                      }`}
                     />
                   </div>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void restart(row)}
+                      testId={`instance-restart-${row.id}`}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {t("instances.actions.restart")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={disabled ? "subtle" : "danger"}
+                      onClick={() => void toggle(row)}
+                      testId={`instance-toggle-${row.id}`}
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      {disabled ? t("instances.actions.enable") : t("instances.actions.disable")}
+                    </Button>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        </Card>
+              </Card>
+            );
+          })}
+        </div>
       ) : null}
 
       <Card padded={false}>
-        <div className="flex items-center justify-between border-b border-black/5 px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/5 px-6 py-4">
           <div>
             <h2 className="text-base font-semibold">{t("instances.server.title")}</h2>
             <p className="text-xs text-flow-mute">{t("instances.server.hint")}</p>
           </div>
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="h-3.5 w-3.5" />
-            {t("instances.actions.add")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {rows.length > 1 ? (
+              <select
+                data-testid="server-owner-select"
+                aria-label={t("instances.server.ownerLabel")}
+                value={instance?.id ?? ""}
+                onChange={(event) => setOwnerId(event.target.value)}
+                className="rounded-lg border border-black/10 bg-white px-3 py-1.5 text-xs outline-none focus:border-flow-teal"
+              >
+                {rows.map((row) => (
+                  <option key={row.id} value={row.id}>
+                    {row.nickname || row.id} ({row.uin || row.id})
+                  </option>
+                ))}
+              </select>
+            ) : null}
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="h-3.5 w-3.5" />
+              {t("instances.actions.add")}
+            </Button>
+          </div>
         </div>
 
         {servers.length === 0 && !form ? (
@@ -415,6 +389,12 @@ export default function Instances() {
                     className="text-xs text-flow-mute"
                   >
                     {t("instances.server.boundGroup")}: {groupName(spec.permissionGroupId)}
+                  </p>
+                  <p
+                    data-testid={`server-instance-${spec.id}`}
+                    className="text-xs text-flow-mute"
+                  >
+                    {t("instances.server.boundInstance")}: {instanceName(spec.instanceId)}
                   </p>
                 </div>
                 <Badge tone={statusTone(spec.status)}>
@@ -491,23 +471,40 @@ export default function Instances() {
                   />,
                 )}
               {field(t("instances.server.token"),
-                <div className="flex gap-2">
+                <div className="relative">
                   <input
                     data-testid="server-token"
                     value={form.token}
                     onChange={(event) => setForm({ ...form, token: event.target.value })}
                     placeholder={t("instances.server.tokenPlaceholder")}
-                    className={inputClass}
+                    className={`${inputClass} pr-10`}
                   />
-                  <Button
-                    size="sm"
-                    variant="ghost"
+                  <button
+                    type="button"
                     onClick={() => setForm({ ...form, token: generateStrongToken() })}
+                    title={t("common.generateToken")}
+                    aria-label={t("common.generateToken")}
                     data-testid="server-token-generate"
+                    className="absolute right-1.5 top-1/2 grid h-7 w-7 -translate-y-1/2 place-items-center rounded-lg text-flow-mute transition-colors hover:bg-black/5 hover:text-flow-ink"
                   >
-                    {t("common.generateToken")}
-                  </Button>
+                    <KeyRound className="h-4 w-4" />
+                  </button>
                 </div>,
+              )}
+              {field(t("instances.server.bindInstance"),
+                <select
+                  data-testid="server-bind-instance"
+                  value={form.instanceId || ""}
+                  onChange={(event) => setForm({ ...form, instanceId: event.target.value })}
+                  className={inputClass}
+                >
+                  <option value="">{t("instances.server.bindInstanceNone")}</option>
+                  {rows.map((row) => (
+                    <option key={row.id} value={row.id}>
+                      {row.nickname || row.id} ({row.uin || row.id})
+                    </option>
+                  ))}
+                </select>,
               )}
               {field(t("instances.server.permissionGroup"),
                 <select

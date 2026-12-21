@@ -27,10 +27,7 @@ func (m *Manager) persistServers(inst *instance) error {
 	if err != nil {
 		return err
 	}
-	instances, ok := raw["instances"].([]any)
-	if !ok {
-		return nil
-	}
+	instances, legacy := raw["instances"].([]any)
 
 	inst.mu.RLock()
 	specs := make([]map[string]any, 0, len(inst.servers))
@@ -55,6 +52,9 @@ func (m *Manager) persistServers(inst *instance) error {
 			// written under a name the loader never reads back.
 			"maxPayloadBytes": entry.spec.MaxPayload, "maxBodyBytes": entry.spec.MaxBody,
 		}
+		if entry.spec.InstanceID != "" {
+			spec["instanceId"] = entry.spec.InstanceID
+		}
 		if entry.spec.PermissionGroupID != "" {
 			spec["permissionGroupId"] = entry.spec.PermissionGroupID
 		}
@@ -75,6 +75,20 @@ func (m *Manager) persistServers(inst *instance) error {
 	instID := inst.cfg.ID
 	inst.mu.RUnlock()
 
+	if !legacy {
+		// Split config: each account owns config/instances/<id>/instance.json.
+		file := instanceJSONPath(m.configPath, instID)
+		obj, rerr := readConfigMapAt(file)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				return nil
+			}
+			return rerr
+		}
+		applyServersObject(obj, specs, primaryHTTP, primaryWS)
+		return writeConfigMapAt(file, obj)
+	}
+
 	for _, item := range instances {
 		obj, ok := item.(map[string]any)
 		if !ok {
@@ -83,35 +97,45 @@ func (m *Manager) persistServers(inst *instance) error {
 		if id, _ := obj["id"].(string); id != instID {
 			continue
 		}
-		onebot, ok := obj["onebot"].(map[string]any)
-		if !ok {
-			onebot = map[string]any{}
-			obj["onebot"] = onebot
-		}
-		onebot["servers"] = specs
-		if primaryHTTP != nil {
-			httpSpec := map[string]any{
-				"enabled": primaryHTTP["enabled"], "host": primaryHTTP["host"],
-				"port": primaryHTTP["port"], "path": primaryHTTP["path"],
-				"accessToken":  primaryHTTP["accessToken"],
-				"maxBodyBytes": primaryHTTP["maxBodyBytes"],
-			}
-			copyPermissionFields(httpSpec, primaryHTTP)
-			onebot["http"] = httpSpec
-		}
-		if primaryWS != nil {
-			wsSpec := map[string]any{
-				"enabled": primaryWS["enabled"], "host": primaryWS["host"],
-				"port": primaryWS["port"], "path": primaryWS["path"],
-				"accessToken": primaryWS["accessToken"], "role": primaryWS["role"],
-				"maxPayloadBytes": primaryWS["maxPayloadBytes"],
-			}
-			copyPermissionFields(wsSpec, primaryWS)
-			onebot["ws"] = wsSpec
-		}
+		applyServersObject(obj, specs, primaryHTTP, primaryWS)
 	}
 	raw["instances"] = instances
 	return writeConfigMapAt(m.configPath, raw)
+}
+
+// applyServersObject writes an adapter snapshot into one instance config object.
+func applyServersObject(obj map[string]any, specs []map[string]any, primaryHTTP, primaryWS map[string]any) {
+	onebot, ok := obj["onebot"].(map[string]any)
+	if !ok {
+		onebot = map[string]any{}
+		obj["onebot"] = onebot
+	}
+	onebot["servers"] = specs
+	if primaryHTTP != nil {
+		httpSpec := map[string]any{
+			"enabled": primaryHTTP["enabled"], "host": primaryHTTP["host"],
+			"port": primaryHTTP["port"], "path": primaryHTTP["path"],
+			"accessToken":  primaryHTTP["accessToken"],
+			"maxBodyBytes": primaryHTTP["maxBodyBytes"],
+		}
+		copyPermissionFields(httpSpec, primaryHTTP)
+		onebot["http"] = httpSpec
+	}
+	if primaryWS != nil {
+		wsSpec := map[string]any{
+			"enabled": primaryWS["enabled"], "host": primaryWS["host"],
+			"port": primaryWS["port"], "path": primaryWS["path"],
+			"accessToken": primaryWS["accessToken"], "role": primaryWS["role"],
+			"maxPayloadBytes": primaryWS["maxPayloadBytes"],
+		}
+		copyPermissionFields(wsSpec, primaryWS)
+		onebot["ws"] = wsSpec
+	}
+}
+
+// instanceJSONPath locates one account's config file beside obrt.json.
+func instanceJSONPath(configPath, id string) string {
+	return filepath.Join(filepath.Dir(configPath), "instances", id, "instance.json")
 }
 
 func copyPermissionFields(dst, src map[string]any) {
@@ -229,9 +253,9 @@ func persistInstanceConfig(path string, cfg Config, remove bool) error {
 	if err != nil {
 		return err
 	}
-	instances, ok := raw["instances"].([]any)
-	if !ok {
-		return fmt.Errorf("persist instance: config has no instances array")
+	instances, legacy := raw["instances"].([]any)
+	if !legacy {
+		return persistInstanceFile(path, cfg, remove)
 	}
 	found := -1
 	var existing map[string]any
@@ -259,6 +283,27 @@ func persistInstanceConfig(path string, cfg Config, remove bool) error {
 	return writeConfigMapAt(path, raw)
 }
 
+// persistInstanceFile writes one account's data into its per-account file when
+// the global config has no legacy instances array.
+func persistInstanceFile(path string, cfg Config, remove bool) error {
+	file := instanceJSONPath(path, cfg.ID)
+	if remove {
+		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	obj, err := readConfigMapAt(file)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		obj = instanceConfigMap(cfg)
+	}
+	applyInstanceConfig(obj, cfg)
+	return writeConfigMapAt(file, obj)
+}
+
 func applyInstanceConfig(obj map[string]any, cfg Config) {
 	obj["id"], obj["enabled"] = cfg.ID, cfg.Enabled
 	identity, _ := obj["identity"].(map[string]any)
@@ -267,6 +312,15 @@ func applyInstanceConfig(obj map[string]any, cfg Config) {
 		obj["identity"] = identity
 	}
 	identity["uin"], identity["nickname"] = cfg.UIN, cfg.Nickname
+	source, _ := obj["source"].(map[string]any)
+	if source == nil {
+		source = map[string]any{}
+		obj["source"] = source
+	}
+	source["autoInject"] = cfg.Source.AutoInject
+	if cfg.Source.ProfileDir != "" {
+		source["profileDir"] = cfg.Source.ProfileDir
+	}
 	onebot, _ := obj["onebot"].(map[string]any)
 	if onebot == nil {
 		onebot = map[string]any{}

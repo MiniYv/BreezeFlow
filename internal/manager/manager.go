@@ -118,14 +118,24 @@ func (m *Manager) add(ctx context.Context, cfg Config) error {
 		m.mu.Unlock()
 		return fmt.Errorf("instance %q already exists", cfg.ID)
 	}
-	httpPort, wsPort, err := allocPortPair(len(m.order), m.used, cfg.HTTP.Port, cfg.WS.Port)
-	if err != nil {
-		m.mu.Unlock()
-		return err
+	httpPort, wsPort := 0, 0
+	// A fresh discovered account has both primary slots disabled with empty
+	// ports: leave them empty instead of auto-assigning a port pair. Anything
+	// with a port or an enabled slot goes through the explicit allocator.
+	if cfg.HTTP.Port > 0 || cfg.WS.Port > 0 || cfg.HTTP.Enabled || cfg.WS.Enabled {
+		var err error
+		httpPort, wsPort, err = allocPortPair(len(m.order), m.used, cfg.HTTP.Port, cfg.WS.Port)
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
 	}
 	cfg.HTTP.Port, cfg.WS.Port = httpPort, wsPort
-	m.used[httpPort] = cfg.ID
-	if wsPort != httpPort {
+	// Zero means "not configured": do not reserve a port nobody owns.
+	if httpPort > 0 {
+		m.used[httpPort] = cfg.ID
+	}
+	if wsPort > 0 && wsPort != httpPort {
 		m.used[wsPort] = cfg.ID
 	}
 	committed := false
@@ -314,6 +324,10 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	}
 	if patch.MessageFormat != nil {
 		cfg.MessageFormat = *patch.MessageFormat
+		restart = true
+	}
+	if patch.AutoInject != nil && *patch.AutoInject != cfg.Source.AutoInject {
+		cfg.Source.AutoInject = *patch.AutoInject
 		restart = true
 	}
 	if patch.ReportSelf != nil {
