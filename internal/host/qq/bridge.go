@@ -276,10 +276,15 @@ func StartEventServer(handle func(line []byte)) (*eventServer, error) {
 			handle(body)
 		}
 	})
+	// Loopback event POSTs are small and local, so every side can be bounded;
+	// a bridge that stalls must not hold a connection open forever.
 	es.srv = &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", EventPort),
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 	ln, err := net.Listen("tcp", es.srv.Addr)
 	if err != nil {

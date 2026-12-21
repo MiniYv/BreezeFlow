@@ -90,7 +90,14 @@ func (s *Server) Start() error {
 		return fmt.Errorf("uiapi: listen %s: %w", s.Addr(), err)
 	}
 	s.ln = ln
-	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// No WriteTimeout: the log stream keeps one response open for as long as the
+	// panel is connected, and a write deadline would tear it down every interval.
+	s.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	s.setStatus("ok", "listening "+ln.Addr().String())
 	go func() {
 		if serr := s.srv.Serve(ln); serr != nil && !strings.Contains(serr.Error(), "closed") {

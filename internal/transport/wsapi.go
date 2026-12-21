@@ -85,7 +85,14 @@ func (w *WSServer) Start() error {
 	w.ln = ln
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", w.handle)
-	w.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// These bounds cover the upgrade handshake only: once gorilla hijacks the
+	// connection, the read loop sets its own deadlines from ReadTimeout.
+	w.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
 	w.setStatus(StatusOK, "listening "+ln.Addr().String())
 	if w.log != nil {
 		w.log.Infof("listening %s path=%s role=%s", ln.Addr(), w.cfg.Path, w.cfg.Role)

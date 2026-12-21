@@ -133,7 +133,15 @@ func startMediaServer(cache *mediaCache) (*http.Server, error) {
 		}
 		http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 	})
-	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", MediaPort), Handler: mux}
+	// No write deadline: a slow consumer pulling a large file is legitimate and
+	// must not be cut off mid-transfer.
+	srv := &http.Server{
+		Addr:              fmt.Sprintf("127.0.0.1:%d", MediaPort),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	go func() { _ = srv.ListenAndServe() }()
 	return srv, nil
 }
