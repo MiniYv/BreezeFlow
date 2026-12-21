@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"obrt/internal/model"
 )
@@ -35,6 +36,41 @@ func TestUpsertAccountEmptyPorts(t *testing.T) {
 	}
 	if inst.OneBot.HTTP.Enabled || inst.OneBot.WS.Enabled {
 		t.Fatal("fresh account OneBot servers must start disabled")
+	}
+}
+
+func TestUpsertKnownNoWriteWhenUnchanged(t *testing.T) {
+	paths := AtDir(t.TempDir())
+	if err := SaveRegistry(paths.Registry, NewRegistry()); err != nil {
+		t.Fatal(err)
+	}
+	acc, _, err := UpsertAccount(paths, 100001, "alpha", `C:\prof\a`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg1, err := os.Stat(paths.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instPath := paths.InstanceFile(acc.InstanceID)
+	inst1, err := os.Stat(instPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, created, err := UpsertAccount(paths, 100001, "alpha", `C:\prof\a`); err != nil || created {
+		t.Fatalf("refresh unchanged: created=%v err=%v", created, err)
+	}
+	reg2, err := os.Stat(paths.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst2, err := os.Stat(instPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reg2.ModTime().Equal(reg1.ModTime()) || !inst2.ModTime().Equal(inst1.ModTime()) {
+		t.Fatal("unchanged refresh must not rewrite registry or instance file")
 	}
 }
 

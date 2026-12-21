@@ -208,21 +208,37 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 	if acc, ok := reg.FindByUIN(uin); ok {
 		// A known uin is refreshed, never duplicated: only nickname and profileDir
 		// change; autoInject and every other binding stay as the operator left them.
-		acc.ProfileDir = profileDir
-		if nickname != "" {
-			acc.Nickname = nickname
+		// Empty inputs never wipe an existing binding, and a no-op refresh skips
+		// the disk writes (the watcher re-runs discovery every two seconds).
+		changed := false
+		if profileDir != "" && acc.ProfileDir != profileDir {
+			acc.ProfileDir = profileDir
+			changed = true
 		}
-		reg.Update(acc)
-		if err := SaveRegistry(paths.Registry, reg); err != nil {
-			return Account{}, false, err
+		if nickname != "" && acc.Nickname != nickname {
+			acc.Nickname = nickname
+			changed = true
+		}
+		if changed {
+			reg.Update(acc)
+			if err := SaveRegistry(paths.Registry, reg); err != nil {
+				return Account{}, false, err
+			}
 		}
 		if inst, lerr := LoadInstanceFile(paths.InstanceFile(acc.InstanceID)); lerr == nil {
-			inst.Source.ProfileDir = profileDir
-			if nickname != "" {
-				inst.Identity.Nickname = nickname
+			instChanged := false
+			if profileDir != "" && inst.Source.ProfileDir != profileDir {
+				inst.Source.ProfileDir = profileDir
+				instChanged = true
 			}
-			if serr := SaveInstanceFile(paths.InstanceFile(acc.InstanceID), inst); serr != nil {
-				return Account{}, false, serr
+			if nickname != "" && inst.Identity.Nickname != nickname {
+				inst.Identity.Nickname = nickname
+				instChanged = true
+			}
+			if instChanged {
+				if serr := SaveInstanceFile(paths.InstanceFile(acc.InstanceID), inst); serr != nil {
+					return Account{}, false, serr
+				}
 			}
 		}
 		return acc, false, nil
