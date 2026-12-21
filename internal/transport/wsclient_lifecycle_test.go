@@ -14,12 +14,18 @@ import (
 
 type idleBackend struct{}
 
-func (idleBackend) ExecuteJSON(context.Context, []byte) model.ActionResult    { return model.OK(nil) }
-func (idleBackend) Subscribe(int) (<-chan []byte, func())                     { return make(chan []byte), func() {} }
-func (b idleBackend) SubscribeFormat(n int, _ string) (<-chan []byte, func()) { return b.Subscribe(n) }
-func (idleBackend) LifecycleFrame(string) []byte                              { return nil }
-func (idleBackend) SelfID() int64                                             { return 1 }
-func (idleBackend) StatusTuple() (bool, bool, int64)                          { return true, true, 1 }
+func (idleBackend) ExecuteJSON(context.Context, []byte) model.ActionResult { return model.OK(nil) }
+func (idleBackend) ExecuteV12JSON(context.Context, []byte) []byte          { return nil }
+func (idleBackend) Subscribe(int) (<-chan []byte, func())                  { return make(chan []byte), func() {} }
+func (b idleBackend) SubscribeFormat(n int, _ string) (<-chan []byte, func()) {
+	return b.Subscribe(n)
+}
+func (b idleBackend) SubscribeStyle(n int, _, _ string) (<-chan []byte, func()) {
+	return b.Subscribe(n)
+}
+func (idleBackend) LifecycleFrame(string, string) []byte { return nil }
+func (idleBackend) SelfID() int64                        { return 1 }
+func (idleBackend) StatusTuple() (bool, bool, int64)     { return true, true, 1 }
 
 func TestWSClientStopClosesIdleSocket(t *testing.T) {
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}

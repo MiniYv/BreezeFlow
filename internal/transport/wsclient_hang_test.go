@@ -35,6 +35,8 @@ func (s *slowBackend) ExecuteJSON(ctx context.Context, raw []byte) model.ActionR
 	}
 }
 
+func (s *slowBackend) ExecuteV12JSON(context.Context, []byte) []byte { return nil }
+
 func (s *slowBackend) Subscribe(int) (<-chan []byte, func()) {
 	ch := make(chan []byte)
 	return ch, func() {}
@@ -44,8 +46,12 @@ func (s *slowBackend) SubscribeFormat(int, string) (<-chan []byte, func()) {
 	return s.Subscribe(0)
 }
 
-func (s *slowBackend) LifecycleFrame(string) []byte { return nil }
-func (s *slowBackend) SelfID() int64                { return 10001 }
+func (s *slowBackend) SubscribeStyle(int, string, string) (<-chan []byte, func()) {
+	return s.Subscribe(0)
+}
+
+func (s *slowBackend) LifecycleFrame(string, string) []byte { return nil }
+func (s *slowBackend) SelfID() int64                        { return 10001 }
 func (s *slowBackend) StatusTuple() (bool, bool, int64) {
 	return true, true, 1
 }
