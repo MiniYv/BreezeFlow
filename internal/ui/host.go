@@ -130,6 +130,9 @@ type ServerSpec struct {
 	MessageFormat string `json:"messageFormat"`
 	MaxPayload    int64  `json:"maxPayload"`
 	MaxBody       int64  `json:"maxBody"`
+	// Protocol is "11" or "12"; V12 ignores MessageFormat and always sends
+	// segment arrays with its own event shape.
+	Protocol string `json:"protocol"`
 	// PermissionGroupID binds the endpoint; empty means the built-in default group.
 	PermissionGroupID string `json:"permissionGroupId,omitempty"`
 	// InstanceID optionally names the QQ account this adapter belongs to.

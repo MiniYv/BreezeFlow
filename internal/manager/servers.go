@@ -252,6 +252,7 @@ func startServer(inst *instance, entry *serverEntry) error {
 			AccessToken: entry.spec.Token, MaxBody: entry.spec.MaxBody,
 			InstanceID: inst.cfg.ID, ServerID: entry.spec.ID,
 			PermissionGroupID: groupOrDefault(entry.spec.PermissionGroupID),
+			Protocol:          entry.spec.Protocol,
 		}, inst.eng, inst.log)
 		if err := srv.Start(); err != nil {
 			entry.status = "down"
@@ -269,6 +270,7 @@ func startServer(inst *instance, entry *serverEntry) error {
 			MessageFormat: entry.spec.MessageFormat,
 			InstanceID:    inst.cfg.ID, ServerID: entry.spec.ID,
 			PermissionGroupID: groupOrDefault(entry.spec.PermissionGroupID),
+			Protocol:          entry.spec.Protocol,
 		}, inst.eng, inst.log)
 		if err := srv.Start(); err != nil {
 			entry.status = "down"
@@ -290,6 +292,7 @@ func startServer(inst *instance, entry *serverEntry) error {
 			InstanceID:        inst.cfg.ID,
 			ServerID:          entry.spec.ID,
 			PermissionGroupID: entry.spec.PermissionGroupID,
+			Protocol:          entry.spec.Protocol,
 		}, inst.eng, inst.log)
 		if err := cl.Start(); err != nil {
 			entry.status = "down"
