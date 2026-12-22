@@ -34,19 +34,25 @@ type InstanceView struct {
 	// AutoInject mirrors the persisted auto-injection flag; the panel uses it
 	// to tell a disabled account from a running but dormant one.
 	AutoInject bool   `json:"autoInject"`
+	AutoLogin  bool   `json:"autoLogin"`
 	UIN        int64  `json:"uin"`
 	Nickname   string `json:"nickname"`
 	// AvatarVersion changes whenever the cached picture file changes, so the
 	// panel can request a new URL instead of showing its stale copy first.
-	AvatarVersion int64         `json:"avatarVersion"`
-	Online        bool          `json:"online"`
-	Good          bool          `json:"good"`
-	UptimeSec     int64         `json:"uptimeSec"`
-	Source        string        `json:"source"`
-	ProfileDir    string        `json:"profileDir,omitempty"`
-	HTTPPort      int           `json:"httpPort"`
-	WSPort        int           `json:"wsPort"`
-	Adapters      []AdapterView `json:"adapters"`
+	AvatarVersion int64 `json:"avatarVersion"`
+	Online        bool  `json:"online"`
+	Good          bool  `json:"good"`
+	// Injected is the hook/capture state; Online stays the connection/QQ
+	// liveness used by the runtime, so the panel can name both correctly.
+	Injected         bool          `json:"injected"`
+	QQProcessRunning bool          `json:"qqProcessRunning"`
+	UptimeSec        int64         `json:"uptimeSec"`
+	Source           string        `json:"source"`
+	ProfileDir       string        `json:"profileDir,omitempty"`
+	QQVersion        string        `json:"qqVersion,omitempty"`
+	HTTPPort         int           `json:"httpPort"`
+	WSPort           int           `json:"wsPort"`
+	Adapters         []AdapterView `json:"adapters"`
 	// MessageFormat is what this instance renders message payloads as: array or
 	// the CQ-code string form. The panel needs it to show the current choice.
 	MessageFormat string   `json:"messageFormat"`
@@ -87,11 +93,20 @@ type LogEntry struct {
 	Fields map[string]string `json:"fields,omitempty"`
 }
 
+// QQAccountRequest adds a QQ account by uin without relying on discovery.
+type QQAccountRequest struct {
+	UIN        int64  `json:"uin"`
+	Nickname   string `json:"nickname,omitempty"`
+	ProfileDir string `json:"profileDir,omitempty"`
+}
+
 type InstanceSpec struct {
-	ID            string `json:"id"`
-	Enabled       bool   `json:"enabled"`
-	Source        string `json:"source"`
-	UIN           int64  `json:"uin"`
+	ID      string `json:"id"`
+	Enabled bool   `json:"enabled"`
+	Source  string `json:"source"`
+	UIN     int64  `json:"uin"`
+	// Nickname is the manual display name supplied when the account is added.
+	Nickname      string `json:"nickname,omitempty"`
 	HTTPPort      int    `json:"httpPort"`
 	WSPort        int    `json:"wsPort"`
 	MessageFormat string `json:"messageFormat"`
@@ -160,6 +175,11 @@ type InstancePatch struct {
 	WSPermissionGroupID   *string `json:"wsPermissionGroupId,omitempty"`
 	// AutoInject toggles persistent auto-injection for this instance.
 	AutoInject *bool `json:"autoInject,omitempty"`
+	// AutoLogin toggles QQ's persisted auto-login switch.
+	AutoLogin *bool `json:"autoLogin,omitempty"`
+	// Nickname is an operator-set display name. It is persisted and always wins
+	// over a fetched nickname (empty clears the override).
+	Nickname *string `json:"nickname,omitempty"`
 }
 
 type Host interface {
@@ -188,6 +208,8 @@ type Host interface {
 	Scan() (QQScan, error)
 	Inject(req InjectRequest) (InjectResult, error)
 	Detach() error
+	// CreateQQAccount registers a QQ account and writes registry/instance config.
+	CreateQQAccount(req QQAccountRequest) error
 
 	Version() string
 	UptimeSec() int64
@@ -208,8 +230,8 @@ type Host interface {
 	// downstream bot. The policy is hot-swapped and persisted in config/.
 	EventFilter() model.EventFilter
 	SaveEventFilter(policy model.EventFilter) error
-	AddEventFilterEntries(kind string, uins []uint64) (added, skipped []uint64, err error)
-	RemoveEventFilterEntry(kind string, uin uint64) error
-	RenameEventFilterEntry(kind string, uin uint64, name string) error
+	AddEventFilterEntries(kind string, uins []uint64, account uint64) (added, skipped []uint64, err error)
+	RemoveEventFilterEntry(kind string, uin uint64, account uint64) error
+	RenameEventFilterEntry(kind string, uin uint64, name string, account uint64) error
 	RefreshEventFilter(kind string, uin uint64) (refreshed, failed int, err error)
 }

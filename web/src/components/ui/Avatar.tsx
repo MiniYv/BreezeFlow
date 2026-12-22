@@ -13,6 +13,13 @@ const PENGUIN =
       `<ellipse cx="50" cy="88" rx="14" ry="6" fill="#e8b86d"/></svg>`,
   );
 
+import { useEffect, useState } from "react";
+
+// Avatar URLs rotate on the same five-minute cadence as the server-side cache;
+// the changing query plus server no-store headers make new bytes appear without
+// a manual refresh button or manual browser-cache clearing.
+export const AVATAR_REFRESH_MS = 5 * 60 * 1000;
+
 type Props = {
   uin: number;
   size?: number;
@@ -20,13 +27,20 @@ type Props = {
   // Server-side cache version; a new value means new bytes and a new URL, so the
   // browser never shows its stale copy before the fresh one arrives.
   version?: number;
-  // Manual refresh tick: forces the server to re-read the CDN right now.
-  force?: number;
 };
 
+function avatarSlot(): number {
+  return Math.floor(Date.now() / AVATAR_REFRESH_MS);
+}
+
 // Round identity picture; falls back to the penguin until a uin is known.
-export function Avatar({ uin, size = 72, className = "", version = 0, force = 0 }: Props) {
-  const query = force ? `?refresh=1&v=${force}` : version ? `?v=${version}` : "";
+export function Avatar({ uin, size = 72, className = "", version = 0 }: Props) {
+  const [slot, setSlot] = useState(avatarSlot);
+  useEffect(() => {
+    const id = window.setInterval(() => setSlot(avatarSlot()), AVATAR_REFRESH_MS);
+    return () => window.clearInterval(id);
+  }, []);
+  const query = uin > 0 ? `?v=${version || 0}-${slot}` : "";
   const src = uin > 0 ? `/api/qq/avatar/${uin}${query}` : PENGUIN;
   return (
     <img

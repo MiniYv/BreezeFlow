@@ -129,6 +129,10 @@ type goqHub struct {
 	pending []*goqConn
 	// binder maps a uin to an instance id; empty means unknown/not yet bound.
 	binder func(uin int64) string
+	// pidBinder resolves an already-hooked instance by process id, so a
+	// uin=0 hello from an injected QQ binds immediately instead of sitting
+	// pending until login.enc discovery catches up.
+	pidBinder func(pid uint32) (int64, string)
 
 	// logMu guards the logger pointer and the log throttle state. The logger is
 	// attached once at startup; the throttle state is mutated per send/ack.
@@ -202,6 +206,13 @@ func (h *goqHub) SetBinder(fn func(uin int64) string) {
 	}
 	h.mu.Lock()
 	h.binder = fn
+	h.mu.Unlock()
+}
+
+// SetPIDBinder registers the hooked-process resolver used for uin=0 hellos.
+func (h *goqHub) SetPIDBinder(fn func(pid uint32) (int64, string)) {
+	h.mu.Lock()
+	h.pidBinder = fn
 	h.mu.Unlock()
 }
 
@@ -287,6 +298,16 @@ func (h *goqHub) debugf(format string, args ...any) {
 	}
 }
 
+// warnf logs at Warn for genuine channel failures, never with pipe names.
+func (h *goqHub) warnf(format string, args ...any) {
+	h.logMu.Lock()
+	l := h.log
+	h.logMu.Unlock()
+	if l != nil {
+		l.Warnf(format, args...)
+	}
+}
+
 // hasLogger reports whether a logger is attached, which distinguishes the
 // production path (Service.SetLogger) from bare framing unit tests.
 func (h *goqHub) hasLogger() bool {
@@ -338,7 +359,7 @@ func (h *goqHub) logUnavail() {
 	}
 	h.logMu.Unlock()
 	if l != nil && emit {
-		l.Infof("goq ipc: send unavailable (goq not connected or not ready)")
+		l.Debugf("goq ipc: send unavailable (goq not connected or not ready)")
 	}
 }
 
@@ -356,7 +377,7 @@ func (h *goqHub) acceptLoop() {
 			}
 			continue
 		}
-		h.infof("goq ipc: accepted connection")
+		h.debugf("goq ipc: accepted connection")
 		h.attach(conn)
 	}
 }
@@ -405,6 +426,25 @@ func (h *goqHub) bind(c *goqConn, uin int64) {
 		old = nil
 	}
 	h.byUin[uin] = c
+	// Duplicate pending hellos from the same QQ process are stale module copies;
+	// retire them once this connection is bound so PID routing is unambiguous.
+	var stale []*goqConn
+	c.mu.Lock()
+	pid := c.pid
+	c.mu.Unlock()
+	if pid != 0 {
+		for other := range h.conns {
+			if other == c {
+				continue
+			}
+			other.mu.Lock()
+			otherPID, otherUin := other.pid, other.uin
+			other.mu.Unlock()
+			if otherPID == pid && otherUin == 0 {
+				stale = append(stale, other)
+			}
+		}
+	}
 	h.mu.Unlock()
 
 	// Take over the stale connection for this uin outside the lock: closing it
@@ -413,14 +453,20 @@ func (h *goqHub) bind(c *goqConn, uin int64) {
 		old.close()
 		old.failPending(errGoqUnavailable)
 	}
+	for _, other := range stale {
+		if other == old {
+			continue
+		}
+		other.close()
+		other.failPending(errGoqUnavailable)
+	}
 
 	c.mu.Lock()
 	c.uin = uin
 	c.boundInstance = instance
 	c.ready = true
-	pid := c.pid
 	c.mu.Unlock()
-	h.infof("goq ipc: bound uin=%d instance=%q pid=%d", uin, instance, pid)
+	h.debugf("goq connection bound")
 }
 
 // BindByPID binds a pending (uin==0) connection identified by pid to uin. It is
@@ -430,15 +476,25 @@ func (h *goqHub) bind(c *goqConn, uin int64) {
 func (h *goqHub) connForPID(pid uint32) *goqConn {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	var pending *goqConn
 	for c := range h.conns {
 		c.mu.Lock()
-		p := c.pid
+		p, ready, uin := c.pid, c.ready, c.uin
 		c.mu.Unlock()
-		if p == pid {
+		if p != pid {
+			continue
+		}
+		// A late-injected process can leave a duplicate pending hello from an
+		// older module copy beside the live connection. Prefer the bound one so
+		// sends never land on the stale half of the same PID.
+		if ready && uin > 0 {
 			return c
 		}
+		if pending == nil {
+			pending = c
+		}
 	}
-	return nil
+	return pending
 }
 
 func (h *goqHub) BindByPID(pid uint32, uin int64) (string, error) {
@@ -502,7 +558,41 @@ func (h *goqHub) serve(c *goqConn) {
 			oldUin := c.uin
 			c.mu.Unlock()
 			if uin <= 0 {
-				// Unlogged-in: keep the connection pending until a uin appears.
+				// An injected instance already knows its hook pid and account:
+				// bind it now and keep "pending" only for truly unknown clients.
+				h.mu.Lock()
+				pb := h.pidBinder
+				h.mu.Unlock()
+				if pb != nil {
+					if puin, _ := pb(hello.PID); puin > 0 {
+						// The hook can open duplicate goq connections from the same
+						// QQ pid. Never let a duplicate steal the active binding:
+						// closing the active socket makes QQ's reconnect loop redial
+						// forever (the rapid accepted/bound/dropped loop). Keep the
+						// duplicate open but unbound; it stays quiet.
+						h.mu.Lock()
+						existing := h.byUin[puin]
+						h.mu.Unlock()
+						samePID := false
+						if existing != nil && existing != c {
+							existing.mu.Lock()
+							samePID = existing.pid == hello.PID
+							existing.mu.Unlock()
+						}
+						if samePID {
+							// Keep it out of the send routing (active connection owns
+							// that), but give it the known uin so its event frames are
+							// dispatched instead of being dropped as uin=0.
+							c.mu.Lock()
+							c.uin = puin
+							c.mu.Unlock()
+							h.debugf("goq ipc: duplicate connection pid=%d uin=%d attached for events", hello.PID, puin)
+							continue
+						}
+						h.bind(c, puin)
+						continue
+					}
+				}
 				h.mu.Lock()
 				already := false
 				for _, p := range h.pending {
@@ -515,16 +605,16 @@ func (h *goqHub) serve(c *goqConn) {
 					h.pending = append(h.pending, c)
 				}
 				h.mu.Unlock()
-				h.infof("goq ipc: hello uin=0 pid=%d, pending", hello.PID)
+				h.debugf("goq ipc: hello uin=0 pid=%d, pending", hello.PID)
 				continue
 			}
 			// A re-announced hello with a different uin rebinds; a same-uin
 			// hello just re-arms the ready flag.
 			h.bind(c, uin)
 			if oldUin != 0 && oldUin != uin {
-				h.infof("goq ipc: rebind uin=%d -> %d pid=%d", oldUin, uin, hello.PID)
+				h.debugf("goq ipc: rebind uin=%d -> %d pid=%d", oldUin, uin, hello.PID)
 			}
-			h.infof("goq ipc: hello received, ready uin=%d pid=%d", uin, hello.PID)
+			h.debugf("goq ipc: hello received, ready uin=%d pid=%d", uin, hello.PID)
 			// Liveness probe: round-trip the fast in-process status atom
 			// instead of getSelfUin, which walks readProfileSelf and blocks
 			// ~2.4s. A slow probe keeps the channel wedged while goq is still
@@ -534,10 +624,10 @@ func (h *goqHub) serve(c *goqConn) {
 				go func() {
 					data, err := h.Call(context.Background(), uin, "status", nil)
 					if err != nil {
-						h.infof("goq ipc: probe status err=%v", err)
+						h.debugf("goq ipc: probe status err=%v", err)
 						return
 					}
-					h.infof("goq ipc: probe status data=%s", string(data))
+					h.debugf("goq ipc: probe status data=%s", string(data))
 					// NOTE: do NOT probe getSelfUin here. It reads
 					// readAuthData, which returns an empty nick/avatar on
 					// this build, so getSelfUin falls through to the slow
@@ -571,7 +661,7 @@ func (h *goqHub) serve(c *goqConn) {
 // drop releases one dead connection, clearing its binding and failing its
 // in-flight commands.
 func (h *goqHub) drop(c *goqConn) {
-	h.infof("goq ipc: connection dropped")
+	h.warnf("goq ipc: connection dropped")
 	h.mu.Lock()
 	delete(h.conns, c)
 	c.mu.Lock()

@@ -6,9 +6,9 @@ import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { api } from "@/api/client";
 import { useLocale } from "@/i18n";
-import { usePolling } from "@/hooks/usePolling";
 import { resolveInstanceId, useInstanceScope } from "@/hooks/useInstanceScope";
-import type { LogEntry, StateView } from "@/api/types";
+import { instanceDisplayName, useInstanceDirectory } from "@/hooks/useInstanceDirectory";
+import type { LogEntry } from "@/api/types";
 
 const LEVELS = ["debug", "info", "warn", "error"];
 const MAX_ROWS = 400;
@@ -39,10 +39,11 @@ export default function Logs() {
   const scroller = useRef<HTMLDivElement | null>(null);
   const seenIds = useRef<Set<number>>(new Set());
 
-  const loadState = useCallback(() => api.state(), []);
-  const state = usePolling<StateView>(loadState, 2000);
-  const instances = state.data?.instances ?? [];
-  const scopedId = resolveInstanceId(instanceId, instances);
+  const { instances } = useInstanceDirectory();
+  const scopedId =
+    instanceId === "all" || instanceId === "system"
+      ? instanceId
+      : resolveInstanceId(instanceId, instances);
 
   // Every delivery path (initial load, SSE, catch-up poll) funnels through this
   // one sink: ids deduplicate the double delivery so a record shows once, and
@@ -140,8 +141,28 @@ export default function Logs() {
     <AppShell>
       <PageHeader title={t("logs.title")} subtitle={t("logs.subtitle")} />
 
-      {instances.length > 1 ? (
+      {instances.length > 0 ? (
         <div className="mb-5 flex flex-wrap gap-2" role="tablist">
+          {[
+            { id: "all", label: t("logs.channel.all") },
+            { id: "system", label: t("logs.channel.system") },
+          ].map((scope) => (
+            <button
+              key={scope.id}
+              type="button"
+              role="tab"
+              aria-selected={scope.id === scopedId}
+              data-testid={`logs-scope-${scope.id}`}
+              onClick={() => setInstanceId(scope.id)}
+              className={`rounded-xl px-4 py-2 text-sm font-medium transition-colors ${
+                scope.id === scopedId
+                  ? "bg-flow-teal text-white"
+                  : "bg-black/[0.03] text-flow-ink/75 hover:bg-black/[0.06]"
+              }`}
+            >
+              {scope.label}
+            </button>
+          ))}
           {instances.map((inst) => (
             <button
               key={inst.id}
@@ -156,7 +177,7 @@ export default function Logs() {
                   : "bg-black/[0.03] text-flow-ink/75 hover:bg-black/[0.06]"
               }`}
             >
-              {inst.nickname || String(inst.uin || inst.id)}
+              {instanceDisplayName(inst)}
             </button>
           ))}
         </div>

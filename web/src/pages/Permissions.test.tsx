@@ -16,7 +16,17 @@ const mocks = vi.hoisted(() => ({
   setMCPPermissionGroup: vi.fn(),
 }));
 
-vi.mock("@/api/client", () => ({ api: mocks, setCsrfToken: vi.fn() }));
+vi.mock("@/api/client", () => ({
+  api: mocks,
+  setCsrfToken: vi.fn(),
+  ApiError: class ApiError extends Error {
+    status: number;
+    constructor(message: string, status: number) {
+      super(message);
+      this.status = status;
+    }
+  },
+}));
 
 const ACTIONS: PermissionAction[] = [
   { name: "get_login_info", category: "info", summary: "login info", locked: true },

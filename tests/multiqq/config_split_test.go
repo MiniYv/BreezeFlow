@@ -85,12 +85,13 @@ func TestConfigSplitEndToEnd(t *testing.T) {
 		t.Fatalf("new account = %+v", acc2)
 	}
 
-	// Rediscovering the first uin refreshes only nickname/profileDir.
+	// Rediscovering an existing uin must not move it to another profile and
+	// must not store a fetched nickname: identity.nickname is manual only.
 	acc3, created3, err := config.UpsertAccount(paths, 100001, "alpha-renamed", "prof-a2")
 	if err != nil {
 		t.Fatalf("re-upsert: %v", err)
 	}
-	if created3 || acc3.Nickname != "alpha-renamed" || acc3.ProfileDir != "prof-a2" {
+	if created3 || acc3.Nickname != "" || acc3.ProfileDir != "prof-a" {
 		t.Fatalf("refreshed account = %+v", acc3)
 	}
 	reg, _ = config.LoadRegistry(paths.Registry)

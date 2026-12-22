@@ -12,9 +12,23 @@ const mocks = vi.hoisted(() => ({
   renameEventFilterEntry: vi.fn(),
   deleteEventFilterEntry: vi.fn(),
   refreshEventFilter: vi.fn(),
+  instances: vi.fn(),
 }));
 
-vi.mock("@/api/client", () => ({ api: mocks, setCsrfToken: vi.fn() }));
+vi.mock("@/api/client", () => ({
+  api: mocks,
+  setCsrfToken: vi.fn(),
+  ApiError: class ApiError extends Error {
+    status: number;
+    constructor(message: string, status: number) {
+      super(message);
+      this.status = status;
+    }
+  },
+}));
+
+// The account scope selector reads the shared instance list.
+mocks.instances.mockResolvedValue({ instances: [] });
 
 function state(overrides: Partial<EventFilterState> = {}): EventFilterState {
   return {
@@ -115,7 +129,7 @@ describe("EventFilterPanel", () => {
     });
     fireEvent.click(screen.getByTestId("event-filter-add-submit"));
     await waitFor(() =>
-      expect(mocks.addEventFilterEntries).toHaveBeenCalledWith("private", "123456, 123456, abc"),
+      expect(mocks.addEventFilterEntries).toHaveBeenCalledWith("private", "123456, 123456, abc", 0),
     );
   });
 
@@ -127,7 +141,7 @@ describe("EventFilterPanel", () => {
     fireEvent.change(input, { target: { value: "新名字" } });
     fireEvent.click(screen.getByTestId("event-filter-rename-submit"));
     await waitFor(() =>
-      expect(mocks.renameEventFilterEntry).toHaveBeenCalledWith("group", 200002, "新名字"),
+      expect(mocks.renameEventFilterEntry).toHaveBeenCalledWith("group", 200002, "新名字", 0),
     );
   });
 
@@ -136,7 +150,7 @@ describe("EventFilterPanel", () => {
     await screen.findByTestId("event-filter-entry-private-100001");
     fireEvent.click(screen.getByTestId("event-filter-delete-private-100001"));
     await waitFor(() =>
-      expect(mocks.deleteEventFilterEntry).toHaveBeenCalledWith("private", 100001),
+      expect(mocks.deleteEventFilterEntry).toHaveBeenCalledWith("private", 100001, 0),
     );
     fireEvent.click(screen.getByTestId("event-filter-refresh"));
     await waitFor(() => expect(mocks.refreshEventFilter).toHaveBeenCalled());

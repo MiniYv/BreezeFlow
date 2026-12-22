@@ -14,7 +14,7 @@ export function Card({ children, className = "", padded = true }: Props) {
     <section className={`group relative rounded-2xl ${className}`}>
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 rounded-2xl border border-transparent bg-white/90 shadow-lg shadow-black/5 transition-[transform,box-shadow,border-color] duration-300 [transition-timing-function:cubic-bezier(0.34,1.56,0.64,1)] group-hover:-translate-y-1 group-hover:border-black/10 group-hover:shadow-xl group-hover:shadow-black/10"
+        className="flow-card-lift pointer-events-none absolute inset-0 rounded-2xl border border-transparent bg-white/90 shadow-lg shadow-black/5 group-hover:-translate-y-1 group-hover:scale-[1.01] group-hover:border-black/10 group-hover:shadow-xl group-hover:shadow-black/10"
       />
       <div className={`relative ${padded ? "p-6" : ""}`}>{children}</div>
     </section>

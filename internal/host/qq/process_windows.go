@@ -173,6 +173,16 @@ func readProcMem(h windows.Handle, base uintptr, ptr unsafe.Pointer, size uintpt
 
 // CommandLine reads the full command line of a live process via its PEB
 // (x64 offsets: PEB.ProcessParameters at 0x20, CommandLine at 0x70).
+// ProcessArgs splits the Windows command line using the same quoting rules as
+// discovery, keeping --user-data-dir values with spaces intact.
+func ProcessArgs(pid uint32) ([]string, error) {
+	cmd, err := CommandLine(pid)
+	if err != nil {
+		return nil, err
+	}
+	return SplitCommandLine(cmd), nil
+}
+
 func CommandLine(pid uint32) (string, error) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, pid)
 	if err != nil {

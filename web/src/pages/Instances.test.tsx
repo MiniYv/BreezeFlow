@@ -324,24 +324,36 @@ describe("Instances per-account concurrency", () => {
 });
 
 describe("Instances server form and binding", () => {
-  it("shows the bound group name and the bound QQ instance on a server row", async () => {
+  it("lists only OneBot permission groups in the server form", async () => {
+    const mcp = { ...makeGroup("mcp-default", "默认组"), protocol: "mcp" as const };
+    mocks.permissionGroups.mockResolvedValue({
+      groups: [makeGroup("default", "默认组"), makeGroup("vip", "VIP组"), mcp],
+    });
+    renderPage();
+    await screen.findByTestId("instance-card-qq-100001");
+    fireEvent.click(screen.getByRole("button", { name: "添加服务" }));
+    const select = (await screen.findByTestId("server-permission-group")) as HTMLSelectElement;
+    const options = Array.from(select.options).map((o) => ({ value: o.value, text: o.text }));
+    expect(options.some((o) => o.value === "mcp-default")).toBe(false);
+    expect(options.filter((o) => o.text === "默认组")).toHaveLength(1);
+  });
+
+  it("shows the bound group name and omits the old instance binding row", async () => {
     mocks.instances.mockResolvedValue({ instances: [FIRST, SECOND] });
     renderPage();
 
     const bound = await screen.findByTestId("server-group-srv1");
     await waitFor(() => expect(bound.textContent).toContain("VIP组"));
-    const boundInstance = await screen.findByTestId("server-instance-srv1");
-    expect(boundInstance.textContent).toContain("beta");
-    expect(boundInstance.textContent).toContain("200002");
+    expect(screen.queryByTestId("server-instance-srv1")).toBeNull();
+    expect(screen.queryByText(/绑定实例/)).toBeNull();
+    expect(screen.queryByText(/不绑定/)).toBeNull();
   });
 
-  it("lets a new server stay unbound by default", async () => {
+  it("binds a new server to the selected account without a nested selector", async () => {
     renderPage();
     await screen.findByTestId("instance-card-qq-100001");
     fireEvent.click(screen.getByRole("button", { name: "添加服务" }));
-    const bind = (await screen.findByTestId("server-bind-instance")) as HTMLSelectElement;
-    expect(bind.value).toBe("");
-    expect(screen.getByRole("option", { name: "不绑定" })).toBeTruthy();
+    expect(screen.queryByTestId("server-bind-instance")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(mocks.createServer).toHaveBeenCalledTimes(1));
@@ -351,35 +363,32 @@ describe("Instances server form and binding", () => {
     ];
     expect(instanceID).toBe("qq-100001");
     expect(payload.permissionGroupId).toBe("default");
-    expect(payload.instanceId).toBe("");
+    expect(payload.instanceId).toBe("qq-100001");
     expect(payload.rateLimit).toBeNull();
     expect(payload.concurrency).toBeNull();
   });
 
-  it("binds a new server to the chosen QQ instance", async () => {
+  it("switching the account owner scopes the server to that account", async () => {
     mocks.instances.mockResolvedValue({ instances: [FIRST, SECOND] });
     renderPage();
     await screen.findByTestId("instance-card-qq-100001");
-    fireEvent.click(screen.getByRole("button", { name: "添加服务" }));
-    const bind = (await screen.findByTestId("server-bind-instance")) as HTMLSelectElement;
-    const options = Array.from(bind.options).map((o) => ({ value: o.value, text: o.text }));
-    expect(options.map((o) => o.text)).toContain("beta (200002)");
-    fireEvent.change(bind, { target: { value: "qq-200002" } });
+    fireEvent.change(screen.getByTestId("server-owner-select"), { target: { value: "qq-200002" } });
+    fireEvent.click(await screen.findByRole("button", { name: "添加服务" }));
+    expect(screen.queryByTestId("server-bind-instance")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(mocks.createServer).toHaveBeenCalledTimes(1));
-    const [, payload] = mocks.createServer.mock.calls[0] as [string, Record<string, unknown>];
+    const [instanceID, payload] = mocks.createServer.mock.calls[0] as [string, Record<string, unknown>];
+    expect(instanceID).toBe("qq-200002");
     expect(payload.instanceId).toBe("qq-200002");
   });
 
-  it("prefills and clears the bound QQ instance while editing", async () => {
+  it("keeps an edited server bound to the owning account", async () => {
     mocks.instances.mockResolvedValue({ instances: [FIRST, SECOND] });
     renderPage();
-    await screen.findByTestId("server-instance-srv1");
+    await screen.findByTestId("server-group-srv1");
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    const bind = (await screen.findByTestId("server-bind-instance")) as HTMLSelectElement;
-    expect(bind.value).toBe("qq-200002");
-    fireEvent.change(bind, { target: { value: "" } });
+    expect(screen.queryByTestId("server-bind-instance")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(mocks.updateServer).toHaveBeenCalledTimes(1));
     const [instanceID, serverID, payload] = mocks.updateServer.mock.calls[0] as [
@@ -389,7 +398,7 @@ describe("Instances server form and binding", () => {
     ];
     expect(instanceID).toBe("qq-100001");
     expect(serverID).toBe("srv1");
-    expect(payload.instanceId).toBe("");
+    expect(payload.instanceId).toBe("qq-100001");
     expect(payload.permissionGroupId).toBe("vip");
     expect(payload.rateLimit).toEqual({ enabled: true, count: 30, window: "1m" });
     expect(payload.concurrency).toEqual({ enabled: true, max: 2 });

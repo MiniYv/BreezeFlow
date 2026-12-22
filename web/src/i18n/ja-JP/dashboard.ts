@@ -3,7 +3,6 @@ export default {
   subtitle: "プロトコル実行環境とクライアントの状態",
 
   logout: "ログアウト",
-  refreshAvatar: "アバターを更新",
   system: {
     title: "システム",
     memory: "メモリ",
@@ -14,6 +13,7 @@ export default {
     protocol: "プロトコル",
   },
   inject: {
+    emptyAccount: "QQ アカウント未登録",
     cardTitle: "注入",
     cardHint: "実行中のクライアントを引き継ぎ、無ければ起動します",
     button: "注入",

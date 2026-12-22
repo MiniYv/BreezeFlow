@@ -38,6 +38,9 @@ type Config struct {
 	MCPToken      string
 	SetMCPEnabled func(enabled bool) error
 	SetMCPToken   func(token string) error
+	// Portal is the optional upstream for tickets and community proxies. Zero
+	// value keeps the feature off, so obrtd runs fine without a portal service.
+	Portal PortalConfig
 }
 
 type Server struct {
@@ -100,6 +103,7 @@ func (s *Server) Start() error {
 	s.ln = ln
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	s.setStatus("ok", "listening "+ln.Addr().String())
+	s.startCommunityPresence()
 	go func() {
 		if serr := s.srv.Serve(ln); serr != nil && !strings.Contains(serr.Error(), "closed") {
 			s.setStatus("down", "serve failed: "+serr.Error())
@@ -237,6 +241,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/instances/{id}/servers", s.guard(s.handleCreateServer, true))
 	mux.HandleFunc("PATCH /api/instances/{id}/servers/{sid}", s.guard(s.handleUpdateServer, true))
 	mux.HandleFunc("DELETE /api/instances/{id}/servers/{sid}", s.guard(s.handleDeleteServer, true))
+
+	s.registerPortalRoutes(mux)
 
 	mux.HandleFunc("/", s.handleStatic)
 }

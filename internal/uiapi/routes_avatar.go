@@ -25,10 +25,10 @@ func groupAvatarURL(groupID int64) string {
 	return fmt.Sprintf("https://p.qlogo.cn/gh/%d/%d/100", groupID, groupID)
 }
 
-// avatarTTL is how long a cached picture is trusted before a re-fetch. Long
-// enough to avoid hammering the CDN, short enough that a changed avatar appears
-// without manual cache clearing.
-const avatarTTL = 30 * time.Minute
+// avatarTTL is the single server-side avatar freshness window. The panel
+// refreshes avatar URLs on the same cadence; browser caching is disabled so a
+// changed picture appears without manually clearing browser cache.
+const avatarTTL = 5 * time.Minute
 
 // avatarPath resolves the cache file for an account.
 func avatarPath(dataDir string, uin int64) string {
@@ -68,7 +68,13 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	// case where waiting out the TTL is pointless.
 	force := r.URL.Query().Get("refresh") != ""
 	if stale || force {
-		if err := downloadAvatar(url, cache); err != nil {
+		fetchURL := url
+		sep := "?"
+		if containsQuery(fetchURL) {
+			sep = "&"
+		}
+		fetchURL += fmt.Sprintf("%s_ts=%d", sep, time.Now().UnixNano())
+		if err := downloadAvatar(fetchURL, cache); err != nil {
 			// A stale file is better than a broken image, so serve the old bytes.
 			if _, statErr := os.Stat(cache); statErr != nil {
 				writeErr(w, http.StatusBadGateway, "fetch avatar failed", err.Error())
@@ -85,10 +91,11 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 
 	w.Header().Set("Content-Type", "image/png")
-	// Keep the browser cache well under avatarTTL: the panel may re-ask before the
-	// file is refreshed, and a day-long browser cache would hide a new picture
-	// even after the disk copy updated.
-	w.Header().Set("Cache-Control", "max-age=600")
+	// Force revalidation so the browser never hides a refreshed avatar behind
+	// its own cache; the frontend also versions the URL every five minutes.
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 	_, _ = io.Copy(w, f)
 }
 
@@ -115,4 +122,13 @@ func downloadAvatar(url, target string) error {
 		return err
 	}
 	return os.Rename(tmp, target)
+}
+
+func containsQuery(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '?' {
+			return true
+		}
+	}
+	return false
 }

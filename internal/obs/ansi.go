@@ -16,15 +16,18 @@ func PlainConsole() bool {
 // beyond what winconsole already does.
 
 const (
-	AnsiReset  = "\x1b[0m"
-	AnsiDim    = "\x1b[2m"
-	AnsiBold   = "\x1b[1m"
-	AnsiTeal   = "\x1b[38;2;74;157;154m"
-	AnsiAmber  = "\x1b[38;2;232;184;109m"
-	AnsiClay   = "\x1b[38;2;193;119;103m"
-	AnsiSakura = "\x1b[38;2;240;148;167m" // #F094A7 replaces the old green
-	AnsiBlue   = "\x1b[38;2;96;165;250m"
-	AnsiMute   = "\x1b[38;2;138;145;153m"
+	AnsiReset = "\x1b[0m"
+	AnsiDim   = "\x1b[2m"
+	AnsiBold  = "\x1b[1m"
+	// AnsiBoldOff ends bold only; a full reset here would also drop the level
+	// colour applied before the owner tag.
+	AnsiBoldOff = "\x1b[22m"
+	AnsiTeal    = "\x1b[38;2;74;157;154m"
+	AnsiAmber   = "\x1b[38;2;232;184;109m"
+	AnsiClay    = "\x1b[38;2;193;119;103m"
+	AnsiSakura  = "\x1b[38;2;240;148;167m" // #F094A7 replaces the old green
+	AnsiBlue    = "\x1b[38;2;96;165;250m"
+	AnsiMute    = "\x1b[38;2;138;145;153m"
 )
 
 // levelColour maps a level onto its ANSI prefix.
@@ -65,7 +68,9 @@ func StripANSI(s string) string {
 
 // Line marks shared by the console and the feed renderer.
 const (
-	SysMark  = "✦"
-	MsgMark  = "▶"
-	EvntMark = "●"
+	SysMark = "✦"
+	MsgMark = "▶"
+	// SysDotMark prefixes account-scoped lines so they never read as system ones.
+	SysDotMark = "◆"
+	EvntMark   = "●"
 )

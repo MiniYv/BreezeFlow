@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Activity, FileText, LayoutDashboard, PanelLeftClose, PanelLeftOpen, Settings, ShieldCheck, Terminal, Users } from "lucide-react";
 import { api } from "@/api/client";
+import { CommunityNavItem } from "@/components/community/CommunityNavItem";
 import { useLocale } from "@/i18n";
 import type { Locale } from "@/i18n";
 
@@ -82,6 +83,7 @@ export function Sidebar({ mobile = false, open = false, onClose }: SidebarProps)
             </Link>
           );
         })}
+        <CommunityNavItem collapsed={collapsed} onNavigate={onClose} />
       </nav>
 
       {!collapsed && (

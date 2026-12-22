@@ -59,6 +59,9 @@ func (m *Manager) CreateServer(instanceID string, spec ui.ServerSpec) error {
 	if err != nil {
 		return err
 	}
+	// The URL path is the owner: a server created inside an account's card is
+	// always bound to that account, never to another selected QQ instance.
+	spec.InstanceID = instanceID
 	normaliseServer(&spec)
 	if spec.ID == "" {
 		spec.ID = nextServerID(inst)
@@ -107,6 +110,7 @@ func (m *Manager) UpdateServer(instanceID, serverID string, spec ui.ServerSpec) 
 	if err != nil {
 		return err
 	}
+	spec.InstanceID = instanceID
 	normaliseServer(&spec)
 	if spec.ID == "" {
 		spec.ID = serverID
@@ -301,9 +305,10 @@ func startServer(inst *instance, entry *serverEntry) error {
 		entry.status = status.Status
 		entry.detail = status.Detail
 	default:
-		// Outbound kinds are recorded but not dialled yet.
-		entry.status = "pending"
-		entry.detail = "outbound client recorded"
+		// The HTTP report client is not available yet; report that plainly
+		// instead of leaving a misleading "pending" adapter forever.
+		entry.status = "unsupported"
+		entry.detail = ""
 	}
 	return nil
 }

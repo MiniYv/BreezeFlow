@@ -36,16 +36,26 @@ type selfAtom struct {
 // the selfUin boot argument, so that is the primary source. The __bf_sess
 // global-read path stays as a fallback for when selfUin is still empty.
 func (a *selfAtom) getSelfUin(params json.RawMessage) (any, error) {
+	args, _ := parseArgs(params)
+	force := argBool(args, 0)
 	// authData is the authoritative login identity (uin); the profile store fills
-	// nickname/avatar when authData leaves them empty. readProfileSelf awaits
-	// getUserDetailInfoByUin, which is fast now that the 10ms heartbeat removes
-	// the submitC stall that once made it a 15s timeout.
+	// nickname/avatar when authData leaves them empty. A forced read bypasses the
+	// cached profile walk so an in-app nickname change is visible immediately.
 	for i := 0; i < 10; i++ {
 		if uin, nick, avatar := a.readAuthData(); uin != "" {
-			if nick == "" || avatar == "" {
+			if force {
+				if n, av := a.cachedProfile(uin, true); n != "" || av != "" {
+					if n != "" {
+						nick = n
+					}
+					if av != "" {
+						avatar = av
+					}
+				}
+			} else if nick == "" || avatar == "" {
 				// Fill the empty fields from the cached profile walk so the slow
 				// getUserDetailInfoByUin await only runs once, not on every probe.
-				if n, av := a.cachedProfile(uin); n != "" || av != "" {
+				if n, av := a.cachedProfile(uin, false); n != "" || av != "" {
 					if nick == "" {
 						nick = n
 					}
@@ -119,10 +129,15 @@ func (a *selfAtom) readAnyStr(o NapiValue, names ...string) string {
 // not ready) is NOT latched: the next call retries the walk. The sync.Once only
 // guards against concurrent re-entry so the ~2.4s await is not duplicated across
 // goroutines.
-func (a *selfAtom) cachedProfile(uin string) (nick, avatar string) {
+func (a *selfAtom) cachedProfile(uin string, force bool) (nick, avatar string) {
 	a.profileMu.Lock()
 	defer a.profileMu.Unlock()
-	if a.profileNick == "" && a.profileAv == "" && !a.profileDone {
+	if force {
+		a.profileDone = false
+		a.profileNick = ""
+		a.profileAv = ""
+	}
+	if force || (a.profileNick == "" && a.profileAv == "" && !a.profileDone) {
 		a.profileNick, a.profileAv = a.readProfileSelf(uin)
 		if a.profileNick != "" || a.profileAv != "" {
 			a.profileDone = true
@@ -192,6 +207,64 @@ func (a *selfAtom) readProfileSelf(uin string) (nick, avatar string) {
 			avatar = a.readAvatar(o)
 		}
 	}
+	// The native result wraps the actual fields under
+	// detail.simpleInfo.coreInfo / baseInfo; only scanning root-level fields
+	// missed every nickname update (and returned an empty self nickname).
+	for _, path := range [][]string{
+		{"detail", "simpleInfo", "coreInfo"},
+		{"detail", "simpleInfo", "baseInfo"},
+		{"detail", "userDetailInfo", "coreInfo"},
+		{"detail", "userDetailInfo", "baseInfo"},
+		{"simpleInfo", "coreInfo"},
+		{"simpleInfo", "baseInfo"},
+		{"userDetailInfo", "coreInfo"},
+		{"coreInfoAndBaseInfo", "coreInfo"},
+	} {
+		o := r
+		var refs []NapiValue
+		ok := true
+		for _, name := range path {
+			v, err := a.napi.GetNamedProperty(o, name)
+			if err != nil || v == 0 {
+				ok = false
+				break
+			}
+			refs = append(refs, v)
+			o = v
+		}
+		if ok {
+			if nick == "" {
+				nick = a.readNick(o)
+			}
+			if avatar == "" {
+				avatar = a.readAvatar(o)
+			}
+		}
+		for i := len(refs) - 1; i >= 0; i-- {
+			release(refs[i])
+		}
+	}
+	// Fallback via serialized JSON: nested proxy objects sometimes refuse
+	// GetNamedProperty, but JSON.stringify exposes detail.simpleInfo.coreInfo.
+	if nick == "" || avatar == "" {
+		if raw := a.selfJSON(r); raw != "" {
+			var root any
+			if json.Unmarshal([]byte(raw), &root) == nil {
+				var detail any = root
+				if m, ok := root.(map[string]any); ok {
+					if d, ok := m["detail"]; ok {
+						detail = d
+					}
+				}
+				if nick == "" {
+					nick = jsonFindString(detail, "nick", "nickName", "nickname", "name")
+				}
+				if avatar == "" {
+					avatar = jsonFindString(detail, "avatar", "faceUrl", "avatarUrl", "header", "headUrl", "face", "profilePhoto")
+				}
+			}
+		}
+	}
 	if nick == "" || avatar == "" {
 		a.dumpSelfJSON("readProfileSelf: empty-field result", r)
 		if avatar == "" {
@@ -203,6 +276,73 @@ func (a *selfAtom) readProfileSelf(uin string) (nick, avatar string) {
 	}
 	diagLog(fmt.Sprintf("readProfileSelf: done nick=%q avatar=%q", nick, avatar))
 	return
+}
+
+// jsonFindString walks a decoded object and returns the first non-empty string
+// stored under one of the candidate keys.
+func jsonFindString(v any, keys ...string) string {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, k := range keys {
+			if s, ok := x[k].(string); ok && s != "" {
+				return s
+			}
+		}
+		for _, child := range x {
+			if s := jsonFindString(child, keys...); s != "" {
+				return s
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if s := jsonFindString(child, keys...); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// selfJSON serializes a native value to JSON, preferring the cycle-safe helper
+// installed by the C shell and falling back to JSON.stringify.
+func (a *selfAtom) selfJSON(v NapiValue) string {
+	g, err := a.napi.GetGlobal()
+	if err != nil {
+		return ""
+	}
+	defer release(g)
+	if ser, serr := a.napi.GetNamedProperty(g, "__bf_ser"); serr == nil && ser != 0 {
+		if r, cerr := a.napi.CallFunction(ser, ser, []NapiValue{v}); cerr == nil && r != 0 {
+			s, rerr := a.napi.ReadString(r)
+			release(r)
+			release(ser)
+			if rerr == nil {
+				return s
+			}
+			return ""
+		}
+		release(ser)
+	}
+	jsonObj, err := a.napi.GetNamedProperty(g, "JSON")
+	if err != nil || jsonObj == 0 {
+		return ""
+	}
+	defer release(jsonObj)
+	stringify, err := a.napi.GetNamedProperty(jsonObj, "stringify")
+	if err != nil || stringify == 0 {
+		return ""
+	}
+	defer release(stringify)
+	r, err := a.napi.CallFunction(jsonObj, stringify, []NapiValue{v})
+	if err != nil || r == 0 {
+		return ""
+	}
+	defer release(r)
+	s, err := a.napi.ReadString(r)
+	if err != nil {
+		return ""
+	}
+	return s
 }
 
 // readNick/readAvatar read the self nickname/avatar from any of the field names

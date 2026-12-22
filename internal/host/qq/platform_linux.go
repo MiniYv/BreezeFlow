@@ -102,6 +102,20 @@ func MainProcesses(name string) ([]Process, error) {
 	return mains, nil
 }
 
+// ProcessArgs returns the NUL-separated argv of a process without splitting
+// paths that contain spaces.
+func ProcessArgs(pid uint32) ([]string, error) {
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(int(pid)), "cmdline"))
+	if err != nil {
+		return nil, err
+	}
+	raw := strings.Split(string(data), "\x00")
+	for len(raw) > 0 && raw[len(raw)-1] == "" {
+		raw = raw[:len(raw)-1]
+	}
+	return raw, nil
+}
+
 // CommandLine reads /proc/<pid>/cmdline and joins the NUL-separated argv.
 func CommandLine(pid uint32) (string, error) {
 	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(int(pid)), "cmdline"))

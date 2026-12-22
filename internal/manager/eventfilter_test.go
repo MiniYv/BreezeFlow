@@ -79,7 +79,7 @@ func TestEventFilterDropsBeforeEngine(t *testing.T) {
 func TestEventFilterHotUpdateAndCrud(t *testing.T) {
 	m, cfgPath := newEventFilterManager(t)
 
-	added, skipped, err := m.AddEventFilterEntries(model.EventFilterPrivate, []uint64{100, 200, 100, 0})
+	added, skipped, err := m.AddEventFilterEntries(model.EventFilterPrivate, []uint64{100, 200, 100, 0}, 0)
 	if err != nil {
 		t.Fatalf("add: %v", err)
 	}
@@ -95,18 +95,18 @@ func TestEventFilterHotUpdateAndCrud(t *testing.T) {
 		t.Fatalf("event-filter.json missing: %v", err)
 	}
 
-	if err := m.RenameEventFilterEntry(model.EventFilterPrivate, 100, "手改"); err != nil {
+	if err := m.RenameEventFilterEntry(model.EventFilterPrivate, 100, "手改", 0); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
-	entry, ok := m.EventFilter().EventFilterEntry(model.EventFilterPrivate, 100)
+	entry, ok := m.EventFilter().EventFilterEntry(model.EventFilterPrivate, 100, 0)
 	if !ok || entry.Name != "手改" || entry.NameSource != model.EventFilterNameManual {
 		t.Fatalf("renamed entry=%+v", entry)
 	}
 
-	if err := m.RemoveEventFilterEntry(model.EventFilterPrivate, 200); err != nil {
+	if err := m.RemoveEventFilterEntry(model.EventFilterPrivate, 200, 0); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	if m.EventFilter().Has(model.EventFilterPrivate, 200) {
+	if m.EventFilter().Has(model.EventFilterPrivate, 200, 0) {
 		t.Fatal("removed entry still present")
 	}
 
@@ -125,10 +125,10 @@ func TestEventFilterHotUpdateAndCrud(t *testing.T) {
 
 func TestEventFilterInvalidInputRejected(t *testing.T) {
 	m, _ := newEventFilterManager(t)
-	if _, _, err := m.AddEventFilterEntries("weird", []uint64{1}); err == nil {
+	if _, _, err := m.AddEventFilterEntries("weird", []uint64{1}, 0); err == nil {
 		t.Fatal("invalid kind accepted")
 	}
-	if err := m.RenameEventFilterEntry(model.EventFilterPrivate, 555, "x"); err == nil {
+	if err := m.RenameEventFilterEntry(model.EventFilterPrivate, 555, "x", 0); err == nil {
 		t.Fatal("renaming a missing entry accepted")
 	}
 }

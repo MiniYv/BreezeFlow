@@ -125,6 +125,43 @@ func TestGoqCallUnknownAction(t *testing.T) {
 	}
 }
 
+// TestGoqDuplicatePIDPrefersBoundConnection covers the late-injection case
+// where one QQ process leaves a pending duplicate hello beside its live bound
+// connection. PID routing must pick the bound one instead of the stale half.
+func TestGoqDuplicatePIDPrefersBoundConnection(t *testing.T) {
+	h := newGoqHub()
+	h.SetBinder(func(uin int64) string { return "qq-" + strconv.FormatInt(uin, 10) })
+
+	stale := newFakeGoq(h, t)
+	stale.pid = 4242
+	if err := stale.hello(0); err != nil {
+		t.Fatalf("stale hello: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for h.connForPID(4242) == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h.connForPID(4242) == nil {
+		t.Fatal("pending duplicate connection was not registered")
+	}
+
+	live := newFakeGoq(h, t)
+	live.pid = 4242
+	if err := live.hello(100001); err != nil {
+		t.Fatalf("live hello: %v", err)
+	}
+	waitReady(t, h, 100001)
+	h.mu.Lock()
+	bound := h.byUin[100001]
+	h.mu.Unlock()
+	if bound == nil {
+		t.Fatal("live connection not bound")
+	}
+	if got := h.connForPID(4242); got != bound {
+		t.Fatalf("connForPID picked stale connection %p, want bound %p", got, bound)
+	}
+}
+
 // TestGoqMultiConnectionBindByUin binds two fake accounts to two instances and
 // proves commands route independently, never cross-binding.
 func TestGoqMultiConnectionBindByUin(t *testing.T) {

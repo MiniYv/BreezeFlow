@@ -3,7 +3,6 @@ export default {
   subtitle: "Protocol runtime and client state",
 
   logout: "Sign out",
-  refreshAvatar: "Refresh avatar",
   system: {
     title: "System",
     memory: "Memory",
@@ -14,6 +13,7 @@ export default {
     protocol: "Protocol",
   },
   inject: {
+    emptyAccount: "No QQ account yet",
     cardTitle: "Injection",
     cardHint: "Takes over a running client, or starts one first",
     button: "Inject",

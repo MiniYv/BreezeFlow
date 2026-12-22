@@ -47,6 +47,10 @@ type Manager struct {
 	// registerAccount persists a discovered account; set by the composition
 	// root (manager must not import config).
 	registerAccount func(uin int64, nickname, profileDir string) error
+	// registerExplicit is the operator-driven path (panel add); discovery uses
+	// registerAccount, which must never invent instances for unknown uins.
+	registerExplicit func(uin int64, nickname, profileDir string) error
+	removeAccount    func(uin int64) error
 
 	// auditLog is the dedicated audit-file logger (shared ring, own file sink).
 	auditLog *obs.Logger
@@ -74,8 +78,18 @@ func New(root *obs.Logger, dataDir, version string) *Manager {
 
 // SetAccountRegistrar installs the account registrar supplied by the
 // composition root. It persists a discovered account into config/instances/.
+// SetExplicitAccountRegistrar sets the panel/CLI add path.
+func (m *Manager) SetExplicitAccountRegistrar(fn func(uin int64, nickname, profileDir string) error) {
+	m.registerExplicit = fn
+}
+
 func (m *Manager) SetAccountRegistrar(fn func(uin int64, nickname, profileDir string) error) {
 	m.registerAccount = fn
+}
+
+// SetAccountRemover deletes the persisted registry row for a deleted instance.
+func (m *Manager) SetAccountRemover(fn func(uin int64) error) {
+	m.removeAccount = fn
 }
 
 func (m *Manager) SetConfigPath(path string) {
@@ -257,6 +271,21 @@ func (m *Manager) Instances() []ui.InstanceView {
 			out = append(out, inst.view())
 		}
 	}
+	// QQ process existence is independent of injection. Report it separately so
+	// a dormant account does not look "offline" when its QQ client is running.
+	if scan, err := m.Scan(); err == nil {
+		alive := make(map[string]bool)
+		for _, proc := range scan.Processes {
+			if proc.Main && proc.InstanceID != "" {
+				alive[proc.InstanceID] = true
+			}
+		}
+		for idx := range out {
+			if strings.HasPrefix(out[idx].Source, "qq") {
+				out[idx].QQProcessRunning = alive[out[idx].ID]
+			}
+		}
+	}
 	return out
 }
 
@@ -264,7 +293,8 @@ func (m *Manager) CreateInstance(spec ui.InstanceSpec) error {
 	cfg := Config{
 		ID: spec.ID, Enabled: spec.Enabled,
 		Source: SourceConfig{Kind: spec.Source, Addr: "127.0.0.1:6700"},
-		UIN:    spec.UIN, MessageFormat: spec.MessageFormat, ReportSelf: spec.ReportSelf,
+		UIN:    spec.UIN, Nickname: strings.TrimSpace(spec.Nickname),
+		MessageFormat: spec.MessageFormat, ReportSelf: spec.ReportSelf,
 		AppVersion: m.version,
 	}
 	if cfg.Source.Kind == "" {
@@ -291,6 +321,7 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	restart := false
 	cfg := inst.cfg
 	concChanged := false
+	cfgChanged := false
 	if patch.InstanceConcurrency != nil {
 		next := *patch.InstanceConcurrency
 		if err := permission.ValidateInstanceConcurrency(next); err != nil {
@@ -299,6 +330,14 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 		if cfg.InstanceConcurrency == nil || *cfg.InstanceConcurrency != next {
 			cfg.InstanceConcurrency = &next
 			concChanged = true
+		}
+	}
+	if patch.Nickname != nil {
+		// A manual name is user intent, not fetched state: persist it and never
+		// let the identity probe or discovery overwrite it.
+		if name := strings.TrimSpace(*patch.Nickname); name != cfg.Nickname {
+			cfg.Nickname = name
+			cfgChanged = true
 		}
 	}
 	if patch.Enabled != nil && *patch.Enabled != inst.running {
@@ -342,35 +381,59 @@ func (m *Manager) UpdateInstance(id string, patch ui.InstancePatch) error {
 	}
 	if patch.AutoInject != nil && *patch.AutoInject != cfg.Source.AutoInject {
 		cfg.Source.AutoInject = *patch.AutoInject
-		restart = true
+		cfgChanged = true
+	}
+	if patch.AutoLogin != nil {
+		v := *patch.AutoLogin
+		if cfg.Source.AutoLogin == nil || *cfg.Source.AutoLogin != v {
+			cfg.Source.AutoLogin = &v
+			cfgChanged = true
+		}
 	}
 	if patch.ReportSelf != nil {
 		cfg.ReportSelf = *patch.ReportSelf
 		restart = true
 	}
 	if !restart {
+		if !concChanged && !cfgChanged {
+			return nil
+		}
+		oldConc := inst.cfg.InstanceConcurrency
+		oldAutoInject := inst.cfg.Source.AutoInject
+		oldAutoLogin := inst.cfg.Source.AutoLogin
+		inst.mu.Lock()
 		if concChanged {
-			old := inst.cfg.InstanceConcurrency
-			inst.mu.Lock()
 			inst.cfg.InstanceConcurrency = cfg.InstanceConcurrency
-			inst.mu.Unlock()
-			if old != nil {
-				cp := *old
-				old = &cp
-			}
+		}
+		if cfgChanged {
+			inst.cfg.Source.AutoInject = cfg.Source.AutoInject
+			inst.cfg.Source.AutoLogin = cfg.Source.AutoLogin
+			// The manual nickname lives on the config, so the running view must
+			// pick it up immediately instead of waiting for a restart.
+			inst.cfg.Nickname = cfg.Nickname
+		}
+		inst.mu.Unlock()
+		if concChanged {
 			if err := m.perm.SetInstanceConcurrency(id, instanceConcurrencyOf(cfg.InstanceConcurrency)); err != nil {
 				inst.mu.Lock()
-				inst.cfg.InstanceConcurrency = old
+				inst.cfg.InstanceConcurrency = oldConc
 				inst.mu.Unlock()
 				return err
 			}
-			if err := persistInstanceConfig(m.configPath, cfg, false); err != nil {
-				inst.mu.Lock()
-				inst.cfg.InstanceConcurrency = old
-				inst.mu.Unlock()
-				_ = m.perm.SetInstanceConcurrency(id, instanceConcurrencyOf(old))
-				return err
+		}
+		if err := persistInstanceConfig(m.configPath, cfg, false); err != nil {
+			inst.mu.Lock()
+			inst.cfg.InstanceConcurrency = oldConc
+			inst.cfg.Source.AutoInject = oldAutoInject
+			inst.cfg.Source.AutoLogin = oldAutoLogin
+			inst.mu.Unlock()
+			if concChanged {
+				_ = m.perm.SetInstanceConcurrency(id, instanceConcurrencyOf(oldConc))
 			}
+			return err
+		}
+		if cfgChanged && inst.qqlnk != nil {
+			inst.qqlnk.SetLoginPolicy(cfg.Source.LoginMode, cfg.Source.AutoLogin)
 		}
 		return nil
 	}
@@ -492,6 +555,11 @@ func (m *Manager) DeleteInstance(id string) error {
 	m.order = out
 	m.mu.Unlock()
 	m.removeInstancePermissions(id)
+	if m.removeAccount != nil && inst.cfg.UIN > 0 {
+		if err := m.removeAccount(inst.cfg.UIN); err != nil && m.log != nil {
+			m.log.Warnf("delete instance %s: remove account %d: %v", id, inst.cfg.UIN, err)
+		}
+	}
 	return nil
 }
 
@@ -533,9 +601,23 @@ func (m *Manager) RestartInstance(id string) error {
 	return nil
 }
 
+// logMatchesScope reports whether an entry belongs in the requested view. Owner
+// is the single source of truth: empty means system, anything else is an id.
+func logMatchesScope(instanceID string, e obs.Entry) bool {
+	if instanceID == "all" {
+		return true
+	}
+	if instanceID == "system" {
+		return e.Owner == ""
+	}
+	return e.Owner == instanceID
+}
+
 func (m *Manager) Logs(instanceID, level string, after int64, limit int) ([]ui.LogEntry, error) {
-	if _, err := m.lookup(instanceID); err != nil {
-		return nil, err
+	if instanceID != "all" && instanceID != "system" {
+		if _, err := m.lookup(instanceID); err != nil {
+			return nil, err
+		}
 	}
 	min, ok := obs.ParseLevel(level)
 	if !ok {
@@ -544,7 +626,7 @@ func (m *Manager) Logs(instanceID, level string, after int64, limit int) ([]ui.L
 	raw := m.log.Recent(after, min, 0)
 	out := make([]ui.LogEntry, 0, len(raw))
 	for _, e := range raw {
-		if e.Fields["instance"] != instanceID && e.Fields["id"] != instanceID {
+		if !logMatchesScope(instanceID, e) {
 			continue
 		}
 		out = append(out, ui.LogEntry{ID: e.ID, Time: e.Time, Level: e.Level.String(),
@@ -557,8 +639,10 @@ func (m *Manager) Logs(instanceID, level string, after int64, limit int) ([]ui.L
 }
 
 func (m *Manager) SubscribeLogs(instanceID, level string) (<-chan ui.LogEntry, func(), error) {
-	if _, err := m.lookup(instanceID); err != nil {
-		return nil, nil, err
+	if instanceID != "all" && instanceID != "system" {
+		if _, err := m.lookup(instanceID); err != nil {
+			return nil, nil, err
+		}
 	}
 	// A minimum level keeps the stream aligned with the history seed below.
 	min, ok := obs.ParseLevel(level)
@@ -578,7 +662,7 @@ func (m *Manager) SubscribeLogs(instanceID, level string) (<-chan ui.LogEntry, f
 				if !ok {
 					return
 				}
-				if e.Fields["instance"] != instanceID {
+				if !logMatchesScope(instanceID, e) {
 					continue
 				}
 				if e.Level < min {

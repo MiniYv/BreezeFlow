@@ -8,6 +8,7 @@ import { useToast } from "@/components/ui/Toast";
 import { api } from "@/api/client";
 import { errorMessage } from "@/api/errors";
 import { useLocale } from "@/i18n";
+import { instanceDisplayName, useInstanceDirectory } from "@/hooks/useInstanceDirectory";
 import type { EventFilterEntry, EventFilterKind, EventFilterState } from "@/api/types";
 
 type KindFilter = "all" | EventFilterKind;
@@ -32,6 +33,9 @@ export function EventFilterPanel() {
   const [addRaw, setAddRaw] = useState("");
   const [rename, setRename] = useState<EventFilterEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  // 0 = every QQ account (global entries); otherwise one account's own UIN.
+  const [account, setAccount] = useState(0);
+  const { instances } = useInstanceDirectory();
 
   const load = useCallback(async () => {
     try {
@@ -49,8 +53,11 @@ export function EventFilterPanel() {
   }, [load]);
 
   const entries = useMemo(
-    () => state.entries.filter((e) => kindFilter === "all" || e.kind === kindFilter),
-    [state.entries, kindFilter],
+    () =>
+      state.entries.filter(
+        (e) => (e.account ?? 0) === account && (kindFilter === "all" || e.kind === kindFilter),
+      ),
+    [state.entries, kindFilter, account],
   );
 
   const setEnabled = async (next: boolean) => {
@@ -87,7 +94,7 @@ export function EventFilterPanel() {
     }
     setBusy(true);
     try {
-      const reply = await api.addEventFilterEntries(addKind, raw);
+      const reply = await api.addEventFilterEntries(addKind, raw, account);
       setState(reply.filter);
       const parts: string[] = [t("permissions.eventFilter.added")];
       if (reply.skipped?.length) parts.push(`skipped ${reply.skipped.length}`);
@@ -106,7 +113,9 @@ export function EventFilterPanel() {
     if (!rename) return;
     setBusy(true);
     try {
-      setState(await api.renameEventFilterEntry(rename.kind, rename.uin, renameValue.trim()));
+      setState(
+        await api.renameEventFilterEntry(rename.kind, rename.uin, renameValue.trim(), account),
+      );
       toast.show(t("permissions.eventFilter.renamed"));
       setRename(null);
     } catch (err) {
@@ -118,7 +127,7 @@ export function EventFilterPanel() {
 
   const removeEntry = async (entry: EventFilterEntry) => {
     try {
-      setState(await api.deleteEventFilterEntry(entry.kind, entry.uin));
+      setState(await api.deleteEventFilterEntry(entry.kind, entry.uin, entry.account ?? 0));
       toast.show(t("permissions.eventFilter.deleted"));
     } catch (err) {
       toast.show(errorMessage(err), "bad");
@@ -193,6 +202,22 @@ export function EventFilterPanel() {
             </button>
           ))}
         </div>
+        <select
+          data-testid="event-filter-account"
+          aria-label={t("permissions.eventFilter.account")}
+          value={String(account)}
+          onChange={(event) => setAccount(Number(event.target.value) || 0)}
+          className="rounded-lg border border-black/10 bg-white px-3 py-1.5 text-sm outline-none focus:border-flow-teal"
+        >
+          <option value="0">{t("permissions.eventFilter.accountAll")}</option>
+          {instances
+            .filter((inst) => inst.uin > 0)
+            .map((inst) => (
+              <option key={inst.id} value={String(inst.uin)}>
+                {instanceDisplayName(inst)} ({inst.uin})
+              </option>
+            ))}
+        </select>
         <select
           data-testid="event-filter-kind-filter"
           aria-label={t("permissions.eventFilter.filter")}

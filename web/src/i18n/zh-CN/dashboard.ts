@@ -3,7 +3,6 @@ export default {
   subtitle: "协议端与 QQ 进程状态",
 
   logout: "退出登录",
-  refreshAvatar: "刷新头像",
   system: {
     title: "系统状态",
     memory: "内存",
@@ -14,6 +13,7 @@ export default {
     protocol: "协议实现",
   },
   inject: {
+    emptyAccount: "还没有登记 QQ 账号",
     cardTitle: "注入控制",
     cardHint: "QQ 在运行就直接接管，未运行则先启动再接管",
     button: "注入",

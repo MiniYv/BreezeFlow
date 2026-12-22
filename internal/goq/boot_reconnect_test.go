@@ -94,3 +94,44 @@ func assertHello(t *testing.T, srv net.Conn) {
 		t.Fatalf("want hello frame, got %q", f.T)
 	}
 }
+
+func TestServeReconnectDoesNotLeaveStaleEventWriter(t *testing.T) {
+	events := make(chan []byte, 4)
+	cli1, srv1 := net.Pipe()
+	cli2, srv2 := net.Pipe()
+	queue := []io.ReadWriteCloser{cli1, cli2}
+	open := func() (io.ReadWriteCloser, error) {
+		if len(queue) == 0 {
+			return nil, nil
+		}
+		c := queue[0]
+		queue = queue[1:]
+		return c, nil
+	}
+	done := make(chan struct{})
+	go func() {
+		serveReconnect(nil, map[string]Action{}, events, open)
+		close(done)
+	}()
+	assertHello(t, srv1)
+	_ = srv1.Close()
+	assertHello(t, srv2)
+	// Old writer from connection 1 must have exited; this event belongs to
+	// connection 2 and must not be swallowed by a stale goroutine.
+	events <- []byte(`{"v":1,"t":"event","body":{"name":"onRecvMsg","payload":[]}}`)
+	_ = srv2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	raw, err := newFrameConn(srv2).ReadFrame()
+	if err != nil {
+		t.Fatalf("new connection read event: %v", err)
+	}
+	var f frame
+	if err := json.Unmarshal(raw, &f); err != nil || f.T != tEvent {
+		t.Fatalf("want event frame, got %q err=%v", f.T, err)
+	}
+	_ = srv2.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("reconnect loop did not stop")
+	}
+}

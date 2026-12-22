@@ -91,6 +91,8 @@ export default {
     next: "次のページ",
   },
   eventFilter: {
+    account: "アカウント範囲",
+    accountAll: "すべてのアカウント",
     title: "メッセージイベントフィルター",
     enable: "フィルターを有効にする",
     on: "有効",

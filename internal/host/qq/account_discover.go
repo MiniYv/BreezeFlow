@@ -249,11 +249,11 @@ func MainPIDForProfile(processName, profileDir string) uint32 {
 	}
 	want := filepath.Clean(profileDir)
 	for _, m := range mains {
-		cmd, cerr := CommandLine(m.PID)
+		args, cerr := ProcessArgs(m.PID)
 		if cerr != nil {
 			continue
 		}
-		dir := ExtractUserDataDir(SplitCommandLine(cmd))
+		dir := ExtractUserDataDir(args)
 		if dir == "" {
 			dir = DefaultProfileDir()
 		}

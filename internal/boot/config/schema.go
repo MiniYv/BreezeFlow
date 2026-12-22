@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,86 @@ import (
 
 	"obrt/internal/model"
 )
+
+const (
+	defaultPortalEndpoint = "https://bf.loyan.me:38443"
+	defaultPortalTimeout  = 15
+)
+
+// PortalConfig points the panel proxy at the optional external portal service.
+// The whole feature is off by default; obrtd works without a portal deployed.
+type PortalConfig struct {
+	Enabled          bool   `json:"enabled"`
+	Endpoint         string `json:"endpoint"`
+	APIKey           string `json:"apiKey,omitempty"`
+	TimeoutSec       int    `json:"timeoutSec"`
+	TicketsEnabled   bool   `json:"ticketsEnabled"`
+	CommunityEnabled bool   `json:"communityEnabled"`
+
+	// Presence flags keep an explicit false from being replaced by the default.
+	ticketsEnabledSet   bool
+	communityEnabledSet bool
+}
+
+// UnmarshalJSON records whether the feature switches were present so explicit
+// false values survive defaulting while an omitted key defaults to true.
+func (p *PortalConfig) UnmarshalJSON(raw []byte) error {
+	type alias PortalConfig
+	aux := struct {
+		*alias
+		TicketsEnabled   *bool `json:"ticketsEnabled"`
+		CommunityEnabled *bool `json:"communityEnabled"`
+	}{alias: (*alias)(p)}
+	if err := json.Unmarshal(raw, &aux); err != nil {
+		return err
+	}
+	p.ticketsEnabledSet = aux.TicketsEnabled != nil
+	if aux.TicketsEnabled != nil {
+		p.TicketsEnabled = *aux.TicketsEnabled
+	}
+	p.communityEnabledSet = aux.CommunityEnabled != nil
+	if aux.CommunityEnabled != nil {
+		p.CommunityEnabled = *aux.CommunityEnabled
+	}
+	return nil
+}
+
+// applyDefaults fills portal defaults without touching presence flags.
+func (p *PortalConfig) applyDefaults() {
+	if strings.TrimSpace(p.Endpoint) == "" {
+		p.Endpoint = defaultPortalEndpoint
+	}
+	if p.TimeoutSec == 0 {
+		p.TimeoutSec = defaultPortalTimeout
+	}
+	if !p.ticketsEnabledSet {
+		p.TicketsEnabled = true
+	}
+	if !p.communityEnabledSet {
+		p.CommunityEnabled = true
+	}
+}
+
+func (p *PortalConfig) validate() error {
+	if p.TimeoutSec < 1 || p.TimeoutSec > 300 {
+		return fmt.Errorf("config: portal.timeoutSec out of range: %d", p.TimeoutSec)
+	}
+	if ep := strings.TrimSpace(p.Endpoint); ep != "" {
+		u, err := url.Parse(ep)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("config: portal.endpoint must be an http(s) URL: %q", p.Endpoint)
+		}
+	}
+	return nil
+}
+
+// TOTPConfig stores the panel's second factor. Only sha256 hashes of the
+// recovery codes are kept here; the plaintext is shown to the operator once.
+type TOTPConfig struct {
+	Enabled        bool     `json:"enabled"`
+	Secret         string   `json:"secret,omitempty"`
+	RecoveryHashes []string `json:"recoveryHashes,omitempty"`
+}
 
 type WebUIConfig struct {
 	// Enabled defaults to true when the key is absent; an explicit false in the
@@ -28,6 +109,10 @@ type WebUIConfig struct {
 	MCPToken        string `json:"mcpToken,omitempty"`
 	// MCPPermissionGroupID binds the global MCP endpoint to one group.
 	MCPPermissionGroupID string `json:"mcpPermissionGroupId,omitempty"`
+	// TOTP adds an optional second factor to the panel login.
+	TOTP TOTPConfig `json:"totp"`
+	// NTPServer overrides the SNTP host used by the panel clock check.
+	NTPServer string `json:"ntpServer,omitempty"`
 }
 
 type LogConfig struct {
@@ -169,6 +254,8 @@ type FileConfig struct {
 	WebUI   WebUIConfig `json:"webui"`
 	Log     LogConfig   `json:"log"`
 	DataDir string      `json:"dataDir"`
+	// Portal is optional; absent means the panel portal proxy stays disabled.
+	Portal PortalConfig `json:"portal"`
 	// Instances is the merged in-memory view built from the per-account files
 	// under config/instances/. It is never stored inside obrt.json.
 	Instances []InstanceConfig `json:"-"`
@@ -209,6 +296,7 @@ func (c *FileConfig) applyDefaults() bool {
 	if c.DataDir == "" {
 		c.DataDir = "data"
 	}
+	c.Portal.applyDefaults()
 	return tokensGenerated
 }
 
@@ -347,7 +435,7 @@ func Load(path string) (*FileConfig, error) {
 	if err := json.Unmarshal(raw, &all); err == nil {
 		// A legacy obrt.json may still carry a top-level instances array; it is
 		// split into per-account files by Ensure, so never round-trip it here.
-		for _, known := range []string{"version", "webui", "log", "dataDir", "instances"} {
+		for _, known := range []string{"version", "webui", "log", "dataDir", "portal", "instances"} {
 			delete(all, known)
 		}
 		c.extra = all
@@ -404,6 +492,9 @@ func (c *FileConfig) MergeInstances(paths Paths) error {
 		file := filepath.Join(paths.InstancesDir, e.Name(), InstanceFileName)
 		inst, lerr := LoadInstanceFile(file)
 		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				continue
+			}
 			return lerr
 		}
 		insts = append(insts, *inst)
@@ -460,6 +551,9 @@ func (c *FileConfig) Validate() error {
 		return fmt.Errorf("config: webui.host %q is not loopback and the token is too short", c.WebUI.Host)
 	}
 	if err := validateBindingGroupID("webui.mcpPermissionGroupId", c.WebUI.MCPPermissionGroupID); err != nil {
+		return err
+	}
+	if err := c.Portal.validate(); err != nil {
 		return err
 	}
 	seenID := map[string]bool{}
@@ -567,7 +661,7 @@ func (c *FileConfig) Save(path string) error {
 	}
 	for key, val := range map[string]any{
 		"version": c.Version, "webui": c.WebUI, "log": c.Log,
-		"dataDir": c.DataDir,
+		"dataDir": c.DataDir, "portal": c.Portal,
 	} {
 		raw, err := json.Marshal(val)
 		if err != nil {

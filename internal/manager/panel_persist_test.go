@@ -167,8 +167,8 @@ func TestServerInstanceBindingPersistsInSplitConfig(t *testing.T) {
 		t.Fatalf("persisted servers = %v", servers)
 	}
 	first := servers[0].(map[string]any)
-	if first["instanceId"] != "qq-200002" {
-		t.Fatalf("persisted instanceId = %v", first["instanceId"])
+	if first["instanceId"] != "qq-100001" {
+		t.Fatalf("persisted instanceId = %v, want owning instance", first["instanceId"])
 	}
 	// Pre-existing source fields must survive the server list rewrite.
 	if obj["source"].(map[string]any)["profileDir"] != `C:\prof\a` {
@@ -185,12 +185,12 @@ func TestServerInstanceBindingPersistsInSplitConfig(t *testing.T) {
 			bound = v
 		}
 	}
-	if bound.InstanceID != "qq-200002" {
-		t.Fatalf("bound servers view instanceId = %q", bound.InstanceID)
+	if bound.InstanceID != "qq-100001" {
+		t.Fatalf("bound servers view instanceId = %q, want owning instance", bound.InstanceID)
 	}
 
-	// Clearing the binding removes the field from the saved adapter.
-	spec.InstanceID = ""
+	// A cross-instance request cannot detach the server from its owner.
+	spec.InstanceID = "qq-200002"
 	spec.ID = bound.ID
 	if err := m.UpdateServer(id, spec.ID, spec); err != nil {
 		t.Fatalf("update server: %v", err)
@@ -198,13 +198,13 @@ func TestServerInstanceBindingPersistsInSplitConfig(t *testing.T) {
 	obj = splitInstanceMap(t, file)
 	servers = obj["onebot"].(map[string]any)["servers"].([]any)
 	first = servers[0].(map[string]any)
-	if _, ok := first["instanceId"]; ok {
-		t.Fatalf("cleared instanceId still persisted: %v", first["instanceId"])
+	if first["instanceId"] != "qq-100001" {
+		t.Fatalf("persisted instanceId after update = %v, want owning instance", first["instanceId"])
 	}
 	views, _ = m.Servers(id)
 	for _, v := range views {
-		if v.ID == bound.ID && v.InstanceID != "" {
-			t.Fatalf("servers view after clear = %+v", v)
+		if v.ID == bound.ID && v.InstanceID != "qq-100001" {
+			t.Fatalf("servers view after update = %+v", v)
 		}
 	}
 }

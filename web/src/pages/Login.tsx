@@ -9,6 +9,8 @@ export default function Login() {
   const { t } = useLocale();
   const navigate = useNavigate();
   const [token, setToken] = useState("");
+  const [totp, setTotp] = useState("");
+  const [totpNeeded, setTotpNeeded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -27,11 +29,20 @@ export default function Login() {
     setBusy(true);
     setError(null);
     try {
-      await api.login(token.trim());
+      await api.login(token.trim(), totpNeeded && totp.trim() ? totp.trim() : undefined);
       void api.state().then(() => navigate("/", { replace: true }));
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) setError(t("login.errors.invalid"));
-      else setError(t("login.errors.network"));
+      if (err instanceof ApiError && err.status === 401) {
+        if (err.totpRequired) {
+          // The server asks for a second factor; reveal the code field.
+          setTotpNeeded(true);
+          setError(t("login.errors.totpRequired"));
+        } else {
+          setError(totpNeeded ? t("login.errors.totp") : t("login.errors.invalid"));
+        }
+      } else {
+        setError(t("login.errors.network"));
+      }
     } finally {
       setBusy(false);
     }
@@ -64,6 +75,28 @@ export default function Login() {
           className="mb-2 w-full rounded-xl border border-black/10 bg-white px-4 py-3 font-mono text-sm outline-none focus:border-flow-teal"
         />
         <p className="mb-5 text-xs text-flow-mute">{t("login.hint")}</p>
+
+        {totpNeeded ? (
+          <div className="mb-5">
+            <label className="mb-2 block text-sm font-medium text-flow-ink" htmlFor="login-totp">
+              {t("login.totpLabel")}
+            </label>
+            <input
+              id="login-totp"
+              data-testid="login-totp"
+              value={totp}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              onChange={(event) => setTotp(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void submit();
+              }}
+              placeholder={t("login.totpPlaceholder")}
+              className="w-full rounded-xl border border-black/10 bg-white px-4 py-3 font-mono text-sm tracking-widest outline-none focus:border-flow-teal"
+            />
+          </div>
+        ) : null}
 
         {error ? <p className="mb-4 text-sm text-flow-clay">{error}</p> : null}
 

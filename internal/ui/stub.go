@@ -121,6 +121,25 @@ func (s *Stub) CreateInstance(spec InstanceSpec) error {
 	return nil
 }
 
+func (s *Stub) CreateQQAccount(req QQAccountRequest) error {
+	if req.UIN <= 0 {
+		return fmt.Errorf("uin must be positive")
+	}
+	id := fmt.Sprintf("qq-%d", req.UIN)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.instances[id]; exists {
+		return fmt.Errorf("instance %q already exists", id)
+	}
+	s.order = append(s.order, id)
+	s.instances[id] = &stubInstance{view: InstanceView{
+		ID: id, Enabled: true, UIN: req.UIN, Nickname: req.Nickname, Source: "qq",
+		InstanceConcurrency: model.ConcurrencyLimit{Enabled: true, Max: model.DefaultInstanceConcurrency},
+		Adapters:            []AdapterView{{Kind: "http", Name: "onebot-http", Status: "disabled"}},
+	}}
+	return nil
+}
+
 func (s *Stub) UpdateInstance(id string, patch InstancePatch) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

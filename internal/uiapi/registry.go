@@ -36,8 +36,9 @@ func (s *Server) handleRegistryAccounts(w http.ResponseWriter, _ *http.Request) 
 
 func (s *Server) handleAddRegistryAccount(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		UIN      int64  `json:"uin"`
-		Nickname string `json:"nickname"`
+		UIN        int64  `json:"uin"`
+		Nickname   string `json:"nickname"`
+		ProfileDir string `json:"profileDir"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad request body", "")
@@ -52,9 +53,22 @@ func (s *Server) handleAddRegistryAccount(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err.Error(), "")
 		return
 	}
-	acc, _, err := config.UpsertAccount(paths, body.UIN, body.Nickname, "")
+	if s.host == nil {
+		writeErr(w, http.StatusInternalServerError, "host unavailable", "")
+		return
+	}
+	if err := s.host.CreateQQAccount(ui.QQAccountRequest{UIN: body.UIN, Nickname: body.Nickname, ProfileDir: body.ProfileDir}); err != nil {
+		writeErr(w, conflictStatus(err), err.Error(), "")
+		return
+	}
+	reg, err := config.LoadRegistry(paths.Registry)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error(), "")
+		writeErr(w, http.StatusInternalServerError, err.Error(), "")
+		return
+	}
+	acc, ok := reg.FindByUIN(body.UIN)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "account was not written to registry", "")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"account": acc})

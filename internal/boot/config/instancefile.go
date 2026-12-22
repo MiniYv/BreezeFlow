@@ -148,7 +148,6 @@ func MigrateLegacyInstances(paths Paths) (MigrationResult, error) {
 				InstanceID: newID,
 				ProfileDir: inst.Source.ProfileDir,
 				AutoInject: inst.Source.AutoInject,
-				Nickname:   inst.Identity.Nickname,
 			})
 		}
 	}
@@ -211,14 +210,15 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 		// Empty inputs never wipe an existing binding, and a no-op refresh skips
 		// the disk writes (the watcher re-runs discovery every two seconds).
 		changed := false
-		if profileDir != "" && acc.ProfileDir != profileDir {
+		// Only fill a missing profile: a profile directory can advertise several
+		// accounts in its Partitions folder, so blindly trusting the newest one
+		// used to move an existing account onto another account's profile.
+		if profileDir != "" && acc.ProfileDir == "" {
 			acc.ProfileDir = profileDir
 			changed = true
 		}
-		if nickname != "" && acc.Nickname != nickname {
-			acc.Nickname = nickname
-			changed = true
-		}
+		// acc.Nickname is the operator's manual display name when present; a
+		// discovered nickname is fetched state and must not touch it.
 		if changed {
 			reg.Update(acc)
 			if err := SaveRegistry(paths.Registry, reg); err != nil {
@@ -227,14 +227,11 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 		}
 		if inst, lerr := LoadInstanceFile(paths.InstanceFile(acc.InstanceID)); lerr == nil {
 			instChanged := false
-			if profileDir != "" && inst.Source.ProfileDir != profileDir {
+			if profileDir != "" && inst.Source.ProfileDir == "" {
 				inst.Source.ProfileDir = profileDir
 				instChanged = true
 			}
-			if nickname != "" && inst.Identity.Nickname != nickname {
-				inst.Identity.Nickname = nickname
-				instChanged = true
-			}
+			// identity.nickname is a manual override; never cleared here.
 			if instChanged {
 				if serr := SaveInstanceFile(paths.InstanceFile(acc.InstanceID), inst); serr != nil {
 					return Account{}, false, serr
@@ -260,9 +257,6 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 				continue
 			}
 			inst.Identity.UIN = uin
-			if nickname != "" {
-				inst.Identity.Nickname = nickname
-			}
 			if profileDir != "" {
 				inst.Source.ProfileDir = profileDir
 			}
@@ -274,7 +268,6 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 				InstanceID: inst.ID,
 				ProfileDir: inst.Source.ProfileDir,
 				AutoInject: inst.Source.AutoInject,
-				Nickname:   inst.Identity.Nickname,
 			}
 			if err := reg.Add(acc); err != nil {
 				return Account{}, false, err
@@ -289,7 +282,7 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 	id := InstanceIDFor(uin)
 	inst := defaultInstance()
 	inst.ID = id
-	inst.Identity = IdentityConfig{UIN: uin, Nickname: nickname}
+	inst.Identity = IdentityConfig{UIN: uin}
 	inst.Source.ProfileDir = profileDir
 	// A discovered account stays dormant until the operator enables it; the
 	// default template already leaves both OneBot listeners disabled and empty.
@@ -298,7 +291,7 @@ func UpsertAccount(paths Paths, uin int64, nickname, profileDir string) (Account
 	if err := SaveInstanceFile(paths.InstanceFile(id), &inst); err != nil {
 		return Account{}, false, err
 	}
-	acc := Account{UIN: uin, InstanceID: id, ProfileDir: profileDir, AutoInject: false, Nickname: nickname}
+	acc := Account{UIN: uin, InstanceID: id, ProfileDir: profileDir, AutoInject: false}
 	if err := reg.Add(acc); err != nil {
 		// Do not leave an orphan instance file behind on a registry failure.
 		_ = os.Remove(paths.InstanceFile(id))

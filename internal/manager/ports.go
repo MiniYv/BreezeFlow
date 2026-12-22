@@ -44,7 +44,9 @@ func (m *Manager) installGoqBinderFor(cfgs []Config) {
 // The closure reads live instance state, so a re-announced hello always resolves
 // against the current registry even after an identity is learned at runtime.
 func (m *Manager) installGoqBinder() {
-	qq.StartGoqServer().SetBinder(func(uin int64) string {
+	hub := qq.StartGoqServer()
+	hub.SetLogger(m.log)
+	hub.SetBinder(func(uin int64) string {
 		if uin <= 0 {
 			return ""
 		}
@@ -70,6 +72,28 @@ func (m *Manager) installGoqBinder() {
 	// reads login.enc off the default profile and binds the connection by pid
 	// once the account is known, so a freshly injected QQ becomes ready without
 	// any operator step.
+	qq.StartGoqServer().SetPIDBinder(func(pid uint32) (int64, string) {
+		if pid == 0 {
+			return 0, ""
+		}
+		profile, _ := qq.ProcessProfileDir(pid)
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		for _, id := range m.order {
+			inst := m.insts[id]
+			if inst == nil || inst.cfg.Source.Kind != "qq" || inst.cfg.UIN <= 0 {
+				continue
+			}
+			if inst.qqlnk != nil && inst.qqlnk.HookedPID() == pid {
+				return inst.cfg.UIN, id
+			}
+			if profile != "" && inst.cfg.Source.ProfileDir != "" &&
+				qq.SameProfileDir(inst.cfg.Source.ProfileDir, profile) {
+				return inst.cfg.UIN, id
+			}
+		}
+		return 0, ""
+	})
 	m.goqWatchOnce.Do(func() {
 		m.goqWatchDone = make(chan struct{})
 		go m.watchGoqPending()
@@ -108,12 +132,12 @@ func (m *Manager) bindPendingByProfiles() {
 }
 
 func (m *Manager) bindPendingForMain(main qq.Process) {
-	cmd, err := qq.CommandLine(main.PID)
+	args, err := qq.ProcessArgs(main.PID)
 	if err != nil {
 		m.log.Debugf("goq pending bind: cmdline pid=%d err=%v", main.PID, err)
 		return
 	}
-	dir := qq.ExtractUserDataDir(qq.SplitCommandLine(cmd))
+	dir := qq.ExtractUserDataDir(args)
 	if dir == "" {
 		dir = qq.DefaultProfileDir()
 	}
@@ -241,9 +265,10 @@ const (
 // qqLink bridges a hook-pipe source into the event pipeline: accepts the
 // pipe connection, runs the capture reader and forwards model events to
 type qqLink struct {
-	src        session.Endpoint
-	log        *obs.Logger
-	onIdentity func(qqsrc.Identity)
+	src         session.Endpoint
+	log         *obs.Logger
+	onIdentity  func(qqsrc.Identity)
+	onConnected func(bool)
 	// mediaLog paces the media failure lines so a burst cannot flood the log.
 	mediaLog *mediaLog
 
@@ -274,6 +299,8 @@ type qqLink struct {
 	// nickQueue holds peers waiting for a name lookup; nickAsked guards repeats.
 	nickQueue chan int64
 	nickAsked sync.Map
+	// nickForceOnce allows exactly one live member-list read per process start.
+	nickForceOnce atomic.Bool
 	// sentRefs maps the seq this runtime handed out to the id the server assigned
 	// and the conversation it lives in. A recall needs all three, and the send
 	// reply carries none of them: they are learned from the listener, which
@@ -541,6 +568,14 @@ func (l *qqLink) SetLoginPolicy(mode string, auto *bool) {
 	l.mu.Unlock()
 }
 
+// SetConnectedSink is called with true once a hook connection is attached and
+// false when it goes away. Online state must follow this, not goroutine start.
+func (l *qqLink) SetConnectedSink(fn func(bool)) {
+	l.mu.Lock()
+	l.onConnected = fn
+	l.mu.Unlock()
+}
+
 // SetSource supplies the endpoint once the instance has created it.
 //
 // The link is constructed while building the engine, which happens before the
@@ -584,7 +619,12 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 	}
 	l.mu.Lock()
 	l.attachedPID = pid
+	sink := l.onConnected
 	l.mu.Unlock()
+	if sink != nil {
+		sink(true)
+		defer sink(false)
+	}
 
 	pc := pipeConnAdapter{conn}
 	r := qqsrc.New(pc, 0)
@@ -728,6 +768,7 @@ func (l *qqLink) Run(ctx context.Context, emit func(model.Event)) error {
 	go l.watchGroups(ctx, emit)
 	go l.runNickFill(ctx)
 	go l.probeSelfIdentity(ctx)
+	go l.bindPendingGoq(ctx)
 	go l.pollConvs(ctx)
 	go l.watchEvents(ctx)
 
@@ -2057,4 +2098,31 @@ func (l *qqLink) PttText(ctx context.Context, messageID int64) (string, error) {
 		FileID:    ref.Ptt.FileID,
 	}
 	return svc.PttTrans(ctx, in)
+}
+
+// bindPendingGoq binds a pending goq connection to this already-known instance
+// and account, covering hellos that arrived before the instance was injected.
+func (l *qqLink) bindPendingGoq(ctx context.Context) {
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		pid := l.HookedPID()
+		l.mu.Lock()
+		uin := l.cfgUIN
+		l.mu.Unlock()
+		if pid != 0 && uin > 0 {
+			hub := qq.StartGoqServer()
+			if hub.BoundInstance(uin) != "" {
+				return
+			}
+			if _, err := hub.BindByPID(pid, uin); err == nil {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }

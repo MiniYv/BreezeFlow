@@ -170,3 +170,41 @@ func TestEventFilterNormalizeDedupesAndSorts(t *testing.T) {
 		t.Fatalf("nameSource = %q", f.Entries[0].NameSource)
 	}
 }
+
+func TestEventFilterScopesEntriesPerAccount(t *testing.T) {
+	f := &EventFilter{
+		Version: EventFilterVersion,
+		Enabled: true,
+		Mode:    EventFilterModeBlacklist,
+		Entries: []EventFilterEntry{
+			{Kind: EventFilterGroup, Account: 111, UIN: 900, NameSource: EventFilterNameAPI},
+			{Kind: EventFilterGroup, Account: 222, UIN: 901, NameSource: EventFilterNameAPI},
+		},
+	}
+	f.Normalize()
+	if err := f.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	group := func(self, gid int64) Event {
+		return Event{Kind: KindGroupMessage, SelfUIN: self, GroupID: gid, GroupName: "g"}
+	}
+	// Each account only drops its own listed group.
+	if !f.Drop(group(111, 900)) {
+		t.Fatal("account 111 should drop its listed group")
+	}
+	if f.Drop(group(111, 901)) {
+		t.Fatal("account 111 must not drop another account's entry")
+	}
+	if f.Drop(group(222, 900)) {
+		t.Fatal("account 222 must not drop another account's entry")
+	}
+	if !f.Drop(group(222, 901)) {
+		t.Fatal("account 222 should drop its listed group")
+	}
+	// An entry without an account applies to every account.
+	f.Entries = append(f.Entries, EventFilterEntry{Kind: EventFilterGroup, UIN: 902, NameSource: EventFilterNameAPI})
+	f.Normalize()
+	if !f.Drop(group(111, 902)) || !f.Drop(group(222, 902)) {
+		t.Fatal("global entry must apply to every account")
+	}
+}

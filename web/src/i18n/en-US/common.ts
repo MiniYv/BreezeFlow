@@ -21,6 +21,10 @@ export default {
   status: {
     online: "Online",
     offline: "Offline",
+    qqOnline: "QQ online",
+    qqOffline: "QQ offline",
+    qqRunning: "QQ process running",
+    qqStopped: "QQ process not running",
     good: "Healthy",
     bad: "Degraded",
     enabled: "Enabled",

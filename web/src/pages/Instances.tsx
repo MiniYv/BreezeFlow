@@ -13,6 +13,7 @@ import { errorMessage } from "@/api/errors";
 import { useLocale } from "@/i18n";
 import { generateStrongToken } from "@/lib/token";
 import { usePolling } from "@/hooks/usePolling";
+import { instanceDisplayName, useInstanceDirectory } from "@/hooks/useInstanceDirectory";
 import type { ConcurrencyLimit, InstanceView, PermissionGroup, ServerView } from "@/api/types";
 import {
   INSTANCE_CONCURRENCY,
@@ -33,8 +34,8 @@ type Kind = (typeof KINDS)[number];
 
 function statusTone(status: string): "ok" | "bad" | "warn" | "mute" {
   if (status === "ok") return "ok";
-  if (status === "error") return "bad";
-  if (status === "pending") return "warn";
+  if (status === "error" || status === "down") return "bad";
+  if (status === "pending" || status === "unsupported") return "warn";
   return "mute";
 }
 
@@ -47,13 +48,20 @@ export default function Instances() {
   const [permissionGroups, setPermissionGroups] = useState<PermissionGroup[]>([]);
   const [concurrencyDrafts, setConcurrencyDrafts] = useState<Record<string, ConcurrencyLimit>>({});
   const [ownerId, setOwnerId] = useState("");
+  const [addOpen, setAddOpen] = useState(false);
+  const [newUin, setNewUin] = useState("");
+  const [newNickname, setNewNickname] = useState("");
+  const [newProfileDir, setNewProfileDir] = useState("");
+  const [adding, setAdding] = useState(false);
 
   useEffect(() => {
     let alive = true;
     void api
       .permissionGroups()
       .then((reply) => {
-        if (alive) setPermissionGroups(reply.groups);
+        // OneBot servers may bind only OneBot groups. The MCP default group
+        // shares the default display name; showing it here duplicated it.
+        if (alive) setPermissionGroups(reply.groups.filter((group) => group.protocol !== "mcp"));
       })
       .catch(() => undefined);
     return () => {
@@ -61,9 +69,8 @@ export default function Instances() {
     };
   }, []);
 
-  const loadInstances = useCallback(async () => (await api.instances()).instances, []);
-  const instPoll = usePolling<InstanceView[]>(loadInstances, 2500);
-  const rows = instPoll.data ?? [];
+  const directory = useInstanceDirectory();
+  const rows = directory.instances;
   // Owner of the servers list: either the pinned account or the first account.
   useEffect(() => {
     setOwnerId((cur) => (cur && rows.some((row) => row.id === cur) ? cur : rows[0]?.id ?? ""));
@@ -77,6 +84,33 @@ export default function Instances() {
   const srvPoll = usePolling<ServerView[]>(loadServers, 2500);
   const servers = srvPoll.data ?? [];
 
+  const submitAccount = async () => {
+    const uin = Number(newUin.trim());
+    if (!Number.isSafeInteger(uin) || uin <= 0) {
+      toast.show(t("instances.account.invalidUin"), "bad");
+      return;
+    }
+    setAdding(true);
+    try {
+      const result = await api.addRegistryAccount(
+        uin,
+        newNickname.trim(),
+        newProfileDir.trim() || undefined,
+      );
+      toast.show(t("instances.account.added"));
+      setNewUin("");
+      setNewNickname("");
+      setNewProfileDir("");
+      setAddOpen(false);
+      if (result.account?.instanceId) setOwnerId(result.account.instanceId);
+      void directory.refresh();
+    } catch (err) {
+      toast.show(errorMessage(err), "bad");
+    } finally {
+      setAdding(false);
+    }
+  };
+
   // Picking a port the running adapters already hold would make a brand-new entry
   // fail to bind and look like an edit of the old one, so start past the highest
   // port in use.
@@ -89,12 +123,15 @@ export default function Instances() {
 
   const openCreate = () => {
     setEditing(false);
-    setForm(blankServerForm(freePort()));
+    setForm({ ...blankServerForm(freePort()), instanceId: instance?.id ?? "" });
   };
 
   const openEdit = (spec: ServerView) => {
     setEditing(true);
-    setForm(serverFormFromView(spec));
+    setForm({
+      ...serverFormFromView(spec),
+      instanceId: instance?.id ?? spec.instanceId ?? "",
+    });
   };
 
   const closeForm = () => {
@@ -110,7 +147,7 @@ export default function Instances() {
     }
     setBusy(true);
     try {
-      const payload = serverSpecFromForm(form);
+      const payload = { ...serverSpecFromForm(form), instanceId: instance.id };
       if (editing) await api.updateServer(instance.id, form.id, payload);
       else await api.createServer(instance.id, payload);
       toast.show(editing ? t("instances.updated") : t("instances.added"));
@@ -151,9 +188,30 @@ export default function Instances() {
         }
       }
       toast.show(t("instances.updated"));
-      instPoll.reload();
+      void directory.refresh();
     } catch (err) {
       toast.show(errorMessage(err), "bad");
+    }
+  };
+
+  const setFlag = async (row: InstanceView, patch: Record<string, unknown>) => {
+    try {
+      await api.patchInstance(row.id, patch);
+      toast.show(t("instances.updated"));
+      void directory.refresh();
+    } catch (err) {
+      toast.show(`${t("instances.updateFailed")}: ${errorMessage(err)}`, "bad");
+    }
+  };
+
+  const removeInstance = async (row: InstanceView) => {
+    if (!window.confirm(t("instances.confirmDelete"))) return;
+    try {
+      await api.deleteInstance(row.id);
+      toast.show(t("instances.deleted"));
+      void directory.refresh();
+    } catch (err) {
+      toast.show(`${t("instances.deleteFailed")}: ${errorMessage(err)}`, "bad");
     }
   };
 
@@ -161,7 +219,7 @@ export default function Instances() {
     try {
       await api.restartInstance(row.id);
       toast.show(t("instances.restarted"));
-      instPoll.reload();
+      void directory.refresh();
     } catch (err) {
       toast.show(errorMessage(err), "bad");
     }
@@ -180,7 +238,7 @@ export default function Instances() {
     try {
       await api.patchInstance(row.id, { instanceConcurrency: clamped });
       toast.show(t("instances.server.instanceConcurrencySaved"));
-      instPoll.reload();
+      void directory.refresh();
     } catch (err) {
       setConcurrencyDrafts((current) => ({ ...current, [row.id]: previous }));
       toast.show(
@@ -193,12 +251,6 @@ export default function Instances() {
   const groupName = (id?: string) => {
     const key = id && id !== "" ? id : "default";
     return permissionGroups.find((group) => group.id === key)?.name ?? key;
-  };
-
-  const instanceName = (id?: string) => {
-    if (!id) return t("instances.server.bindInstanceNone");
-    const row = rows.find((item) => item.id === id);
-    return row ? `${row.nickname || row.id} (${row.uin || row.id})` : id;
   };
 
   const field = (label: string, node: React.ReactNode) => (
@@ -217,13 +269,95 @@ export default function Instances() {
 
   return (
     <AppShell>
-      <PageHeader title={t("instances.title")} subtitle={t("instances.subtitle")} />
+      <PageHeader
+        title={t("instances.title")}
+        subtitle={t("instances.subtitle")}
+        action={
+          <Button size="sm" variant="ghost" onClick={() => setAddOpen((open) => !open)}>
+            <Plus className="h-3.5 w-3.5" />
+            {t("instances.account.add")}
+          </Button>
+        }
+      />
+
+      {addOpen ? (
+        <Card className="mb-6">
+          <div className="mb-4">
+            <h2 className="text-base font-semibold">{t("instances.account.title")}</h2>
+            <p className="text-xs text-flow-mute">{t("instances.account.hint")}</p>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-3">
+            {field(
+              t("instances.account.uinPlaceholder"),
+              <input
+                data-testid="account-add-uin"
+                value={newUin}
+                onChange={(event) => setNewUin(event.target.value)}
+                placeholder={t("instances.account.uinPlaceholder")}
+                className={inputClass}
+              />,
+            )}
+            {field(
+              t("instances.account.nickname"),
+              <input
+                data-testid="account-add-nickname"
+                value={newNickname}
+                onChange={(event) => setNewNickname(event.target.value)}
+                className={inputClass}
+              />,
+            )}
+            {field(
+              t("instances.card.profileDir"),
+              <input
+                data-testid="account-add-profile"
+                value={newProfileDir}
+                onChange={(event) => setNewProfileDir(event.target.value)}
+                placeholder={t("instances.account.profileDirPlaceholder")}
+                className={inputClass}
+              />,
+            )}
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setAddOpen(false)} disabled={adding}>
+              {t("common.cancel")}
+            </Button>
+            <Button size="sm" onClick={() => void submitAccount()} disabled={adding} testId="account-add-submit">
+              {t("instances.account.add")}
+            </Button>
+          </div>
+        </Card>
+      ) : null}
 
       {rows.length > 0 ? (
         <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {rows.map((row) => {
             const disabled = isDisabled(row);
             const limit = concurrencyOf(row);
+            const injected = row.injected ?? row.online;
+            const hasQQProc = typeof row.qqProcessRunning === "boolean";
+            const qqProcRunning = row.qqProcessRunning === true;
+            const topTone = hasQQProc
+              ? injected
+                ? row.online
+                  ? "ok"
+                  : "mute"
+                : qqProcRunning
+                  ? "info"
+                  : "mute"
+              : row.online
+                ? "ok"
+                : "mute";
+            const topLabel = hasQQProc
+              ? injected
+                ? row.online
+                  ? t("common.status.qqOnline")
+                  : t("common.status.qqOffline")
+                : qqProcRunning
+                  ? t("common.status.qqRunning")
+                  : t("common.status.qqStopped")
+              : row.online
+                ? t("common.status.online")
+                : t("common.status.offline");
             return (
               <Card key={row.id}>
                 <div data-testid={`instance-card-${row.id}`}>
@@ -232,20 +366,20 @@ export default function Instances() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <p className="truncate font-medium">{row.nickname || row.id}</p>
+                          <p className="truncate font-medium">{instanceDisplayName(row)}</p>
                           <p className="font-mono text-xs text-flow-mute">{row.uin || "-"}</p>
                         </div>
-                        <Badge tone={row.online ? "ok" : "mute"}>
-                          <Dot tone={row.online ? "ok" : "mute"} />
-                          {row.online ? t("common.status.online") : t("common.status.offline")}
+                        <Badge tone={topTone}>
+                          <Dot tone={topTone} />
+                          {topLabel}
                         </Badge>
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
                         <Badge tone={row.enabled ? "info" : "mute"}>
                           {row.enabled ? t("common.status.running") : t("common.status.stopped")}
                         </Badge>
-                        <Badge tone={row.online ? "ok" : "mute"}>
-                          {row.online ? t("common.status.injected") : t("common.status.notInjected")}
+                        <Badge tone={injected ? "ok" : "mute"}>
+                          {injected ? t("common.status.injected") : t("common.status.notInjected")}
                         </Badge>
                         {disabled ? <Badge tone="warn">{t("common.status.disabled")}</Badge> : null}
                       </div>
@@ -312,7 +446,37 @@ export default function Instances() {
                     />
                   </div>
 
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid={`instance-auto-inject-${row.id}`}
+                      aria-pressed={row.autoInject === true}
+                      onClick={() => void setFlag(row, { autoInject: !(row.autoInject === true) })}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                        row.autoInject === true
+                          ? "border-flow-teal/30 bg-flow-teal/10 text-flow-teal"
+                          : "border-black/10 bg-white text-flow-mute hover:bg-black/5"
+                      }`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${row.autoInject === true ? "bg-flow-teal" : "bg-black/20"}`} />
+                      {t("instances.flags.autoInject")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`instance-auto-login-${row.id}`}
+                      aria-pressed={row.autoLogin === true}
+                      onClick={() => void setFlag(row, { autoLogin: !(row.autoLogin === true) })}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                        row.autoLogin === true
+                          ? "border-flow-teal/30 bg-flow-teal/10 text-flow-teal"
+                          : "border-black/10 bg-white text-flow-mute hover:bg-black/5"
+                      }`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${row.autoLogin === true ? "bg-flow-teal" : "bg-black/20"}`} />
+                      {t("instances.flags.autoLogin")}
+                    </button>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
                     <Button
                       size="sm"
                       variant="ghost"
@@ -330,6 +494,15 @@ export default function Instances() {
                     >
                       <Power className="h-3.5 w-3.5" />
                       {disabled ? t("instances.actions.enable") : t("instances.actions.disable")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void removeInstance(row)}
+                      testId={`instance-delete-${row.id}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {t("instances.actions.remove")}
                     </Button>
                   </div>
                 </div>
@@ -356,7 +529,7 @@ export default function Instances() {
               >
                 {rows.map((row) => (
                   <option key={row.id} value={row.id}>
-                    {row.nickname || row.id} ({row.uin || row.id})
+                    {instanceDisplayName(row)} ({row.uin || row.id})
                   </option>
                 ))}
               </select>
@@ -390,16 +563,12 @@ export default function Instances() {
                   >
                     {t("instances.server.boundGroup")}: {groupName(spec.permissionGroupId)}
                   </p>
-                  <p
-                    data-testid={`server-instance-${spec.id}`}
-                    className="text-xs text-flow-mute"
-                  >
-                    {t("instances.server.boundInstance")}: {instanceName(spec.instanceId)}
-                  </p>
                 </div>
                 <Badge tone={statusTone(spec.status)}>
-                  {spec.status}
-                  {spec.detail ? ` · ${spec.detail}` : ""}
+                  {t(`instances.server.statuses.${["ok", "down", "error", "disabled", "pending", "unsupported"].includes(spec.status) ? spec.status : "unknown"}`)}
+                  {spec.detail && spec.status !== "pending" && spec.status !== "unsupported"
+                    ? ` · ${spec.detail}`
+                    : ""}
                 </Badge>
                 <div className="flex gap-2">
                   <Button size="sm" variant="ghost" onClick={() => openEdit(spec)}>
@@ -490,21 +659,6 @@ export default function Instances() {
                     <KeyRound className="h-4 w-4" />
                   </button>
                 </div>,
-              )}
-              {field(t("instances.server.bindInstance"),
-                <select
-                  data-testid="server-bind-instance"
-                  value={form.instanceId || ""}
-                  onChange={(event) => setForm({ ...form, instanceId: event.target.value })}
-                  className={inputClass}
-                >
-                  <option value="">{t("instances.server.bindInstanceNone")}</option>
-                  {rows.map((row) => (
-                    <option key={row.id} value={row.id}>
-                      {row.nickname || row.id} ({row.uin || row.id})
-                    </option>
-                  ))}
-                </select>,
               )}
               {field(t("instances.server.permissionGroup"),
                 <select

@@ -103,8 +103,9 @@ func (m *Manager) EventFilterDrop(ev model.Event) bool {
 	return m.loadEventFilter().Drop(ev)
 }
 
-// AddEventFilterEntries adds kind/uin pairs, skipping zero or duplicate ids.
-func (m *Manager) AddEventFilterEntries(kind string, uins []uint64) (added, skipped []uint64, err error) {
+// AddEventFilterEntries adds kind/uin pairs for one account (account 0 means
+// every account), skipping zero or duplicate ids.
+func (m *Manager) AddEventFilterEntries(kind string, uins []uint64, account uint64) (added, skipped []uint64, err error) {
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind != model.EventFilterPrivate && kind != model.EventFilterGroup {
 		return nil, nil, fmt.Errorf("eventfilter: invalid kind %q", kind)
@@ -112,7 +113,7 @@ func (m *Manager) AddEventFilterEntries(kind string, uins []uint64) (added, skip
 	cur := m.EventFilter()
 	seen := map[uint64]bool{}
 	for _, e := range cur.Entries {
-		if e.Kind == kind {
+		if e.Kind == kind && e.Account == account {
 			seen[e.UIN] = true
 		}
 	}
@@ -122,7 +123,7 @@ func (m *Manager) AddEventFilterEntries(kind string, uins []uint64) (added, skip
 			continue
 		}
 		seen[u] = true
-		cur.Entries = append(cur.Entries, model.EventFilterEntry{Kind: kind, UIN: u, NameSource: model.EventFilterNameAPI})
+		cur.Entries = append(cur.Entries, model.EventFilterEntry{Kind: kind, Account: account, UIN: u, NameSource: model.EventFilterNameAPI})
 		added = append(added, u)
 	}
 	if len(added) == 0 {
@@ -142,12 +143,12 @@ func (m *Manager) AddEventFilterEntries(kind string, uins []uint64) (added, skip
 	return added, skipped, m.SaveEventFilter(cur)
 }
 
-// RemoveEventFilterEntry removes one listed id.
-func (m *Manager) RemoveEventFilterEntry(kind string, uin uint64) error {
+// RemoveEventFilterEntry removes one listed id for the given account.
+func (m *Manager) RemoveEventFilterEntry(kind string, uin uint64, account uint64) error {
 	cur := m.EventFilter()
 	out := cur.Entries[:0]
 	for _, e := range cur.Entries {
-		if e.Kind == kind && e.UIN == uin {
+		if e.Kind == kind && e.UIN == uin && e.Account == account {
 			continue
 		}
 		out = append(out, e)
@@ -160,11 +161,11 @@ func (m *Manager) RemoveEventFilterEntry(kind string, uin uint64) error {
 }
 
 // RenameEventFilterEntry sets a manual display name that refreshes never overwrite.
-func (m *Manager) RenameEventFilterEntry(kind string, uin uint64, name string) error {
+func (m *Manager) RenameEventFilterEntry(kind string, uin uint64, name string, account uint64) error {
 	cur := m.EventFilter()
 	found := false
 	for i := range cur.Entries {
-		if cur.Entries[i].Kind == kind && cur.Entries[i].UIN == uin {
+		if cur.Entries[i].Kind == kind && cur.Entries[i].UIN == uin && cur.Entries[i].Account == account {
 			cur.Entries[i].Name = strings.TrimSpace(name)
 			cur.Entries[i].NameSource = model.EventFilterNameManual
 			found = true

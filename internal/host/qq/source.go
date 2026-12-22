@@ -181,48 +181,38 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 		dumpAndLogPID(tr, s.cfg.Log, err.Error(), 0)
 		return nil, err
 	}
-	pipeName, _ := HookPipeName(pid)
-	if conn, derr := s.dialHookPipe(pid); derr == nil {
+	pipeName, tokenErr := HookPipeName(pid)
+	hasHook := tokenErr == nil && pipeName != ""
+	conn, dialErr := s.dialHookPipe(pid)
+	if dialErr == nil {
 		s.mu.Lock()
 		s.pid = pid
 		s.busy = true
 		s.mu.Unlock()
 		if s.cfg.Log != nil {
-			s.cfg.Log.Infof("attached to existing hook pipe pid=%d", pid)
+			s.cfg.Log.Infof("attached to existing hook pipe")
 		}
 		return commitConn(conn), nil
 	} else if s.cfg.Log != nil {
-		s.cfg.Log.Warnf("pipe %s not ready: %v", PipePrefix+pipeName, derr)
+		s.cfg.Log.Debugf("pipe %s not ready: %v", obs.RedactPipe(PipePrefix+pipeName), dialErr)
 	}
 
-	// The pipe serves one client. A predecessor that has not finished closing --
-	// a restart, a crash, a killed process -- keeps the only instance busy, so the
-	// dial is retried instead of declaring the session offline.
-	if conn := s.waitHookPipe(ctx, pid, 20*time.Second); conn != nil {
-		s.mu.Lock()
-		s.pid = pid
-		s.busy = true
-		s.mu.Unlock()
-		if s.cfg.Log != nil {
-			s.cfg.Log.Infof("hook pipe connected after wait pid=%d", pid)
+	// A pipe name file means this PID was already injected. If that pipe is
+	// busy, another capture owns it; never inject a second copy into QQ.
+	if hasHook && !strings.EqualFold(s.cfg.InjectMode, "spawn") && earlyInjectedPID != pid {
+		if conn := s.waitHookPipe(ctx, pid, 2*time.Second); conn != nil {
+			s.mu.Lock()
+			s.pid = pid
+			s.busy = true
+			s.mu.Unlock()
+			if s.cfg.Log != nil {
+				s.cfg.Log.Infof("hook pipe connected after wait")
+			}
+			return commitConn(conn), nil
 		}
-		return commitConn(conn), nil
+		return nil, fmt.Errorf("%s: hook pipe for pid %d already exists but is unavailable (owned by another capture or busy): %v; refusing duplicate injection", ReasonConflict, pid, dialErr)
 	}
 
-	// Confirm the target actually lacks our module before injecting:
-	// double injection corrupts the IAT state and kills QQ. The probe dial is
-	// returned as the connection itself: the pipe serves one client, so
-	// "probe then redial" races against nothing and still loses.
-	if conn, live := s.probeLive(pid); live {
-		s.mu.Lock()
-		s.pid = pid
-		s.busy = true
-		s.mu.Unlock()
-		if s.cfg.Log != nil {
-			s.cfg.Log.Infof("attached via probe pid=%d", pid)
-		}
-		return commitConn(conn), nil
-	}
 	// In spawn mode this process already mapped the module before the client ran
 	// a single instruction. A second injection would corrupt it, and a late one
 	// cannot capture the session anyway, so the only correct move is to wait for
@@ -237,7 +227,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 				s.busy = true
 				s.mu.Unlock()
 				if s.cfg.Log != nil {
-					s.cfg.Log.Infof("attached to injected hook pid=%d", pid)
+					s.cfg.Log.Infof("attached to injected hook")
 				}
 				return commitConn(conn), nil
 			}
@@ -252,29 +242,8 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 		}
 	}
 
-	// The hook can become live between probeLive and this guard. Reuse it rather
-	// than reporting a conflict: loading a second copy is unsafe, but attaching to
-	// the pipe that just appeared is the correct recovery path.
-	if s.hookAlreadyLive(pid) {
-		tr.Addf("pid=%d acquired hook pipe while selecting; reconnecting", pid)
-		if conn, derr := s.dialHookPipe(pid); derr == nil {
-			s.mu.Lock()
-			s.pid = pid
-			s.busy = true
-			s.mu.Unlock()
-			return commitConn(conn), nil
-		}
-		if conn := s.waitHookPipe(ctx, pid, 2*time.Second); conn != nil {
-			s.mu.Lock()
-			s.pid = pid
-			s.busy = true
-			s.mu.Unlock()
-			return commitConn(conn), nil
-		}
-		return nil, fmt.Errorf("%s: hook pipe for pid %d appeared but could not be reconnected", ReasonConflict, pid)
-	}
 	if s.cfg.Log != nil {
-		s.cfg.Log.Infof("injecting hook into pid=%d", pid)
+		s.cfg.Log.Infof("injecting hook")
 	}
 	// The module path and its stamp are part of the evidence: a stale or missing
 	// DLL explains a map failure that otherwise looks like a client problem.
@@ -303,7 +272,7 @@ func (s *Source) Accept(ctx context.Context) (session.Conn, error) {
 			s.busy = true
 			s.mu.Unlock()
 			if s.cfg.Log != nil {
-				s.cfg.Log.Infof("hook pipe connected pid=%d", pid)
+				s.cfg.Log.Infof("hook pipe connected")
 			}
 			tr.Addf("pipe %s answered after %s", pipeName, time.Since(pipeStart).Round(time.Millisecond))
 			return commitConn(conn), nil
@@ -490,6 +459,9 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 	t := NewTracer()
 	t.Addf("injectMode=%q pid=%d processName=%s qqPath=%q dll=%q", s.cfg.InjectMode, s.cfg.PID, s.cfg.ProcessName, s.cfg.QQPath, s.cfg.DLLPath)
 	if s.cfg.PID != 0 {
+		if err := VerifyProcessProfile(s.cfg.PID, s.cfg.ProfileDir); err != nil {
+			return 0, t, fmt.Errorf("%s: %w", ReasonConflict, err)
+		}
 		t.Addf("pinned pid=%d", s.cfg.PID)
 		return s.cfg.PID, t, nil
 	}
@@ -510,13 +482,6 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 	if procErr != nil {
 		procs = nil
 	}
-	for i := range procs {
-		if p, err := imagePath(procs[i].PID); err == nil {
-			procs[i].Exe = p
-		}
-		t.Addf("candidate pid=%d parent=%d image=%q hookPipe=%v", procs[i].PID, procs[i].ParentPID, procs[i].Exe, s.hookAlreadyLive(procs[i].PID))
-	}
-
 	// Multi-account: a configured profileDir pins the account to the main
 	// process launched with that --user-data-dir. Other QQ instances must never
 	// be selected, injected or reused for this account.
@@ -524,6 +489,19 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 	if s.cfg.ProfileDir != "" {
 		profilePID = MainPIDForProfile(s.cfg.ProcessName, s.cfg.ProfileDir)
 		t.Addf("profile=%q main pid=%d", s.cfg.ProfileDir, profilePID)
+	}
+	for i := range procs {
+		if p, err := imagePath(procs[i].PID); err == nil {
+			procs[i].Exe = p
+		}
+		// Never probe another profile's hook pipe: a probe can consume its
+		// single-client slot or disturb the instance that owns that account.
+		probe := s.cfg.ProfileDir == "" || (profilePID != 0 && procs[i].PID == profilePID)
+		hookLive := false
+		if probe {
+			hookLive = s.hookAlreadyLive(procs[i].PID)
+		}
+		t.Addf("candidate pid=%d parent=%d image=%q hookPipe=%v", procs[i].PID, procs[i].ParentPID, procs[i].Exe, hookLive)
 	}
 
 	// Reuse wins for every mode. Never map a second copy into a process with a
@@ -571,7 +549,7 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 			}
 			if selected != 0 {
 				if s.cfg.Log != nil {
-					s.cfg.Log.Infof("inject mode=%s selected running pid=%d (attach)", mode, selected)
+					s.cfg.Log.Debugf("inject attach")
 				}
 				t.Addf("selected running pid=%d for attach; hook pipe confirmed absent", selected)
 				return selected, t, nil
@@ -603,7 +581,7 @@ func (s *Source) selectProcessTraced() (uint32, *Tracer, error) {
 			qqPath = inst.Exe
 		}
 		if s.cfg.Log != nil {
-			s.cfg.Log.Infof("inject mode=%s spawning %s with early injection", mode, qqPath)
+			s.cfg.Log.Debugf("inject spawn")
 		}
 		pid, err := SpawnAndInject(qqPath, s.cfg.DLLPath, s.cfg.ProfileDir)
 		if err != nil {

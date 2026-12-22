@@ -210,10 +210,11 @@ func persistAccountAt(path, instanceID string, uin int64, nickname string) error
 			obj["identity"] = identity
 		}
 		identity["uin"] = uin
-		obj["uin"] = uin
-		if nickname != "" {
+		// Preserve the operator's manual display name; an empty value clears it.
+		if strings.TrimSpace(nickname) != "" {
 			identity["nickname"] = nickname
 		}
+		obj["uin"] = uin
 		return writeConfigMapAt(file, obj)
 	}
 	for _, item := range instances {
@@ -230,12 +231,12 @@ func persistAccountAt(path, instanceID string, uin int64, nickname string) error
 			obj["identity"] = identity
 		}
 		identity["uin"] = uin
-		// Keep the flat field in step as well: the runtime reads the account from
-		// whichever of the two spellings the config happens to carry.
-		obj["uin"] = uin
-		if nickname != "" {
+		// identity.nickname holds the operator's manual display name, so it is
+		// written through rather than deleted.
+		if strings.TrimSpace(nickname) != "" {
 			identity["nickname"] = nickname
 		}
+		obj["uin"] = uin
 	}
 	raw["instances"] = instances
 	return writeConfigMapAt(path, raw)
@@ -317,6 +318,9 @@ func persistInstanceFile(path string, cfg Config, remove bool) error {
 		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		// Remove the now-empty per-account directory; leaving it behind makes
+		// the next boot think every directory must contain instance.json.
+		_ = os.Remove(filepath.Dir(file))
 		return nil
 	}
 	obj, err := readConfigMapAt(file)
@@ -337,13 +341,28 @@ func applyInstanceConfig(obj map[string]any, cfg Config) {
 		identity = map[string]any{}
 		obj["identity"] = identity
 	}
-	identity["uin"], identity["nickname"] = cfg.UIN, cfg.Nickname
+	identity["uin"] = cfg.UIN
+	// identity.nickname is the operator's manual display name: persist it and
+	// never let a config write drop it. Empty means "use the fetched name".
+	if strings.TrimSpace(cfg.Nickname) != "" {
+		identity["nickname"] = cfg.Nickname
+	} else {
+		delete(identity, "nickname")
+	}
 	source, _ := obj["source"].(map[string]any)
 	if source == nil {
 		source = map[string]any{}
 		obj["source"] = source
 	}
 	source["autoInject"] = cfg.Source.AutoInject
+	if cfg.Source.AutoLogin != nil {
+		source["autoLogin"] = *cfg.Source.AutoLogin
+	} else {
+		delete(source, "autoLogin")
+	}
+	if cfg.Source.LoginMode != "" {
+		source["loginMode"] = cfg.Source.LoginMode
+	}
 	if cfg.Source.ProfileDir != "" {
 		source["profileDir"] = cfg.Source.ProfileDir
 	}
@@ -405,7 +424,7 @@ func writePermissionFields(slot map[string]any, groupID string, rate *model.Rate
 func instanceConfigMap(cfg Config) map[string]any {
 	out := map[string]any{
 		"id": cfg.ID, "enabled": cfg.Enabled,
-		"identity": map[string]any{"uin": cfg.UIN, "nickname": cfg.Nickname},
+		"identity": map[string]any{"uin": cfg.UIN},
 		"source": map[string]any{
 			"kind": cfg.Source.Kind, "addr": cfg.Source.Addr, "maxFrameBytes": cfg.Source.MaxFrameBytes,
 			"processName": cfg.Source.ProcessName, "dllPath": cfg.Source.DLLPath, "pipeName": cfg.Source.PipeName,

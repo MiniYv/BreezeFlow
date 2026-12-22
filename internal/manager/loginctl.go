@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"obrt/internal/host/qq"
+	"obrt/internal/obs"
 )
 
 // controlLogin drives QQ's native login service after the hook is up.
@@ -41,12 +42,23 @@ func (l *qqLink) controlLogin(ctx context.Context, svc *qq.Service, mode string,
 			l.log.Warnf("login control: "+format, args...)
 		}
 	}
+	debugf := func(format string, args ...any) {
+		if l.log != nil {
+			l.log.Debugf("login control: "+format, args...)
+		}
+	}
+	// waitf keeps the login-wait lines out of INFO spam: Throttled paces by key.
+	waitf := func(key, format string, args ...any) {
+		if l.log != nil {
+			l.log.Throttled(key, obs.Info, format, args...)
+		}
+	}
 	if mode != "default" {
-		logf("started mode=%s uin=%d pid=%d", mode, targetUIN, pid)
+		logf("started mode=%s", mode)
 		deadline := time.Now().Add(90 * time.Second)
+		waitStart := time.Now()
 		var accounts []qq.LoginAccount
 		var emptySince time.Time
-		lastLog := time.Time{}
 		for {
 			if ctx.Err() != nil {
 				return
@@ -75,12 +87,12 @@ func (l *qqLink) controlLogin(ctx context.Context, svc *qq.Service, mode string,
 				}
 				return
 			}
-			if time.Since(lastLog) > 3*time.Second {
-				lastLog = time.Now()
+			// Hold the first wait line for 15s, then let Throttled pace the rest.
+			if loginWaitDue(waitStart, time.Now()) {
 				if err != nil {
-					logf("waiting for login service: %v", err)
+					waitf("login-wait", "waiting for login service")
 				} else {
-					logf("waiting for remembered account list")
+					waitf("login-wait-empty", "waiting for remembered account list")
 				}
 			}
 			select {
@@ -91,14 +103,14 @@ func (l *qqLink) controlLogin(ctx context.Context, svc *qq.Service, mode string,
 		}
 		target := strconv.FormatInt(targetUIN, 10)
 		var acct *qq.LoginAccount
-		names := make([]string, 0, len(accounts))
 		for i := range accounts {
-			names = append(names, accounts[i].UIN)
 			if targetUIN > 0 && accounts[i].UIN == target {
 				acct = &accounts[i]
 			}
 		}
-		logf("login service ready, accounts=%s", strings.Join(names, ","))
+		if l.log != nil {
+			l.log.Infof("login service ready (%d remembered)", len(accounts))
+		}
 		switch mode {
 		case "quick":
 			if targetUIN <= 0 {
@@ -108,7 +120,7 @@ func (l *qqLink) controlLogin(ctx context.Context, svc *qq.Service, mode string,
 			} else if acct == nil {
 				warnf("target uin %s is not in the remembered login list; quickLogin skipped", target)
 			} else if acct.IsUserLogin {
-				logf("target uin %s is already logged in", target)
+				debugf("target uin %s is already logged in", target)
 			} else {
 				if err := svc.AbortLogin(ctx); err != nil {
 					warnf("abort current login attempt: %v", err)
@@ -117,7 +129,7 @@ func (l *qqLink) controlLogin(ctx context.Context, svc *qq.Service, mode string,
 				if err != nil {
 					warnf("quickLogin(%s) failed: %v", target, err)
 				} else {
-					logf("quickLogin(%s) result=%v", target, res)
+					debugf("quickLogin(%s) result=%v", target, res)
 				}
 			}
 		case "manual":
@@ -146,14 +158,20 @@ func (l *qqLink) controlLogin(ctx context.Context, svc *qq.Service, mode string,
 					}
 					continue
 				}
-				logf("setAutoLoginSwitch(%v) applied", on)
+				debugf("setAutoLoginSwitch(%v) applied", on)
 				if err := svc.SetAutoLogin(ctx, on); err != nil {
 					warnf("setAutoLogin(%v) failed: %v", on, err)
 				} else {
-					logf("setAutoLogin(%v) applied", on)
+					debugf("setAutoLogin(%v) applied", on)
 				}
 				return
 			}
 		}(*auto)
 	}
+}
+
+// loginWaitDue gates the first "waiting for login service" line until 15s in,
+// so a fast login never prints it. Kept pure for the unit test.
+func loginWaitDue(start, now time.Time) bool {
+	return now.Sub(start) >= 15*time.Second
 }

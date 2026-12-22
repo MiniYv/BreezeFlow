@@ -23,7 +23,10 @@ const (
 
 // EventFilterEntry is one listed friend (private) or group (group).
 type EventFilterEntry struct {
-	Kind       string `json:"kind"`
+	Kind string `json:"kind"`
+	// Account scopes the entry to one QQ account (its self UIN). Zero applies
+	// the entry to every account.
+	Account    uint64 `json:"account,omitempty"`
 	UIN        uint64 `json:"uin"`
 	Name       string `json:"name,omitempty"`
 	Avatar     string `json:"avatar,omitempty"`
@@ -63,7 +66,7 @@ func (f *EventFilter) Normalize() {
 	seen := make(map[string]bool, len(f.Entries))
 	out := f.Entries[:0]
 	for _, e := range f.Entries {
-		key := EventFilterKey(e.Kind, e.UIN)
+		key := eventFilterEntryKey(e)
 		if e.UIN == 0 || seen[key] {
 			continue
 		}
@@ -82,6 +85,12 @@ func (f *EventFilter) Normalize() {
 // EventFilterKey builds the map key of one entry.
 func EventFilterKey(kind string, uin uint64) string {
 	return fmt.Sprintf("%s:%d", kind, uin)
+}
+
+// eventFilterEntryKey includes the account so the same subject can be listed
+// separately for different QQ accounts.
+func eventFilterEntryKey(e EventFilterEntry) string {
+	return fmt.Sprintf("%d:%s:%d", e.Account, e.Kind, e.UIN)
 }
 
 // Validate checks the mode, kinds and UIN shapes.
@@ -103,7 +112,10 @@ func (f EventFilter) Validate() error {
 		if e.UIN > 1<<62 {
 			return fmt.Errorf("eventfilter: uin %d is out of range", e.UIN)
 		}
-		key := EventFilterKey(e.Kind, e.UIN)
+		if e.Account > 1<<62 {
+			return fmt.Errorf("eventfilter: account %d is out of range", e.Account)
+		}
+		key := eventFilterEntryKey(e)
 		if seen[key] {
 			return fmt.Errorf("eventfilter: duplicate entry %s", key)
 		}
@@ -115,20 +127,39 @@ func (f EventFilter) Validate() error {
 	return nil
 }
 
-// EventFilterEntry returns the stored entry for kind/uin.
-func (f EventFilter) EventFilterEntry(kind string, uin uint64) (EventFilterEntry, bool) {
+// EventFilterEntry returns the stored entry for kind/uin that applies to the
+// given account (account-specific entry wins over a global one).
+func (f EventFilter) EventFilterEntry(kind string, uin uint64, account uint64) (EventFilterEntry, bool) {
+	var global EventFilterEntry
+	hasGlobal := false
 	for _, e := range f.Entries {
-		if e.Kind == kind && e.UIN == uin {
+		if e.Kind != kind || e.UIN != uin {
+			continue
+		}
+		if account != 0 && e.Account == account {
 			return e, true
 		}
+		if e.Account == 0 {
+			global, hasGlobal = e, true
+		}
 	}
-	return EventFilterEntry{}, false
+	return global, hasGlobal
 }
 
-// Has reports whether kind/uin is listed.
-func (f EventFilter) Has(kind string, uin uint64) bool {
-	_, ok := f.EventFilterEntry(kind, uin)
+// Has reports whether kind/uin is listed for the given account.
+func (f EventFilter) Has(kind string, uin uint64, account uint64) bool {
+	_, ok := f.EventFilterEntry(kind, uin, account)
 	return ok
+}
+
+// HasAccount reports whether any scoped (non-global) entry exists for account.
+func (f EventFilter) HasAccount(account uint64) bool {
+	for _, e := range f.Entries {
+		if e.Account == account {
+			return true
+		}
+	}
+	return false
 }
 
 // Subject maps a message event onto the filter subject. group uses the group
@@ -174,9 +205,11 @@ func (f EventFilter) Drop(ev Event) bool {
 	if !ok {
 		return false
 	}
+	// Entries scoped to one QQ account only match events of that account;
+	// entries without an account apply to every account.
 	hit := false
 	if uin != 0 {
-		hit = f.Has(kind, uin)
+		hit = f.Has(kind, uin, uint64(ev.SelfUIN))
 	}
 	if f.Mode == EventFilterModeWhitelist {
 		return !hit
@@ -221,4 +254,3 @@ func ParseEventFilterUINs(raw string) (uins []uint64, invalid []string) {
 	}
 	return uins, invalid
 }
-

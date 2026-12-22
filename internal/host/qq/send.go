@@ -189,13 +189,15 @@ func NewService(rpc *RPC) *Service {
 // SetLogger attaches the shared logger used for quality diagnostics.
 func (s *Service) SetLogger(l *obs.Logger) {
 	s.log = l
-	if s.goq != nil {
-		s.goq.SetLogger(l)
-		if l != nil {
-			l.Infof("goq ipc: enabled (pipe %s)", PipePrefix+goqPipeBase)
+	// The goq hub is shared by every QQ account. Its logger must stay global;
+	// wiring an instance logger here made hub logs appear under whichever
+	// instance happened to initialize last. The manager sets the hub logger once.
+	if l != nil {
+		if s.goq != nil {
+			l.Debugf("goq ipc enabled (%s)", obs.RedactPipe(PipePrefix+goqPipeBase))
+		} else {
+			l.Infof("goq ipc: disabled (useGoqIPC=%v supported=%v)", useGoqIPC, goqSupported)
 		}
-	} else if l != nil {
-		l.Infof("goq ipc: disabled (useGoqIPC=%v supported=%v)", useGoqIPC, goqSupported)
 	}
 }
 

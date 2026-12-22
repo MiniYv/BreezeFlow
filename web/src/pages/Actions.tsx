@@ -7,9 +7,9 @@ import { Badge } from "@/components/ui/Badge";
 import { useToast } from "@/components/ui/Toast";
 import { api, ApiError } from "@/api/client";
 import { useLocale } from "@/i18n";
-import { usePolling } from "@/hooks/usePolling";
 import { resolveInstanceId, useInstanceScope } from "@/hooks/useInstanceScope";
-import type { ActionEnvelope, StateView } from "@/api/types";
+import { instanceDisplayName, useInstanceDirectory } from "@/hooks/useInstanceDirectory";
+import type { ActionEnvelope } from "@/api/types";
 import type { ActionDoc, ActionParam } from "@/api/actionDoc";
 
 const TEMPLATES: Record<string, Record<string, unknown>> = {
@@ -65,9 +65,7 @@ export default function Actions() {
   const [error, setError] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState<number | null>(null);
 
-  const loadState = useCallback(() => api.state(), []);
-  const state = usePolling<StateView>(loadState, 2000);
-  const instances = state.data?.instances ?? [];
+  const { instances } = useInstanceDirectory();
   const scopedId = resolveInstanceId(instanceId, instances);
 
   useEffect(() => {
@@ -149,7 +147,7 @@ export default function Actions() {
                   : "bg-black/[0.03] text-flow-ink/75 hover:bg-black/[0.06]"
               }`}
             >
-              {inst.nickname || String(inst.uin || inst.id)}
+              {instanceDisplayName(inst)}
             </button>
           ))}
         </div>

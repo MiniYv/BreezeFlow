@@ -313,7 +313,10 @@ func TestUpsertAccountUnknownThenKnown(t *testing.T) {
 		t.Fatalf("instance = %+v", inst)
 	}
 
-	// A second discovery of the same uin refreshes nickname/profileDir only.
+	// A second discovery must not move an existing account to another profile:
+	// one QQ profile can advertise several accounts, and trusting the newest
+	// partition used to hand account 100001 to another account's profile.
+	// Nickname stays live runtime state and stale config nicknames are cleared.
 	acc2, created2, err := UpsertAccount(paths, 100001, "alpha-renamed", "C:\\prof\\new")
 	if err != nil {
 		t.Fatalf("re-upsert: %v", err)
@@ -321,7 +324,7 @@ func TestUpsertAccountUnknownThenKnown(t *testing.T) {
 	if created2 {
 		t.Fatal("known uin was duplicated")
 	}
-	if acc2.Nickname != "alpha-renamed" || acc2.ProfileDir != "C:\\prof\\new" || acc2.InstanceID != "qq-100001" {
+	if acc2.Nickname != "" || acc2.ProfileDir != "C:\\prof\\a" || acc2.InstanceID != "qq-100001" {
 		t.Fatalf("refreshed account = %+v", acc2)
 	}
 	reg, err := LoadRegistry(paths.Registry)
@@ -335,7 +338,7 @@ func TestUpsertAccountUnknownThenKnown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inst.Source.ProfileDir != "C:\\prof\\new" || inst.Identity.Nickname != "alpha-renamed" {
+	if inst.Source.ProfileDir != "C:\\prof\\a" || inst.Identity.Nickname != "" {
 		t.Fatalf("instance not refreshed: %+v", inst)
 	}
 }

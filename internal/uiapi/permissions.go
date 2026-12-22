@@ -255,8 +255,16 @@ func (g mcpPermissionGuard) Authorize(_ context.Context, action string) error {
 	return nil
 }
 
-
 // ---- event filter management ----
+
+// eventFilterAccount reads the optional account scope from the query string.
+func eventFilterAccount(r *http.Request) uint64 {
+	v, err := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("account")), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
 
 func (s *Server) handleEventFilter(w http.ResponseWriter, _ *http.Request) {
 	policy := s.host.EventFilter()
@@ -305,9 +313,10 @@ func (s *Server) handleSetEventFilter(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAddEventFilterEntries(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Kind string   `json:"kind"`
-		UINs []uint64 `json:"uins"`
-		Raw  string   `json:"raw"`
+		Kind    string   `json:"kind"`
+		UINs    []uint64 `json:"uins"`
+		Raw     string   `json:"raw"`
+		Account uint64   `json:"account"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, errMsgInvalidJSON, err.Error())
@@ -322,7 +331,7 @@ func (s *Server) handleAddEventFilterEntries(w http.ResponseWriter, r *http.Requ
 	if len(uins) == 0 && strings.TrimSpace(body.Raw) != "" {
 		uins, invalid = model.ParseEventFilterUINs(body.Raw)
 	}
-	added, skipped, err := s.host.AddEventFilterEntries(body.Kind, uins)
+	added, skipped, err := s.host.AddEventFilterEntries(body.Kind, uins, body.Account)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error(), "")
 		return
@@ -347,7 +356,7 @@ func (s *Server) handleRenameEventFilterEntry(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, errMsgInvalidJSON, err.Error())
 		return
 	}
-	if err := s.host.RenameEventFilterEntry(kind, uin, body.Name); err != nil {
+	if err := s.host.RenameEventFilterEntry(kind, uin, body.Name, eventFilterAccount(r)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error(), "")
 		return
 	}
@@ -361,7 +370,7 @@ func (s *Server) handleDeleteEventFilterEntry(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid uin", "")
 		return
 	}
-	if err := s.host.RemoveEventFilterEntry(kind, uin); err != nil {
+	if err := s.host.RemoveEventFilterEntry(kind, uin, eventFilterAccount(r)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error(), "")
 		return
 	}

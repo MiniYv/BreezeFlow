@@ -395,18 +395,89 @@ func (s *Service) SelfNick(ctx context.Context, uin int64) (string, error) {
 	if uin <= 0 {
 		return "", fmt.Errorf("self nick: bad uin %d", uin)
 	}
-	uid, err := s.ResolveUID(strconv.FormatInt(uin, 10))
-	if err != nil {
-		return "", err
+	// Event-driven only: no forced group member refresh here. Pulling the member
+	// list every few seconds risks a QQ ban; the self-sent message echo updates
+	// the live name instantly and these cached sources cover the gaps.
+	var self struct {
+		Nickname string `json:"nickname"`
+		Uin      string `json:"uin"`
 	}
-	if uid == "" {
+	selfErr := s.Call("getSelfUin").Do(ctx, &self)
+	if selfErr == nil && self.Nickname != "" && self.Nickname != "breeze-linux" {
+		s.logSelfNick(uin, "self-atom", self.Nickname)
+		return self.Nickname, nil
+	}
+	uid, err := s.ResolveUID(strconv.FormatInt(uin, 10))
+	if err != nil || uid == "" {
+		if selfErr == nil {
+			return "", fmt.Errorf("self nick: getSelfUin returned empty nickname (uin=%s)", self.Uin)
+		}
+		if err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("self nick: no uid for %d", uin)
 	}
 	names := s.profileNames(ctx, []string{uid})
-	if e, ok := names[uid]; ok && e.Nick != "" {
+	if e, ok := names[uid]; ok && e.Nick != "" && e.Nick != "breeze-linux" {
+		s.logSelfNick(uin, "profile", e.Nick)
 		return e.Nick, nil
 	}
-	return "", fmt.Errorf("self nick: profile has no nick for %s", uid)
+	if groups, gerr := s.Groups(ctx, false); gerr == nil {
+		for i, group := range groups {
+			if i >= 2 {
+				break
+			}
+			if m, merr := s.MemberOf(ctx, group.Code, uin, false); merr == nil {
+				if nick := strings.TrimSpace(m.Nick); nick != "" && nick != "breeze-linux" {
+					s.logSelfNick(uin, "group-cache", nick)
+					return nick, nil
+				}
+			}
+		}
+	}
+	if selfErr != nil {
+		return "", fmt.Errorf("self nick: profile has no nick for %s (fallback: %w)", uid, selfErr)
+	}
+	return "", fmt.Errorf("self nick: no nickname for %s", uid)
+}
+
+// SelfNickForce reads the live member list once. It is expensive and rate
+// limited by QQ, so callers use it at most once per process start; steady-state
+// updates come from the self-sent message echo.
+func (s *Service) SelfNickForce(ctx context.Context, uin int64) (string, error) {
+	if uin <= 0 {
+		return "", fmt.Errorf("self nick: bad uin %d", uin)
+	}
+	if groups, gerr := s.Groups(ctx, false); gerr == nil {
+		for i, group := range groups {
+			if i >= 2 {
+				break
+			}
+			fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			m, merr := s.MemberOf(fctx, group.Code, uin, true)
+			cancel()
+			if merr == nil {
+				if nick := strings.TrimSpace(m.Nick); nick != "" && nick != "breeze-linux" {
+					s.logSelfNick(uin, "group-fresh-once", nick)
+					return nick, nil
+				}
+			}
+		}
+	}
+	return s.SelfNick(ctx, uin)
+}
+
+// logSelfNick records which source produced the current self nickname so a
+// stale value can be traced without guessing.
+func (s *Service) logSelfNick(uin int64, source, nick string) {
+	if s.log == nil {
+		return
+	}
+	if source == "group-member" {
+		s.log.Debugf("self nick uin=%d nick=%q source=%s (cached)", uin, nick, source)
+		return
+	}
+	s.log.Debugf("self nick uin=%d nick=%q source=%s", uin, nick, source)
 }
 
 // hostProfileCache memoizes coreInfo lookups so repeated friend-list reads do

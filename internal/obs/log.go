@@ -17,10 +17,12 @@ type Logger struct {
 	core   *core
 	scope  string
 	fields map[string]string
+	// owner is the account this logger belongs to; empty means system logs.
+	owner string
 	// file overrides the shared core file for this logger; nil means core.file.
 	file *fileSink
-	// prefix is prepended to every console line from this logger (e.g. "[id]").
-	// Global loggers leave it empty.
+	// prefix is the console prefix derived from owner (e.g. "[qq-1]"); empty for
+	// system loggers. Only the pre-formatted Raw feed path still uses it.
 	prefix string
 }
 
@@ -33,6 +35,7 @@ type core struct {
 	subNext int64
 	cnt     counter
 	file    *fileSink
+	thr     *throttler
 }
 
 // NewWithFile builds a logger that also appends every rendered line to path,
@@ -50,16 +53,15 @@ func NewWithFile(level Level, ringSize int, out io.Writer, path string) *Logger 
 	return l
 }
 
-// WithFileSink returns a logger that writes to its own daily file instead of the
-// shared one, and prefixes every console line with prefix. It shares the ring,
-// console writer and subscribers of the original logger, so the WebUI still sees
-// one aggregate stream while the file stays per-instance.
-func (l *Logger) WithFileSink(path, prefix string) *Logger {
+// WithFileSink returns a logger writing its own daily file, stamping entries
+// with owner; empty owner means a system logger with no console prefix.
+func (l *Logger) WithFileSink(path, owner string) *Logger {
 	if l == nil {
 		return nil
 	}
 	cp := *l
-	cp.prefix = prefix
+	cp.owner = owner
+	cp.prefix = ownerPrefix(owner)
 	if path != "" {
 		if fs, err := openFileSink(path); err == nil {
 			cp.file = fs
@@ -68,6 +70,26 @@ func (l *Logger) WithFileSink(path, prefix string) *Logger {
 		}
 	}
 	return &cp
+}
+
+// WithOwner returns a copy of the logger that stamps entries with owner. It also
+// regenerates the console prefix so callers do not have to keep the two in sync.
+func (l *Logger) WithOwner(owner string) *Logger {
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	cp.owner = owner
+	cp.prefix = ownerPrefix(owner)
+	return &cp
+}
+
+// ownerPrefix derives the console prefix from an owner name; empty means none.
+func ownerPrefix(owner string) string {
+	if owner == "" {
+		return ""
+	}
+	return "[" + owner + "]"
 }
 
 // CloseFile stops the file sink (the per-logger one if set, else the shared
@@ -95,7 +117,7 @@ func New(level Level, ringSize int, out io.Writer) *Logger {
 		out = os.Stdout
 	}
 	return &Logger{core: &core{level: int32(level), ring: newRing(ringSize), out: out,
-		subs: make(map[int64]chan Entry)}}
+		subs: make(map[int64]chan Entry), thr: newThrottler()}}
 }
 
 func (l *Logger) Scope(name string) *Logger {
@@ -156,8 +178,10 @@ func (l *Logger) Raw(line string) {
 	if int32(Info) < atomic.LoadInt32(&l.core.level) {
 		return
 	}
-	e := Entry{Time: time.Now().UnixMilli(), Level: Info, Scope: "feed", Fields: l.fields, Msg: line,
-		Line: StripANSI(line)}
+	e := Entry{Time: time.Now().UnixMilli(), Level: Info, Owner: l.owner, Fields: l.fields, Msg: line}
+	// The file sink writes Line, so render it with the same template as the
+	// console instead of dumping the bare feed body.
+	e.Line = StripANSI(line)
 	// The ring add takes the write lock internally, so the write lock must not be
 	// held here: add to the ring first, unlock, then write.
 	l.core.mu.Lock()
@@ -167,6 +191,8 @@ func (l *Logger) Raw(line string) {
 	if PlainConsole() {
 		consoleEntry.Msg = StripConsoleMarks(StripANSI(consoleEntry.Msg))
 	}
+	// Feed lines keep their own header (level/time/glyph); writePlain only adds
+	// the logger prefix, exactly like the original feed path.
 	l.writePlain(consoleEntry)
 	l.writeFile(saved)
 	l.core.fanout(saved, Info)
@@ -180,7 +206,34 @@ func (l *Logger) logf(level Level, format string, args ...any) {
 	if len(args) > 0 {
 		msg = fmt.Sprintf(format, args...)
 	}
-	e := Entry{Time: time.Now().UnixMilli(), Level: level, Scope: l.scope, Msg: msg}
+	e := Entry{Time: time.Now().UnixMilli(), Level: level, Owner: l.owner, Scope: l.scope, Msg: msg}
+	if len(l.fields) > 0 {
+		e.Fields = make(map[string]string, len(l.fields))
+		for k, v := range l.fields {
+			e.Fields[k] = v
+		}
+	}
+	l.emit(e, l.Level())
+}
+
+// Throttled logs at most one line per (owner, key) storm window: the first
+// repeat waits 15s, later repeats 60s. Suppressed occurrences surface as " (xN)".
+func (l *Logger) Throttled(key string, level Level, format string, args ...any) {
+	if l == nil || level < l.Level() || l.core == nil || l.core.thr == nil {
+		return
+	}
+	ok, dropped := l.core.thr.allow(l.owner, key)
+	if !ok {
+		return
+	}
+	msg := format
+	if len(args) > 0 {
+		msg = fmt.Sprintf(format, args...)
+	}
+	if dropped > 0 {
+		msg += fmt.Sprintf(" (x%d)", dropped)
+	}
+	e := Entry{Time: time.Now().UnixMilli(), Level: level, Owner: l.owner, Scope: l.scope, Msg: msg}
 	if len(l.fields) > 0 {
 		e.Fields = make(map[string]string, len(l.fields))
 		for k, v := range l.fields {
@@ -195,7 +248,7 @@ func (l *Logger) emit(e Entry, threshold Level) {
 	c.cnt.inc(e.Level)
 	// The plain line is what the WebUI shows; console colouring is separate.
 	if e.Line == "" {
-		e.Line = systemText(e)
+		e.Line = panelText(e)
 	}
 	saved := c.ring.add(e)
 	l.writeConsole(saved)
@@ -228,7 +281,7 @@ func (l *Logger) writeFile(e Entry) {
 	}
 	line := e.Line
 	if line == "" {
-		line = systemText(e)
+		line = panelText(e)
 	}
 	line = StripANSI(line)
 	day := time.UnixMilli(e.Time).Format("2006-01-02")
@@ -247,17 +300,10 @@ func (l *Logger) writePlain(e Entry) {
 	_, _ = io.WriteString(out, "\n")
 }
 
-// writeConsole routes system lines through the shared feed renderer, prepending
-// the per-instance prefix so the single stdout still names whose line it is.
+// writeConsole renders a leveled entry through the one shared template. The
+// owner is embedded in that template, so no extra prefix is prepended.
 func (l *Logger) writeConsole(e Entry) {
-	line := formatSystem(e)
-	if l.prefix != "" {
-		line = l.prefix + " " + line
-	}
-	if PlainConsole() {
-		line = StripConsoleMarks(StripANSI(line))
-	}
-	_, _ = io.WriteString(l.consoleOut(), line)
+	_, _ = io.WriteString(l.consoleOut(), formatSystem(e))
 	_, _ = io.WriteString(l.consoleOut(), "\n")
 }
 

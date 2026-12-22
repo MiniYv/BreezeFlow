@@ -91,6 +91,8 @@ export default {
     next: "Next page",
   },
   eventFilter: {
+    account: "Account scope",
+    accountAll: "All accounts",
     title: "Message event filter",
     enable: "Enable filtering",
     on: "Enabled",

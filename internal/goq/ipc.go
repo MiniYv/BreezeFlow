@@ -165,15 +165,47 @@ func serve(rw io.ReadWriteCloser, actions map[string]Action, events ...<-chan []
 	if len(events) > 0 {
 		evCh = events[0]
 	}
+	var eventDone chan struct{}
+	var eventWG sync.WaitGroup
 	if evCh != nil {
+		eventDone = make(chan struct{})
+		eventWG.Add(1)
 		go func() {
-			for ev := range evCh {
-				if err := c.WriteFrame(ev); err != nil {
+			defer eventWG.Done()
+			for {
+				select {
+				case <-eventDone:
 					return
+				default:
+				}
+				select {
+				case <-eventDone:
+					return
+				case ev, ok := <-evCh:
+					if !ok {
+						return
+					}
+					// After a reconnect the old writer must not consume events for
+					// the dead connection: check the done signal once more before
+					// writing, and let serve wait for this goroutine before return.
+					select {
+					case <-eventDone:
+						return
+					default:
+					}
+					if err := c.WriteFrame(ev); err != nil {
+						return
+					}
 				}
 			}
 		}()
 	}
+	defer func() {
+		if eventDone != nil {
+			close(eventDone)
+			eventWG.Wait()
+		}
+	}()
 	diagLog("serve hello sent, entering read loop")
 	for {
 		raw, err := c.ReadFrame()

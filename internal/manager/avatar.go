@@ -32,7 +32,16 @@ func (l *qqLink) SetQQAvatar(ctx context.Context, source string) error {
 	if svc == nil {
 		return model.ErrOffline
 	}
-	return svc.SetQQAvatar(ctx, path)
+	if err := svc.SetQQAvatar(ctx, path); err != nil {
+		return err
+	}
+	// Business-side avatar mutation must invalidate the panel's cached copy so
+	// both surfaces reflect the new picture without waiting for the TTL.
+	if l.cfgUIN > 0 {
+		cachePath := filepath.Join(filepath.Dir(l.cache.root), "avatar", fmt.Sprintf("%d.png", l.cfgUIN))
+		_ = os.Remove(cachePath)
+	}
+	return nil
 }
 
 const avatarMaxBytes = 16 << 20

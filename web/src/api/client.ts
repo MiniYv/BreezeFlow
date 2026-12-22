@@ -7,6 +7,8 @@ import type {
   InstanceView,
   LogEntry,
   LoginReply,
+  NetworkSettings,
+  NtpStatus,
   PermissionAction,
   PermissionBindings,
   PermissionGroup,
@@ -15,6 +17,10 @@ import type {
   ServerView,
   StateView,
   SystemStat,
+  TotpOk,
+  TotpRecovery,
+  TotpSetup,
+  TotpStatus,
 } from "./types";
 
 export type PermissionSnapshot = {
@@ -25,11 +31,13 @@ export type PermissionSnapshot = {
 export class ApiError extends Error {
   readonly status: number;
   readonly detail?: string;
+  readonly totpRequired: boolean;
 
-  constructor(status: number, message: string, detail?: string) {
+  constructor(status: number, message: string, detail?: string, totpRequired = false) {
     super(message);
     this.status = status;
     this.detail = detail;
+    this.totpRequired = totpRequired;
   }
 }
 
@@ -77,8 +85,13 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
 
   if (!res.ok) {
-    const payload = parsed as { error?: string; detail?: string } | undefined;
-    throw new ApiError(res.status, payload?.error ?? res.statusText, payload?.detail);
+    const payload = parsed as { error?: string; detail?: string; totpRequired?: boolean } | undefined;
+    throw new ApiError(
+      res.status,
+      payload?.error ?? res.statusText,
+      payload?.detail,
+      payload?.totpRequired === true,
+    );
   }
   return parsed as T;
 }
@@ -86,8 +99,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   health: () => request<{ ok: boolean; version: string; uptimeSec: number }>("GET", "/api/health"),
 
-  login: (token: string) =>
-    request<LoginReply>("POST", "/api/login", { token }).then((reply) => {
+  login: (token: string, totp?: string) =>
+    request<LoginReply>("POST", "/api/login", totp ? { token, totp } : { token }).then((reply) => {
       if (reply.ok) setCsrfToken(getSessionCookie());
       return reply;
     }),
@@ -100,6 +113,8 @@ export const api = {
     request<InstanceView>("PATCH", `/api/instances/${encodeURIComponent(id)}`, patch),
   restartInstance: (id: string) =>
     request<void>("POST", `/api/instances/${encodeURIComponent(id)}/restart`),
+  deleteInstance: (id: string) =>
+    request<void>("DELETE", `/api/instances/${encodeURIComponent(id)}`),
 
   logs: (id: string, level: string, limit: number, after?: number) =>
     request<{ logs: LogEntry[] }>(
@@ -138,8 +153,8 @@ export const api = {
     ),
 
   scan: () => request<QQScan>("GET", "/api/qq/scan"),
-  inject: (pid: number, launch: boolean) =>
-    request<InjectResult>("POST", "/api/qq/inject", { pid, launch }),
+  inject: (pid: number, launch: boolean, instance?: string) =>
+    request<InjectResult>("POST", "/api/qq/inject", { pid, launch, instance }),
   detach: () => request<void>("POST", "/api/qq/detach"),
 
   token: () => request<{ permanent: boolean; preview: string }>("GET", "/api/settings/token"),
@@ -151,6 +166,19 @@ export const api = {
   mcpToken: () => request<{ configured: boolean; preview: string }>("GET", "/api/settings/mcp-token"),
   setMCPToken: (token: string) =>
     request<{ configured: boolean; preview: string }>("POST", "/api/settings/mcp-token", { token }),
+
+  totpStatus: () => request<TotpStatus>("GET", "/api/security/totp"),
+  totpSetup: () => request<TotpSetup>("POST", "/api/security/totp/setup"),
+  totpEnable: (code: string) => request<TotpOk>("POST", "/api/security/totp/enable", { code }),
+  totpDisable: (code: string) => request<TotpOk>("POST", "/api/security/totp/disable", { code }),
+  totpRecovery: (code: string) =>
+    request<TotpRecovery>("POST", "/api/security/totp/recovery", { code }),
+
+  networkSettings: () => request<NetworkSettings>("GET", "/api/settings/network"),
+  setNetwork: (host: string, port: number) =>
+    request<NetworkSettings>("POST", "/api/settings/network", { host, port }),
+  ntpStatus: () => request<NtpStatus>("GET", "/api/settings/ntp"),
+  setNtp: (server: string) => request<NtpStatus>("POST", "/api/settings/ntp", { server }),
 
   permissionActions: () =>
     request<{ actions: PermissionAction[] }>("GET", "/api/permissions/actions"),
@@ -180,16 +208,20 @@ export const api = {
   eventFilter: () => request<EventFilterState>("GET", "/api/event-filter"),
   setEventFilter: (patch: { enabled?: boolean; mode?: string }) =>
     request<EventFilterState>("PUT", "/api/event-filter", patch),
-  addEventFilterEntries: (kind: EventFilterKind, raw: string) =>
+  addEventFilterEntries: (kind: EventFilterKind, raw: string, account = 0) =>
     request<{ added: number[]; skipped: number[]; invalid: string[]; filter: EventFilterState }>(
       "POST",
       "/api/event-filter/entries",
-      { kind, raw },
+      { kind, raw, account },
     ),
-  renameEventFilterEntry: (kind: EventFilterKind, uin: number, name: string) =>
-    request<EventFilterState>("PATCH", `/api/event-filter/entries/${kind}/${uin}`, { name }),
-  deleteEventFilterEntry: (kind: EventFilterKind, uin: number) =>
-    request<EventFilterState>("DELETE", `/api/event-filter/entries/${kind}/${uin}`),
+  renameEventFilterEntry: (kind: EventFilterKind, uin: number, name: string, account = 0) =>
+    request<EventFilterState>(
+      "PATCH",
+      `/api/event-filter/entries/${kind}/${uin}?account=${account}`,
+      { name },
+    ),
+  deleteEventFilterEntry: (kind: EventFilterKind, uin: number, account = 0) =>
+    request<EventFilterState>("DELETE", `/api/event-filter/entries/${kind}/${uin}?account=${account}`),
   refreshEventFilter: (kind?: EventFilterKind, uin?: number) =>
     request<{ refreshed: number; failed: number; filter: EventFilterState }>(
       "POST",
@@ -198,8 +230,12 @@ export const api = {
     ),
   registryAccounts: () =>
     request<{ accounts: RegistryAccount[] }>("GET", "/api/registry/accounts"),
-  addRegistryAccount: (uin: number, nickname: string) =>
-    request<{ account: RegistryAccount }>("POST", "/api/registry/accounts", { uin, nickname }),
+  addRegistryAccount: (uin: number, nickname: string, profileDir?: string) =>
+    request<{ account: RegistryAccount }>("POST", "/api/registry/accounts", {
+      uin,
+      nickname,
+      profileDir: profileDir ?? "",
+    }),
   setRegistryAutoInject: (uin: number, autoInject: boolean) =>
     request<{ account: RegistryAccount }>(
       "PATCH",

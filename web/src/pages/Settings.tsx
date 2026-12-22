@@ -14,6 +14,17 @@ import type { StateView } from "@/api/types";
 
 const LEVELS = ["debug", "info", "warn", "error"];
 
+
+function clearLocalIdentity(): void {
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("bf.community.") || key === "bf.tickets.index") localStorage.removeItem(key);
+    }
+  } catch {
+    // storage is best-effort only
+  }
+}
+
 export default function Settings() {
   const { t, messages, locale, setLocale } = useLocale();
   const toast = useToast();
@@ -117,6 +128,7 @@ export default function Settings() {
     try {
       await api.logout();
     } finally {
+      clearLocalIdentity();
       navigate("/login", { replace: true });
     }
   };

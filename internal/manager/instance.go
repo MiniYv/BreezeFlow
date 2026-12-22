@@ -158,13 +158,17 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 	if cfg.Source.Kind == "" {
 		cfg.Source.Kind = defaultSourceKind()
 	}
-	instLog := log.Scope("instance").With("id", cfg.ID)
-	if cfg.DataDir != "" {
-		// Each account keeps its own detailed log; stdout stays the single
-		// aggregate console with a [<id>] prefix per instance line.
+	// Owner carries the identity, so no id/instance fields are injected. A
+	// disabled instance mounts no file sink and only records its state once;
+	// enabling mounts the per-instance log at data/instances/<id>/instance.log.
+	// Owner is the identity; an extra "instance" scope would only repeat it.
+	instLog := log.WithOwner(cfg.ID)
+	if !cfg.Enabled {
+		instLog.Infof("instance disabled")
+	} else if cfg.DataDir != "" {
 		instLog = instLog.WithFileSink(
 			filepath.Join(cfg.DataDir, "instances", cfg.ID, "instance.log"),
-			"["+cfg.ID+"]")
+			cfg.ID)
 	}
 	inst := &instance{cfg: cfg, log: instLog}
 	lnk := newLink(inst.log)
@@ -286,7 +290,8 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				Report: extra.Report, ReportURL: extra.ReportURL,
 				MaxPayload: extra.MaxPayload, MaxBody: extra.MaxBody,
 				PermissionGroupID: extra.PermissionGroupID, RateLimit: extra.RateLimit, Concurrency: extra.Concurrency,
-				InstanceID: extra.InstanceID,
+				// A server always belongs to the instance whose config stores it.
+				InstanceID: inst.cfg.ID,
 			},
 			status: "stopped",
 		})
@@ -342,7 +347,15 @@ func (i *instance) Start(parent context.Context) error {
 	}
 
 	if i.cfg.UIN > 0 {
-		i.eng.SetLogin(i.cfg.UIN, i.cfg.Nickname)
+		// Bootstrap from the runtime store's last live nickname (never from the
+		// config file); the identity probe refreshes it as soon as QQ answers.
+		nick := ""
+		if i.st != nil {
+			if stored, err := i.st.Identity(); err == nil && stored.UIN == i.cfg.UIN {
+				nick = stored.Nickname
+			}
+		}
+		i.eng.SetLogin(i.cfg.UIN, nick)
 	}
 	i.eng.Start()
 
@@ -431,10 +444,15 @@ func (i *instance) startQQCapture(ctx context.Context) error {
 	}
 	lnk.SetSource(i.ep)
 	lnk.SetQRPage(i.cfg.QRPage)
-	lnk.SetSelfUIN(i.cfg.UIN)
-	lnk.SetSelfIdentity(i.cfg.UIN, i.cfg.Nickname)
+	selfUIN, selfNick := i.eng.Identity()
+	if selfUIN <= 0 {
+		selfUIN = i.cfg.UIN
+	}
+	lnk.SetSelfUIN(selfUIN)
+	lnk.SetSelfIdentity(selfUIN, selfNick)
 	lnk.SetLoginPolicy(i.cfg.Source.LoginMode, i.cfg.Source.AutoLogin)
 	lnk.SetProfileDir(i.cfg.Source.ProfileDir)
+	lnk.SetConnectedSink(func(on bool) { i.eng.SetOnline(on) })
 	lnk.SetIdentitySink(func(id qqsrc.Identity) {
 		if id.UIN <= 0 {
 			return
@@ -476,7 +494,6 @@ func (i *instance) startQQCapture(ctx context.Context) error {
 			lnk.SetAttachedPID(0)
 			i.eng.SetOnline(false)
 		}()
-		i.eng.SetOnline(true)
 		emit := func(ev model.Event) {
 			if line := lnk.FeedLine(ev); line != "" {
 				i.log.Raw(line)
@@ -730,11 +747,22 @@ func (i *instance) view() ui.InstanceView {
 	if uin == 0 {
 		uin = i.cfg.UIN
 	}
+	injected := st.Online
+	if i.cfg.Source.Kind == "qq" {
+		injected = i.qqlnk != nil && i.qqlnk.HookedPID() != 0
+	}
+	// A manual nickname is authoritative; fetched values fill the gap only.
+	nickname := login.Nickname
+	if manual := strings.TrimSpace(i.cfg.Nickname); manual != "" {
+		nickname = manual
+	}
 	return ui.InstanceView{
-		ID: i.cfg.ID, Enabled: running, UIN: uin, Nickname: login.Nickname,
-		AvatarVersion: i.avatarVersion(uin),
-		AutoInject:    i.cfg.Source.AutoInject, ProfileDir: i.cfg.Source.ProfileDir,
-		Online: st.Online, Good: st.Good, UptimeSec: st.Time,
+		ID: i.cfg.ID, Enabled: running, UIN: uin, Nickname: nickname,
+		AvatarVersion: i.avatarVersion(uin), Injected: injected,
+		AutoInject: i.cfg.Source.AutoInject, ProfileDir: i.cfg.Source.ProfileDir,
+		QQVersion: qqInstallVersion(),
+		AutoLogin: i.cfg.Source.AutoLogin != nil && *i.cfg.Source.AutoLogin,
+		Online:    st.Online, Good: st.Good, UptimeSec: st.Time,
 		Source:   i.cfg.Source.Kind + ":" + i.cfg.Source.Addr,
 		HTTPPort: i.portOf(i.http), WSPort: i.portOfWS(),
 		MessageFormat: i.cfg.MessageFormat,

@@ -25,10 +25,6 @@ func (l *qqLink) learnSelfNick(uin int64, nick string) {
 		return
 	}
 	l.mu.Lock()
-	if l.cfgNick == nick && l.cfgUIN == uin {
-		l.mu.Unlock()
-		return
-	}
 	l.cfgNick = nick
 	l.mu.Unlock()
 	l.onIdentity(qqsrc.Identity{UIN: uin, Nickname: nick})

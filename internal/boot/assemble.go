@@ -125,9 +125,25 @@ func Assemble(opts Options) (*App, error) {
 
 	mgr := manager.New(log, dataDir, version)
 	mgr.SetConfigPath(cfgPath)
-	// The manager discovers accounts but must not own the config files; hand it
-	// the registrar so a found account lands in config/instances/.
+	// Discovery registers what it finds and loads it live, so the panel shows a
+	// new account immediately. Deleting an unwanted one is a panel action.
 	mgr.SetAccountRegistrar(func(uin int64, nickname, profileDir string) error {
+		acc, created, err := config.UpsertAccount(paths, uin, nickname, profileDir)
+		if err != nil {
+			return err
+		}
+		if created {
+			if inst, lerr := config.LoadInstanceFile(paths.InstanceFile(acc.InstanceID)); lerr == nil {
+				mcfg := managerConfigFor(*inst, profileDir, version, cfgPath, opts.QRPage, cfg.WebUI.MCPEnabled)
+				if aerr := mgr.AddInstanceFromConfig(context.Background(), mcfg); aerr != nil {
+					log.Warnf("load discovered instance %s: %v", acc.InstanceID, aerr)
+				}
+			}
+		}
+		return nil
+	})
+	// Explicit add (panel / CLI) may create a brand new instance file.
+	mgr.SetExplicitAccountRegistrar(func(uin int64, nickname, profileDir string) error {
 		acc, created, err := config.UpsertAccount(paths, uin, nickname, profileDir)
 		if err != nil {
 			return err
@@ -144,6 +160,18 @@ func Assemble(opts Options) (*App, error) {
 		}
 		return nil
 	})
+	setAccountRemover := func(uin int64) error {
+		reg, err := config.LoadRegistry(paths.Registry)
+		if err != nil {
+			return err
+		}
+		if reg.Remove(uin) {
+			return config.SaveRegistry(paths.Registry, reg)
+		}
+		return nil
+	}
+	mgr.SetAccountRemover(setAccountRemover)
+
 	// config/obrt.json owns the MCP group binding; sync it into the runtime store.
 	if err := mgr.SetMCPPermissionGroup(cfg.WebUI.MCPPermissionGroupID); err != nil {
 		log.Warnf("mcp permission group %q rejected: %v", cfg.WebUI.MCPPermissionGroupID, err)
@@ -198,12 +226,10 @@ func Assemble(opts Options) (*App, error) {
 	}
 	cfg.WebUI.Token = token
 	cfg.WebUI.TokenCustom = custom
-	// Temporary credentials rotate every boot and are printed once. Permanent
-	// credentials stay encrypted in configuration and are never echoed.
-	if custom {
-		app.Log.Infof("webui token: permanent token active (configured in obrt.json)")
-	} else {
-		app.Log.Infof("webui temporary token: %s", token)
+	// Temporary credentials rotate every boot; log only that they were minted.
+	// Permanent credentials stay encrypted in configuration and are never echoed.
+	if !custom {
+		app.Log.Infof("temporary token generated")
 	}
 
 	// The UI is optional: without it this is a pure OneBot endpoint, which is the
@@ -222,6 +248,14 @@ func Assemble(opts Options) (*App, error) {
 			ConfigPath: cfgPath,
 			MCPEnabled: cfg.WebUI.MCPEnabled,
 			MCPToken:   mcpToken,
+			Portal: uiapi.PortalConfig{
+				Enabled:          cfg.Portal.Enabled,
+				Endpoint:         cfg.Portal.Endpoint,
+				APIKey:           cfg.Portal.APIKey,
+				TimeoutSec:       cfg.Portal.TimeoutSec,
+				TicketsEnabled:   cfg.Portal.TicketsEnabled,
+				CommunityEnabled: cfg.Portal.CommunityEnabled,
+			},
 			SetMCPToken: func(next string) error {
 				if len(next) > 0 && tokenPolicy(next) != nil {
 					return tokenPolicy(next)

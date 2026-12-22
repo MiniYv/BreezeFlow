@@ -11,6 +11,8 @@ import Logs from "./pages/Logs";
 import Actions from "./pages/Actions";
 import Settings from "./pages/Settings";
 import NotFound from "./pages/NotFound";
+import Community from "./pages/Community";
+import CommunityProfile from "./pages/CommunityProfile";
 
 function Guarded({ children }: { children: React.ReactNode }) {
   return <RequireAuth>{children}</RequireAuth>;
@@ -29,6 +31,10 @@ export default function App() {
         <Route path="/logs" element={<Guarded><Logs /></Guarded>} />
         <Route path="/actions" element={<Guarded><Actions /></Guarded>} />
         <Route path="/settings" element={<Guarded><Settings /></Guarded>} />
+        <Route path="/community" element={<Guarded><Community /></Guarded>} />
+        <Route path="/community/tickets" element={<Guarded><Community initialTab="tickets" /></Guarded>} />
+        <Route path="/community/user/:bfid" element={<Guarded><CommunityProfile /></Guarded>} />
+        <Route path="/community/post/:postId" element={<Guarded><Community /></Guarded>} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </ToastProvider>

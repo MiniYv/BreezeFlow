@@ -91,6 +91,8 @@ export default {
     next: "下一页",
   },
   eventFilter: {
+    account: "账号范围",
+    accountAll: "全部账号",
     title: "消息事件过滤",
     enable: "启用事件过滤",
     on: "已开启",

@@ -6,6 +6,7 @@ type Entry struct {
 	ID     int64             `json:"id"`
 	Time   int64             `json:"time"` // Unix 毫秒
 	Level  Level             `json:"level"`
+	Owner  string            `json:"owner,omitempty"`
 	Scope  string            `json:"scope,omitempty"`
 	Msg    string            `json:"msg"`
 	Line   string            `json:"line,omitempty"`

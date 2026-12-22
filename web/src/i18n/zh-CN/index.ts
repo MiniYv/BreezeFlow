@@ -7,6 +7,8 @@ import actions from "./actions";
 import settings from "./settings";
 import notFound from "./notFound";
 import permissions from "./permissions";
+import community from "./community";
+import tickets from "./tickets";
 
 export default {
   common,
@@ -18,4 +20,6 @@ export default {
   settings,
   notFound,
   permissions,
+  community,
+  tickets,
 };

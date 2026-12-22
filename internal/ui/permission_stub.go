@@ -283,7 +283,8 @@ func (s *Stub) EventFilter() model.EventFilter {
 	return out
 }
 
-func (s *Stub) SaveEventFilter(policy model.EventFilter) error {	policy.Normalize()
+func (s *Stub) SaveEventFilter(policy model.EventFilter) error {
+	policy.Normalize()
 	if err := policy.Validate(); err != nil {
 		return err
 	}
@@ -294,7 +295,7 @@ func (s *Stub) SaveEventFilter(policy model.EventFilter) error {	policy.Normaliz
 	return nil
 }
 
-func (s *Stub) AddEventFilterEntries(kind string, uins []uint64) (added, skipped []uint64, err error) {
+func (s *Stub) AddEventFilterEntries(kind string, uins []uint64, account uint64) (added, skipped []uint64, err error) {
 	cur := s.EventFilter()
 	seen := map[uint64]bool{}
 	for _, e := range cur.Entries {
@@ -317,7 +318,7 @@ func (s *Stub) AddEventFilterEntries(kind string, uins []uint64) (added, skipped
 	return added, skipped, s.SaveEventFilter(cur)
 }
 
-func (s *Stub) RemoveEventFilterEntry(kind string, uin uint64) error {
+func (s *Stub) RemoveEventFilterEntry(kind string, uin uint64, account uint64) error {
 	cur := s.EventFilter()
 	out := cur.Entries[:0]
 	for _, e := range cur.Entries {
@@ -330,7 +331,7 @@ func (s *Stub) RemoveEventFilterEntry(kind string, uin uint64) error {
 	return s.SaveEventFilter(cur)
 }
 
-func (s *Stub) RenameEventFilterEntry(kind string, uin uint64, name string) error {
+func (s *Stub) RenameEventFilterEntry(kind string, uin uint64, name string, account uint64) error {
 	cur := s.EventFilter()
 	found := false
 	for i := range cur.Entries {

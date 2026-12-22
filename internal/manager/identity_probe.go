@@ -13,10 +13,10 @@ import (
 	"time"
 )
 
-// identityPollFast is the unlogged-in retry pace; identityPollSlow is the idle
-// pace once a real name is known (kept only to notice an account swap).
+// Nicknames are short live text (no display TTL): poll regularly and always
+// read fresh, with a faster retry before the first reliable name is known.
 const (
-	identityPollFast = 20 * time.Second
+	identityPollFast = 30 * time.Second
 	identityPollSlow = 5 * time.Minute
 )
 
@@ -46,11 +46,17 @@ func (l *qqLink) probeSelfIdentity(ctx context.Context) {
 		l.mu.Unlock()
 
 		need := svc != nil && uin > 0 && (nick == "" || nick == "breeze-linux")
-		if need {
-			// One call per beat: the profile store is read through the same path
-			// friends use, which never touches the native getters that abort.
-			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			got, err := svc.SelfNick(pctx, uin)
+		if svc != nil && uin > 0 {
+			pctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			var got string
+			var err error
+			// One live read per process start seeds the real name; after that the
+			// self-sent message echo keeps it fresh without hammering QQ.
+			if l.nickForceOnce.CompareAndSwap(false, true) {
+				got, err = svc.SelfNickForce(pctx, uin)
+			} else {
+				got, err = svc.SelfNick(pctx, uin)
+			}
 			cancel()
 			if err == nil && got != "" {
 				l.learnSelfNick(uin, got)

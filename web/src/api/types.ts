@@ -17,10 +17,13 @@ export type InstanceView = {
   nickname: string;
   online: boolean;
   good: boolean;
+  injected?: boolean;
+  qqProcessRunning?: boolean;
   uptimeSec: number;
   source: string;
   profileDir?: string;
   autoInject?: boolean;
+  autoLogin?: boolean;
   httpPort: number;
   wsPort: number;
   adapters: AdapterView[];
@@ -65,6 +68,8 @@ export type QQProcess = {
   uin: number;
   nickname: string;
   avatarUrl: string;
+  profileDir?: string;
+  instanceId?: string;
 };
 
 export type QQScan = {
@@ -162,7 +167,7 @@ export type InjectResult = {
   instance: string;
 };
 
-export type LoginRequest = { token: string };
+export type LoginRequest = { token: string; totp?: string };
 export type LoginReply = { ok: boolean; error?: string };
 
 export type SystemStat = {
@@ -183,6 +188,8 @@ export type EventFilterKind = "private" | "group";
 export type EventFilterMode = "blacklist" | "whitelist";
 
 export type EventFilterEntry = {
+  /** 0 or absent applies to every account; otherwise the owning self UIN. */
+  account?: number;
   kind: EventFilterKind;
   uin: number;
   name?: string;
@@ -203,4 +210,32 @@ export type RegistryAccount = {
   profileDir?: string;
   autoInject: boolean;
   nickname?: string;
+};
+
+export type TotpStatus = {
+  enabled: boolean;
+  recoveryLeft: number;
+};
+
+export type TotpSetup = {
+  secret: string;
+  otpauthUrl: string;
+  recoveryCodes: string[];
+};
+
+export type TotpOk = { ok: boolean };
+
+export type TotpRecovery = { recoveryCodes: string[] };
+
+export type NetworkSettings = {
+  host: string;
+  port: number;
+};
+
+export type NtpStatus = {
+  server: string;
+  offsetMs: number;
+  checkedAt: number;
+  ok: boolean;
+  error?: string;
 };

@@ -11,6 +11,8 @@ import { api, ApiError } from "@/api/client";
 import { useLocale } from "@/i18n";
 import { usePolling } from "@/hooks/usePolling";
 import { resolveInstanceId, useInstanceScope } from "@/hooks/useInstanceScope";
+import { instanceDisplayName, useInstanceDirectory } from "@/hooks/useInstanceDirectory";
+import { NotificationBell } from "@/components/community/NotificationBell";
 import type { InjectResult, InstanceView, QQScan, StateView } from "@/api/types";
 
 function duration(sec: number, t: (k: string) => string): string {
@@ -75,6 +77,17 @@ function formatBytes(n: number): string {
   return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+
+function clearLocalIdentity(): void {
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("bf.community.") || key === "bf.tickets.index") localStorage.removeItem(key);
+    }
+  } catch {
+    // storage is best-effort only
+  }
+}
+
 export default function Dashboard() {
   const { t } = useLocale();
   const toast = useToast();
@@ -82,9 +95,6 @@ export default function Dashboard() {
   const { instanceId, setInstanceId } = useInstanceScope();
   const [injecting, setInjecting] = useState(false);
   const [lastInject, setLastInject] = useState<InjectResult | null>(null);
-  // Bumped by the avatar refresh button: a new value changes the image URL so the
-  // browser cannot serve its cache and the server re-reads the CDN.
-  const [avatarTick, setAvatarTick] = useState(0);
   // Remember the last account so a reload paints the real avatar instead of the
   // placeholder while the first state poll is still in flight.
   const [cachedUin] = useState(() => Number(window.localStorage.getItem("bf.lastUin") || 0));
@@ -93,12 +103,14 @@ export default function Dashboard() {
     try {
       await api.logout();
     } finally {
+      clearLocalIdentity();
       navigate("/login", { replace: true });
     }
   };
 
   const loadState = useCallback(() => api.state(), []);
   const loadScan = useCallback(() => api.scan(), []);
+  const directory = useInstanceDirectory();
 
   const state = usePolling<StateView>(loadState, 2000);
   const scan = usePolling<QQScan>(loadScan, 4000);
@@ -107,27 +119,37 @@ export default function Dashboard() {
   const loadSystem = useCallback(() => api.system(), []);
   const sys = usePolling(loadSystem, 5000);
 
-  const instances = state.data?.instances ?? [];
+  const instances = directory.instances;
   const scopedId = resolveInstanceId(instanceId, instances);
   const primary: InstanceView | null = instances.find((item) => item.id === scopedId) ?? null;
   useEffect(() => {
     if (primary?.uin) window.localStorage.setItem("bf.lastUin", String(primary.uin));
   }, [primary?.uin]);
   const injected = primary?.online ?? false;
-  const processes = scan.data?.processes ?? [];
-  const running = processes.filter((item) => item.main).length > 0;
+  const avatarUin = primary?.uin ?? (instances.length > 0 ? cachedUin : 0);
+  const allProcesses = scan.data?.processes ?? [];
+  const processes = primary
+    ? allProcesses.filter(
+        (item) =>
+          (!!item.instanceId && item.instanceId === primary.id) ||
+          (!!item.profileDir && !!primary.profileDir && item.profileDir === primary.profileDir) ||
+          (!!item.uin && !!primary.uin && item.uin === primary.uin),
+      )
+    : [];
+  const running = processes.length > 0;
 
   const inject = async () => {
     setInjecting(true);
     try {
-      const fresh = await api.scan();
-      const target = fresh.processes.find((item) => item.main) ?? fresh.processes[0];
-      if (!target) {
+      if (!scopedId) {
         throw new Error(t("dashboard.inject.noProcess"));
       }
-      const result = await api.inject(target.pid, false);
+      // The selected account tab names the instance explicitly. PID 0 means:
+      // attach to that account's profile process or launch it when none exists.
+      const result = await api.inject(0, false, scopedId);
       setLastInject(result);
       toast.show(t("dashboard.inject.detected"));
+      void directory.refresh();
       state.reload();
       scan.reload();
     } catch (err) {
@@ -142,6 +164,7 @@ export default function Dashboard() {
     try {
       await api.detach();
       toast.show(t("common.status.disabled"));
+      void directory.refresh();
       state.reload();
     } catch (err) {
       toast.show(String(err), "bad");
@@ -154,10 +177,13 @@ export default function Dashboard() {
         title={t("dashboard.title")}
         subtitle={t("dashboard.subtitle")}
         action={
-          <Button variant="ghost" onClick={() => void logout()}>
-            <LogOut className="h-4 w-4" />
-            {t("dashboard.logout")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <NotificationBell />
+            <Button variant="ghost" onClick={() => void logout()}>
+              <LogOut className="h-4 w-4" />
+              {t("dashboard.logout")}
+            </Button>
+          </div>
         }
       />
 
@@ -178,7 +204,7 @@ export default function Dashboard() {
                     : "bg-black/[0.03] text-flow-ink/75 hover:bg-black/[0.06]"
                 }`}
               >
-                {inst.nickname || String(inst.uin || inst.id)}
+                {instanceDisplayName(inst)}
               </button>
             ))}
           </div>
@@ -195,13 +221,13 @@ export default function Dashboard() {
                 </Badge>
                 {lastInject ? (
                   <span className="text-xs text-flow-mute">
-                    pid {lastInject.pid} · {lastInject.uin} {lastInject.nickname}
+                    pid {lastInject.pid} · {lastInject.uin} {instanceDisplayName(instances.find((item) => item.uin === lastInject.uin) ?? primary)}
                   </span>
                 ) : null}
               </div>
 
               <div className="mb-5 flex flex-wrap items-center gap-3">
-                <Button size="lg" onClick={() => void inject()} disabled={injecting}>
+                <Button size="lg" onClick={() => void inject()} disabled={injecting || !scopedId}>
                   <PlugZap className="h-4 w-4" />
                   {injecting ? t("dashboard.inject.buttonRunning") : t("dashboard.inject.button")}
                 </Button>
@@ -220,23 +246,14 @@ export default function Dashboard() {
 
             <div className="flex shrink-0 flex-col items-center gap-2 pl-2">
                   <div className="relative">
-                    <Avatar uin={primary?.uin ?? cachedUin} size={88} version={primary?.avatarVersion ?? 0} force={avatarTick} />
-                    <button
-                      type="button"
-                      onClick={() => setAvatarTick(Date.now())}
-                      title={t("dashboard.refreshAvatar")}
-                      aria-label={t("dashboard.refreshAvatar")}
-                      className="absolute -right-1 -bottom-1 grid h-7 w-7 place-items-center rounded-full bg-white text-flow-mute shadow ring-1 ring-black/5 transition hover:text-flow-ink"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    </button>
+                    <Avatar uin={avatarUin} size={88} version={primary?.avatarVersion ?? 0} />
                   </div>
               <div className="text-center">
                 <p className="text-sm font-medium text-flow-ink">
-                  {primary?.nickname || t("common.status.notInjected")}
+                  {primary ? instanceDisplayName(primary) : t("dashboard.inject.emptyAccount")}
                 </p>
                 <p className="font-mono text-xs text-flow-mute">
-                  {primary?.uin ? String(primary.uin) : "QQ"}
+                  {primary?.uin ? String(primary.uin) : ""}
                 </p>
               </div>
             </div>
@@ -249,10 +266,9 @@ export default function Dashboard() {
               <ul className="flex flex-col gap-1.5">
                 {processes.map((proc) => (
                   <li key={proc.pid} className="flex items-center gap-2">
-                    <Dot tone={proc.injected ? "ok" : "warn"} />
+                    <Dot tone="mute" />
                     <span className="font-mono text-xs">pid {proc.pid}</span>
                     {proc.main ? <Badge tone="info">{t("dashboard.inject.pid")}</Badge> : null}
-                    {proc.injected ? <Badge tone="ok">{t("common.status.injected")}</Badge> : null}
                   </li>
                 ))}
               </ul>
@@ -291,7 +307,7 @@ export default function Dashboard() {
               <div>
                 <p className="text-xs text-flow-mute">{t("instances.columns.account")}</p>
                 <p className="font-medium">{primary.uin || "-"}</p>
-                <p className="text-xs text-flow-mute">{primary.nickname}</p>
+                <p className="text-xs text-flow-mute">{instanceDisplayName(primary)}</p>
               </div>
               <div>
                 <p className="text-xs text-flow-mute">{t("dashboard.instance.ports")}</p>
