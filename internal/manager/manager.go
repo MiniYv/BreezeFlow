@@ -270,8 +270,8 @@ func (m *Manager) CreateInstance(spec ui.InstanceSpec) error {
 	if cfg.Source.Kind == "" {
 		cfg.Source.Kind = "tcp"
 	}
-	cfg.HTTP = HTTPConfig{Enabled: true, Host: "127.0.0.1", Port: spec.HTTPPort, Path: "/", MaxBody: model.DefaultHTTPMaxBodyBytes, PermissionGroupID: spec.HTTPPermissionGroupID}
-	cfg.WS = WSConfig{Enabled: true, Host: "127.0.0.1", Port: spec.WSPort, Path: "/", Role: "Universal", PermissionGroupID: spec.WSPermissionGroupID}
+	cfg.HTTP = HTTPConfig{Enabled: true, Host: "127.0.0.1", Port: spec.HTTPPort, Path: "/", MaxBody: model.DefaultHTTPMaxBodyBytes, PermissionGroupID: spec.HTTPPermissionGroupID, Protocol: "11"}
+	cfg.WS = WSConfig{Enabled: true, Host: "127.0.0.1", Port: spec.WSPort, Path: "/", Role: "Universal", PermissionGroupID: spec.WSPermissionGroupID, Protocol: "11"}
 	cfg.StorePath = filepath.Join(m.dataDir, spec.ID+".db")
 	if err := m.add(context.Background(), cfg); err != nil {
 		return err

@@ -33,6 +33,9 @@ type WSConfig struct {
 	InstanceID        string
 	ServerID          string
 	PermissionGroupID string
+	// Protocol is "11" or "12". V12 has no Api/Event/Universal split: one
+	// connection carries both directions.
+	Protocol string
 }
 
 type WSServer struct {
@@ -70,6 +73,12 @@ func NewWS(cfg WSConfig, be Backend, log *obs.Logger) *WSServer {
 	}
 	if cfg.PermissionGroupID == "" {
 		cfg.PermissionGroupID = permission.DefaultGroupID
+	}
+	cfg.Protocol = normalizeProtocol(cfg.Protocol)
+	if cfg.Protocol == ProtocolV12 {
+		// V12 defines a single full-duplex connection, so the role suffixes do
+		// not apply and the endpoint behaves as Universal.
+		cfg.Role = "Universal"
 	}
 	if log != nil {
 		log = log.Scope("onebot.ws")
@@ -169,6 +178,12 @@ func (w *WSServer) handle(rw http.ResponseWriter, r *http.Request) {
 	w.mu.RLock()
 	cfg := w.cfg
 	w.mu.RUnlock()
+	if cfg.Protocol == ProtocolV12 && !exactPath(r.URL.Path, cfg.Path) {
+		// V12 says a non-root path may answer 404; the role suffixes are a V11
+		// convenience and must not silently become valid V12 endpoints.
+		http.Error(rw, "Not Found", http.StatusNotFound)
+		return
+	}
 	role, ok := resolveRole(r.URL.Path, cfg)
 	if !ok {
 		http.Error(rw, "Bad path for WebSocket", http.StatusBadRequest)
@@ -239,7 +254,7 @@ func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
 		return conn.WriteMessage(websocket.TextMessage, raw)
 	}
 
-	if frame := w.be.LifecycleFrame("connect"); frame != nil {
+	if frame := w.be.LifecycleFrame(w.cfg.Protocol, "connect"); frame != nil {
 		if err := write(frame); err != nil {
 			return
 		}
@@ -259,6 +274,10 @@ func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
 	actions := make(chan wsAction, 32)
 	go func() {
 		for act := range actions {
+			if w.cfg.Protocol == ProtocolV12 {
+				_ = write(w.be.ExecuteV12JSON(act.ctx, act.raw))
+				continue
+			}
 			w.reply(write, w.be.ExecuteJSON(act.ctx, act.raw))
 		}
 	}()
@@ -268,7 +287,7 @@ func (w *WSServer) serveConn(conn *websocket.Conn, role string) {
 	}()
 
 	if role != "Api" {
-		ch, cancel := w.be.SubscribeFormat(256, w.cfg.MessageFormat)
+		ch, cancel := w.be.SubscribeStyle(256, w.cfg.Protocol, w.cfg.MessageFormat)
 		defer cancel()
 		go func() {
 			defer stop()

@@ -47,6 +47,9 @@ type WSClientConfig struct {
 	PermissionGroupID string
 	// SetPermissionGroup swaps the bound permission group at runtime.
 	SetPermissionGroup func(groupID string)
+	// Protocol is "11" or "12"; it decides the handshake headers and the shape
+	// of every event and action on the wire.
+	Protocol string
 }
 
 type WSClient struct {
@@ -72,6 +75,10 @@ func NewWSClient(cfg WSClientConfig, be Backend, log *obs.Logger) *WSClient {
 	}
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = 90 * time.Second
+	}
+	cfg.Protocol = normalizeProtocol(cfg.Protocol)
+	if cfg.Protocol == ProtocolV12 {
+		cfg.Role = "Universal"
 	}
 	if !strings.Contains(cfg.Target, "://") {
 		cfg.Target = "ws://" + cfg.Target
@@ -163,16 +170,24 @@ func (w *WSClient) dialOnce(ctx context.Context) error {
 	if w.cfg.AccessToken != "" {
 		header.Set("Authorization", "Bearer "+w.cfg.AccessToken)
 	}
-	// aiocqhttp (AstrBot) requires these handshake headers; without them the
-	// server closes the connection right after the upgrade.
-	header.Set("X-Client-Role", strings.ToLower(w.cfg.Role))
-	self := "obrt"
-	if w.cfg.SelfID != 0 {
-		self = strconv.FormatInt(w.cfg.SelfID, 10)
-	}
-	header.Set("X-Self-ID", self)
-	header.Set("User-Agent", "obrt/1.0")
 	dialer := websocket.Dialer{ReadBufferSize: 4096, WriteBufferSize: 4096}
+	if w.cfg.Protocol == ProtocolV12 {
+		// V12 names the implementation in the subprotocol and the UA; the
+		// X-Self-ID / X-Client-Role pair belongs to the V11 handshake and is not
+		// sent here, because a V12 peer has no role concept to match.
+		header.Set("User-Agent", "OneBot/12 (qq) BreezeFlow")
+		dialer.Subprotocols = []string{"12.breezeflow"}
+	} else {
+		// aiocqhttp (AstrBot) requires these handshake headers; without them the
+		// server closes the connection right after the upgrade.
+		header.Set("X-Client-Role", strings.ToLower(w.cfg.Role))
+		self := "obrt"
+		if w.cfg.SelfID != 0 {
+			self = strconv.FormatInt(w.cfg.SelfID, 10)
+		}
+		header.Set("X-Self-ID", self)
+		header.Set("User-Agent", "obrt/1.0")
+	}
 	conn, _, err := dialer.DialContext(ctx, w.cfg.Target, header)
 	if err != nil {
 		return err
@@ -212,7 +227,7 @@ func (w *WSClient) serveConn(ctx context.Context, conn *websocket.Conn) {
 		return conn.WriteMessage(websocket.TextMessage, raw)
 	}
 
-	if frame := w.be.LifecycleFrame("connect"); frame != nil {
+	if frame := w.be.LifecycleFrame(w.cfg.Protocol, "connect"); frame != nil {
 		if err := write(frame); err != nil && w.log != nil {
 			w.log.Warnf("lifecycle write failed: %v", err)
 		}
@@ -222,8 +237,8 @@ func (w *WSClient) serveConn(ctx context.Context, conn *websocket.Conn) {
 	var closeOnce sync.Once
 	stop := func() { closeOnce.Do(func() { close(done) }) }
 
-	if w.cfg.Role != "Api" {
-		ch, cancel := w.be.SubscribeFormat(256, w.cfg.MessageFormat)
+	if w.cfg.Role != "Api" || w.cfg.Protocol == ProtocolV12 {
+		ch, cancel := w.be.SubscribeStyle(256, w.cfg.Protocol, w.cfg.MessageFormat)
 		defer cancel()
 		go func() {
 			defer stop()
@@ -297,8 +312,21 @@ func (w *WSClient) serveConn(ctx context.Context, conn *websocket.Conn) {
 		// Any frame proves the peer is alive; the deadline set at connect time
 		// would otherwise fire during a long or quiet period and kill an action.
 		refreshReadDeadline()
-		if w.cfg.Role == "Event" {
+		if w.cfg.Protocol != ProtocolV12 && w.cfg.Role == "Event" {
 			_ = write(mustJSON(model.Fail(model.RetBadRequest, "action rejected: event-only connection")))
+			continue
+		}
+		if w.cfg.Protocol == ProtocolV12 {
+			go func(raw []byte) {
+				// Same principal binding as the V11 path, so the permission gate,
+				// rate limit and concurrency checks cover V12 frames too.
+				groupID := w.cfg.PermissionGroupID
+				if groupID == "" {
+					groupID = permission.DefaultGroupID
+				}
+				actx := model.WithPrincipal(ctx, endpointPrincipal(w.cfg.InstanceID, w.cfg.ServerID, groupID))
+				_ = write(w.be.ExecuteV12JSON(actx, raw))
+			}(raw)
 			continue
 		}
 		// OneBot sets no response deadline: the caller owns the timeout, as in

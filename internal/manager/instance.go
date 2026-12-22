@@ -59,6 +59,7 @@ type HTTPConfig struct {
 	Path              string
 	AccessToken       string
 	MaxBody           int64
+	Protocol          string
 	PermissionGroupID string
 	RateLimit         *model.RateLimitOverride
 	Concurrency       *model.ConcurrencyLimit
@@ -72,6 +73,7 @@ type WSConfig struct {
 	AccessToken       string
 	Role              string
 	MaxPayload        int64
+	Protocol          string
 	PermissionGroupID string
 	RateLimit         *model.RateLimitOverride
 	Concurrency       *model.ConcurrencyLimit
@@ -238,6 +240,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 			Host: cfg.HTTP.Host, Port: cfg.HTTP.Port, Path: cfg.HTTP.Path,
 			AccessToken: cfg.HTTP.AccessToken, MaxBody: cfg.HTTP.MaxBody,
 			InstanceID: cfg.ID, ServerID: "http", PermissionGroupID: httpGroup,
+			Protocol: cfg.HTTP.Protocol,
 		}, inst.eng, inst.log)
 		inst.servers = append(inst.servers, &serverEntry{
 			spec: ui.ServerSpec{
@@ -246,6 +249,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				Token: cfg.HTTP.AccessToken, MaxBody: cfg.HTTP.MaxBody, Name: "onebot-http",
 				MessageFormat:     cfg.MessageFormat,
 				PermissionGroupID: httpGroup, RateLimit: cfg.HTTP.RateLimit, Concurrency: cfg.HTTP.Concurrency,
+				Protocol: cfg.HTTP.Protocol,
 			},
 			status: "stopped", http: inst.http,
 		})
@@ -256,6 +260,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 			Host: cfg.WS.Host, Port: cfg.WS.Port, Path: cfg.WS.Path,
 			AccessToken: cfg.WS.AccessToken, Role: cfg.WS.Role, MaxPayload: cfg.WS.MaxPayload,
 			InstanceID: cfg.ID, ServerID: "ws", PermissionGroupID: wsGroup,
+			Protocol: cfg.WS.Protocol,
 		}, inst.eng, inst.log)
 		inst.servers = append(inst.servers, &serverEntry{
 			spec: ui.ServerSpec{
@@ -264,6 +269,7 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				Token: cfg.WS.AccessToken, MaxPayload: cfg.WS.MaxPayload, Name: "onebot-ws",
 				MessageFormat:     cfg.MessageFormat,
 				PermissionGroupID: wsGroup, RateLimit: cfg.WS.RateLimit, Concurrency: cfg.WS.Concurrency,
+				Protocol: cfg.WS.Protocol,
 			},
 			status: "stopped", ws: inst.ws,
 		})
@@ -283,7 +289,8 @@ func newInstance(cfg Config, log *obs.Logger) (*instance, error) {
 				Host: extra.Host, Port: extra.Port, Path: extra.Path, Token: extra.Token,
 				Suffix: extra.Suffix, Enabled: extra.Enabled, Target: extra.Target,
 				RetrySecond: extra.RetrySecond, MessageFormat: extra.MessageFormat,
-				Report: extra.Report, ReportURL: extra.ReportURL,
+				Protocol: extra.Protocol,
+				Report:   extra.Report, ReportURL: extra.ReportURL,
 				MaxPayload: extra.MaxPayload, MaxBody: extra.MaxBody,
 				PermissionGroupID: extra.PermissionGroupID, RateLimit: extra.RateLimit, Concurrency: extra.Concurrency,
 				InstanceID: extra.InstanceID,

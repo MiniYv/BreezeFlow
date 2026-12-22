@@ -80,25 +80,31 @@ type QzoneConfig struct {
 }
 
 type OneBotHTTP struct {
-	Enabled           bool                     `json:"enabled"`
-	Host              string                   `json:"host"`
-	Port              int                      `json:"port"`
-	Path              string                   `json:"path"`
-	AccessToken       string                   `json:"accessToken"`
-	MaxBody           int64                    `json:"maxBodyBytes"`
+	Enabled     bool   `json:"enabled"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Path        string `json:"path"`
+	AccessToken string `json:"accessToken"`
+	MaxBody     int64  `json:"maxBodyBytes"`
+	// Protocol is "11" (default) or "12". V12 serves POST only and answers with
+	// its own envelope and retcodes.
+	Protocol          string                   `json:"protocol,omitempty"`
 	PermissionGroupID string                   `json:"permissionGroupId,omitempty"`
 	RateLimit         *model.RateLimitOverride `json:"rateLimit,omitempty"`
 	Concurrency       *model.ConcurrencyLimit  `json:"concurrency,omitempty"`
 }
 
 type OneBotWS struct {
-	Enabled           bool                     `json:"enabled"`
-	Host              string                   `json:"host"`
-	Port              int                      `json:"port"`
-	Path              string                   `json:"path"`
-	AccessToken       string                   `json:"accessToken"`
-	Role              string                   `json:"role"`
-	MaxPayload        int64                    `json:"maxPayloadBytes"`
+	Enabled     bool   `json:"enabled"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Path        string `json:"path"`
+	AccessToken string `json:"accessToken"`
+	Role        string `json:"role"`
+	MaxPayload  int64  `json:"maxPayloadBytes"`
+	// Protocol is "11" (default) or "12"; V12 has no role split and always
+	// behaves as Universal.
+	Protocol          string                   `json:"protocol,omitempty"`
 	PermissionGroupID string                   `json:"permissionGroupId,omitempty"`
 	RateLimit         *model.RateLimitOverride `json:"rateLimit,omitempty"`
 	Concurrency       *model.ConcurrencyLimit  `json:"concurrency,omitempty"`
@@ -122,6 +128,7 @@ type ServerConfig struct {
 	// RetrySecond is the first reconnect delay of a client-kind entry.
 	RetrySecond   int    `json:"retrySecond,omitempty"`
 	MessageFormat string `json:"messageFormat,omitempty"`
+	Protocol      string `json:"protocol,omitempty"`
 	Report        bool   `json:"report,omitempty"`
 	ReportURL     string `json:"reportUrl,omitempty"`
 	MaxPayload    int64  `json:"maxPayloadBytes,omitempty"`
@@ -445,6 +452,12 @@ func validateEndpointOverrides(field string, rate *model.RateLimitOverride, conc
 }
 
 // Validate checks ports, limits, concurrency and permission bindings.
+// validProtocol accepts an unset value (V11 by default) or one of the two
+// versions the transport actually implements.
+func validProtocol(p string) bool {
+	return p == "" || p == "11" || p == "12"
+}
+
 func (c *FileConfig) Validate() error {
 	if c == nil {
 		return fmt.Errorf("config: obrt config is nil")
@@ -500,6 +513,9 @@ func (c *FileConfig) Validate() error {
 			return fmt.Errorf("config: instance %s instanceConcurrency: %w", inst.ID, err)
 		}
 		httpField := fmt.Sprintf("instance %s onebot.http", inst.ID)
+		if !validProtocol(inst.OneBot.HTTP.Protocol) {
+			return fmt.Errorf("config: %s.protocol %q is not one of 11|12", httpField, inst.OneBot.HTTP.Protocol)
+		}
 		if err := validateOptionalGroupID(httpField+".permissionGroupId", inst.OneBot.HTTP.PermissionGroupID); err != nil {
 			return err
 		}
@@ -507,6 +523,9 @@ func (c *FileConfig) Validate() error {
 			return err
 		}
 		wsField := fmt.Sprintf("instance %s onebot.ws", inst.ID)
+		if !validProtocol(inst.OneBot.WS.Protocol) {
+			return fmt.Errorf("config: %s.protocol %q is not one of 11|12", wsField, inst.OneBot.WS.Protocol)
+		}
 		if err := validateOptionalGroupID(wsField+".permissionGroupId", inst.OneBot.WS.PermissionGroupID); err != nil {
 			return err
 		}
@@ -515,6 +534,9 @@ func (c *FileConfig) Validate() error {
 		}
 		for i, s := range inst.OneBot.Servers {
 			field := fmt.Sprintf("instance %s server[%d]", inst.ID, i)
+			if !validProtocol(s.Protocol) {
+				return fmt.Errorf("config: %s.protocol %q is not one of 11|12", field, s.Protocol)
+			}
 			if err := validateBindingGroupID(field+".permissionGroupId", s.PermissionGroupID); err != nil {
 				return err
 			}

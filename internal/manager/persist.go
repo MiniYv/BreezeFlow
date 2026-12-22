@@ -47,6 +47,7 @@ func (m *Manager) persistServers(inst *instance) error {
 			"suffix": entry.spec.Suffix, "enabled": entry.spec.Enabled,
 			"target": entry.spec.Target, "retrySecond": entry.spec.RetrySecond,
 			"messageFormat": entry.spec.MessageFormat,
+			"protocol":      entry.spec.Protocol,
 			"report":        entry.spec.Report,
 			"reportUrl":     entry.spec.ReportURL,
 			// These two keys must match ServerConfig's json tags or the values are
@@ -363,12 +364,14 @@ func applyInstanceConfig(obj map[string]any, cfg Config) {
 	httpSlot["enabled"], httpSlot["host"] = cfg.HTTP.Enabled, cfg.HTTP.Host
 	httpSlot["port"], httpSlot["path"] = cfg.HTTP.Port, cfg.HTTP.Path
 	httpSlot["accessToken"], httpSlot["maxBodyBytes"] = cfg.HTTP.AccessToken, cfg.HTTP.MaxBody
+	httpSlot["protocol"] = cfg.HTTP.Protocol
 	writePermissionFields(httpSlot, cfg.HTTP.PermissionGroupID, cfg.HTTP.RateLimit, cfg.HTTP.Concurrency)
 	wsSlot := mergeConfigMap(onebot, "ws")
 	wsSlot["enabled"], wsSlot["host"] = cfg.WS.Enabled, cfg.WS.Host
 	wsSlot["port"], wsSlot["path"] = cfg.WS.Port, cfg.WS.Path
 	wsSlot["accessToken"], wsSlot["role"] = cfg.WS.AccessToken, cfg.WS.Role
 	wsSlot["maxPayloadBytes"] = cfg.WS.MaxPayload
+	wsSlot["protocol"] = cfg.WS.Protocol
 	writePermissionFields(wsSlot, cfg.WS.PermissionGroupID, cfg.WS.RateLimit, cfg.WS.Concurrency)
 }
 
@@ -414,8 +417,8 @@ func instanceConfigMap(cfg Config) map[string]any {
 			"uiSendScript": cfg.UISendScript,
 		},
 		"onebot": map[string]any{
-			"http":    map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody},
-			"ws":      map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload},
+			"http":    map[string]any{"enabled": cfg.HTTP.Enabled, "host": cfg.HTTP.Host, "port": cfg.HTTP.Port, "path": cfg.HTTP.Path, "accessToken": cfg.HTTP.AccessToken, "maxBodyBytes": cfg.HTTP.MaxBody, "protocol": cfg.HTTP.Protocol},
+			"ws":      map[string]any{"enabled": cfg.WS.Enabled, "host": cfg.WS.Host, "port": cfg.WS.Port, "path": cfg.WS.Path, "accessToken": cfg.WS.AccessToken, "role": cfg.WS.Role, "maxPayloadBytes": cfg.WS.MaxPayload, "protocol": cfg.WS.Protocol},
 			"servers": cfg.Servers, "messageFormat": cfg.MessageFormat, "reportSelfMessage": cfg.ReportSelf,
 		},
 		"qzone": map[string]any{

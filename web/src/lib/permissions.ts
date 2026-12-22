@@ -148,6 +148,7 @@ export function blankServerForm(idSuffixPort: number): ServerFormState {
     target: "",
     retrySecond: 0,
     messageFormat: "array",
+    protocol: "11",
     report: false,
     reportUrl: "",
     maxPayload: DEFAULT_SERVER_MAX_PAYLOAD,

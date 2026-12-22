@@ -53,6 +53,11 @@ export default {
     off: "無効（保存後、一覧から再度オンにできます）",
     retrySecond: "再接続間隔（秒、0 はデフォルト）",
     targetLabel: "接続先 URL",
+    protocol: "プロトコル",
+    protocols: {
+      v11: "OneBot 11（v11）",
+      v12: "OneBot 12（v12）",
+    },
     messageFormat: "メッセージ形式",
   formats: {
     array: "配列（array）",

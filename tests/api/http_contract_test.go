@@ -44,12 +44,18 @@ func (b *backend) Subscribe(int) (<-chan []byte, func()) {
 	return ch, func() { close(ch) }
 }
 
+func (b *backend) ExecuteV12JSON(context.Context, []byte) []byte { return []byte(`{}`) }
+
+func (b *backend) SubscribeStyle(int, string, string) (<-chan []byte, func()) {
+	return b.Subscribe(0)
+}
+
 func (b *backend) SubscribeFormat(int, string) (<-chan []byte, func()) {
 	return b.Subscribe(0)
 }
 
-func (b *backend) LifecycleFrame(string) []byte { return []byte(`{}`) }
-func (b *backend) SelfID() int64                { return 10001 }
+func (b *backend) LifecycleFrame(string, string) []byte { return []byte(`{}`) }
+func (b *backend) SelfID() int64                        { return 10001 }
 func (b *backend) StatusTuple() (bool, bool, int64) {
 	return true, true, 1
 }

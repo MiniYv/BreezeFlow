@@ -27,6 +27,9 @@ type HTTPConfig struct {
 	InstanceID        string
 	ServerID          string
 	PermissionGroupID string
+	// Protocol is "11" or "12"; V12 has a stricter request shape (POST only,
+	// JSON content type, action errors inside a 200 response).
+	Protocol string
 }
 
 type HTTPServer struct {
@@ -44,6 +47,7 @@ func NewHTTP(cfg HTTPConfig, be Backend, log *obs.Logger) *HTTPServer {
 	if cfg.Path == "" {
 		cfg.Path = "/"
 	}
+	cfg.Protocol = normalizeProtocol(cfg.Protocol)
 	if cfg.MaxBody <= 0 {
 		cfg.MaxBody = model.DefaultHTTPMaxBodyBytes
 	}
@@ -138,6 +142,10 @@ func (h *HTTPServer) setStatus(status, detail string) {
 }
 
 func (h *HTTPServer) handle(w http.ResponseWriter, r *http.Request) {
+	if h.cfg.Protocol == ProtocolV12 {
+		h.handleV12(w, r)
+		return
+	}
 	if !pathMatches(r.URL.Path, h.cfg.Path) {
 		writeJSON(w, http.StatusNotFound, model.Fail(model.RetUnknownAction, "not found"))
 		return
@@ -185,6 +193,44 @@ func (h *HTTPServer) execute(w http.ResponseWriter, r *http.Request, body []byte
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleV12 serves the OneBot 12 HTTP shape: POST only, JSON body, and every
+// action error carried inside a 200 response as a retcode. The path-style and
+// GET conveniences above belong to V11 and are deliberately absent here.
+func (h *HTTPServer) handleV12(w http.ResponseWriter, r *http.Request) {
+	if !exactPath(r.URL.Path, h.cfg.Path) {
+		writeJSON(w, http.StatusNotFound, model.Fail(model.RetUnknownAction, "not found"))
+		return
+	}
+	if !authorized(r, h.cfg.AccessToken) {
+		writeJSON(w, http.StatusUnauthorized, model.Fail(model.RetUnauthorized, "unauthorized"))
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, model.Fail(model.RetBadRequest, "method not allowed"))
+		return
+	}
+	if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); ct != "" &&
+		!strings.HasPrefix(ct, "application/json") {
+		writeJSON(w, http.StatusUnsupportedMediaType, model.Fail(model.RetBadRequest, "unsupported content type"))
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, h.cfg.MaxBody+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, model.Fail(model.RetBadRequest, "read body: %v", err))
+		return
+	}
+	if int64(len(body)) > h.cfg.MaxBody {
+		writeJSON(w, http.StatusRequestEntityTooLarge, model.Fail(model.RetBadRequest, "body too large"))
+		return
+	}
+	// Same principal binding as the V11 path: the permission gate must apply to
+	// V12 actions too, otherwise a V12 endpoint would be a privileged bypass.
+	r = r.WithContext(model.WithPrincipal(r.Context(), h.principal()))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(h.be.ExecuteV12JSON(r.Context(), body))
+}
+
 func encodedQueryAction(action string, r *http.Request) []byte {
 	params := map[string]any{}
 	for k, v := range r.URL.Query() {
@@ -197,6 +243,17 @@ func encodedQueryAction(action string, r *http.Request) []byte {
 	}
 	raw, _ := json.Marshal(map[string]any{"action": action, "params": params})
 	return raw
+}
+
+// exactPath matches only the configured endpoint itself. V11 also accepts
+// path-style actions under the base path; V12 has no such form, so its handler
+// must not treat /get_status as a valid endpoint.
+func exactPath(actual, configured string) bool {
+	base := strings.TrimSuffix(configured, "/")
+	if base == "" {
+		return actual == "/" || actual == ""
+	}
+	return actual == base || actual == base+"/"
 }
 
 func pathMatches(actual, configured string) bool {

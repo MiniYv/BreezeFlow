@@ -13,6 +13,7 @@ import (
 	"obrt/internal/model"
 	"obrt/internal/obs"
 	"obrt/internal/onebot/actions"
+	"obrt/internal/onebot/convert"
 	"obrt/internal/qzone"
 	"obrt/internal/store"
 )
@@ -95,6 +96,9 @@ type subscriber struct {
 	// carries its own preference (a CQ-string bot and an array bot can talk to
 	// the same runtime), so the event is projected once per distinct value.
 	format string
+	// protocol is the OneBot version this consumer speaks: 11 or 12. The two
+	// differ in event shape, not only in how a message is rendered.
+	protocol string
 }
 
 type Engine struct {
@@ -121,6 +125,13 @@ type Engine struct {
 
 	hbStop chan struct{}
 	hbOnce sync.Once
+	// evRing keeps recent events for the V12 get_latest_events action. The
+	// notify channel is replaced and closed on every append, which wakes a
+	// poller waiting on an empty buffer.
+	evMu     sync.Mutex
+	evRing   []eventRecord
+	evNotify chan struct{}
+	eventSeq atomic.Int64
 	// mediaURL resolves a file reference to an http address a consumer can
 	// fetch. Optional: without it the file-url actions report unsupported.
 	mediaURL func(path string) (string, bool)
@@ -156,6 +167,7 @@ func New(cfg Config, host Host, st store.Store, log *obs.Logger) *Engine {
 		syntheticSends: make(map[int32]sentMemo),
 		seqIDs:         make(map[int64]int32),
 		pendingEcho:    make(map[convKey][]pendingEchoRef),
+		evNotify:       make(chan struct{}),
 	}
 	e.registerActions()
 	return e
@@ -354,19 +366,66 @@ func (e *Engine) Subscribe(buf int) (<-chan []byte, func()) {
 	return e.SubscribeFormat(buf, e.cfg.MessageFormat)
 }
 
-// SubscribeFormat subscribes with an explicit render style. An endpoint that
-// serves a CQ-string bot passes "string"; anything else gets the default.
+// ProtocolV11 and ProtocolV12 are the two wire shapes the runtime speaks. V12
+// changes the event model itself: detail_type instead of post_type plus
+// message_type, string ids, and no CQ-string message form.
+const (
+	ProtocolV11 = "11"
+	ProtocolV12 = "12"
+)
+
+// NormalizeProtocol maps an unset or unknown value onto V11, which stays the
+// default so an existing config keeps its behaviour.
+func NormalizeProtocol(p string) string {
+	if p == ProtocolV12 {
+		return ProtocolV12
+	}
+	return ProtocolV11
+}
+
+func normalizeFormat(protocol, format string) string {
+	if protocol == ProtocolV12 {
+		// V12 defines the message field as a segment array only.
+		return "array"
+	}
+	if format != "string" {
+		return "array"
+	}
+	return format
+}
+
+// style is one render target: a protocol version plus, for V11, the message
+// form. Two consumers on one runtime may speak different protocols.
+type style struct {
+	protocol string
+	format   string
+}
+
+func (s style) label() string {
+	if s.protocol == ProtocolV12 {
+		return ProtocolV12
+	}
+	return ProtocolV11 + ":" + s.format
+}
+
+// SubscribeFormat subscribes with an explicit render style for OneBot 11. An
+// endpoint that serves a CQ-string bot passes "string"; anything else gets the
+// default.
 func (e *Engine) SubscribeFormat(buf int, format string) (<-chan []byte, func()) {
+	return e.SubscribeStyle(buf, ProtocolV11, format)
+}
+
+// SubscribeStyle subscribes for one protocol version and render style.
+func (e *Engine) SubscribeStyle(buf int, protocol, format string) (<-chan []byte, func()) {
 	if buf <= 0 {
 		buf = 128
 	}
-	if format != "string" {
-		format = "array"
-	}
+	protocol = NormalizeProtocol(protocol)
+	format = normalizeFormat(protocol, format)
 	e.mu.Lock()
 	id := e.subNext
 	e.subNext++
-	s := &subscriber{ch: make(chan []byte, buf), format: format}
+	s := &subscriber{ch: make(chan []byte, buf), format: format, protocol: protocol}
 	e.subs[id] = s
 	e.mu.Unlock()
 	return s.ch, func() {
@@ -382,14 +441,14 @@ func (e *Engine) SubscribeFormat(buf int, format string) (<-chan []byte, func())
 	}
 }
 
-// broadcastFrame delivers one already-rendered frame. Only subscribers whose
-// format matches receive it; callers use broadcastEvent when both styles may be
-// needed.
-func (e *Engine) broadcast(frame []byte, format string) {
+// broadcastFrame delivers one already-rendered frame. Only subscribers of the
+// same style receive it; callers project once per style, not once per
+// connection.
+func (e *Engine) broadcast(frame []byte, st style) {
 	e.mu.Lock()
 	var dead []int64
 	for id, s := range e.subs {
-		if s.closed || s.format != format {
+		if s.closed || s.protocol != st.protocol || s.format != st.format {
 			continue
 		}
 		select {
@@ -414,49 +473,26 @@ func (e *Engine) broadcast(frame []byte, format string) {
 	}
 }
 
-// broadcastAll delivers one frame to every subscriber regardless of format; it is
-// for lifecycle and heartbeat frames, which carry no message payload.
-func (e *Engine) broadcastAll(frame []byte) {
+// stylesInUse reports the distinct render targets currently subscribed, so an
+// event is projected once per style instead of once per connection.
+func (e *Engine) stylesInUse() []style {
 	e.mu.Lock()
-	var dead []int64
-	for id, s := range e.subs {
+	defer e.mu.Unlock()
+	seen := map[style]bool{}
+	out := make([]style, 0, 2)
+	for _, s := range e.subs {
 		if s.closed {
 			continue
 		}
-		select {
-		case s.ch <- frame:
-			s.drops = 0
-		default:
-			s.drops++
-			if s.drops > 8 {
-				s.closed = true
-				close(s.ch)
-				dead = append(dead, id)
-			}
-		}
-	}
-	for _, id := range dead {
-		delete(e.subs, id)
-	}
-	e.mu.Unlock()
-}
-
-// formatsInUse reports the distinct render styles currently subscribed, so an
-// event is projected once per style instead of once per connection.
-func (e *Engine) formatsInUse() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	seen := map[string]bool{}
-	out := make([]string, 0, 2)
-	for _, s := range e.subs {
-		if s.closed || seen[s.format] {
+		st := style{protocol: s.protocol, format: s.format}
+		if seen[st] {
 			continue
 		}
-		seen[s.format] = true
-		out = append(out, s.format)
+		seen[st] = true
+		out = append(out, st)
 	}
 	if len(out) == 0 {
-		out = append(out, e.cfg.MessageFormat)
+		out = append(out, style{protocol: ProtocolV11, format: normalizeFormat(ProtocolV11, e.cfg.MessageFormat)})
 	}
 	return out
 }
@@ -493,7 +529,36 @@ func (e *Engine) heartbeatLoop() {
 	}
 }
 
-func (e *Engine) LifecycleFrame(lifecycle string) []byte {
+// LifecycleFrame renders the frame a transport sends right after a connection
+// is established. V12 requires meta.connect as the first event and names the
+// implementation version; V11 keeps its meta_event lifecycle form.
+func (e *Engine) LifecycleFrame(protocol, lifecycle string) []byte {
+	if NormalizeProtocol(protocol) == ProtocolV12 {
+		frame := map[string]any{
+			"id":          e.newEventID(),
+			"time":        float64(time.Now().UnixMilli()) / 1000,
+			"type":        "meta",
+			"detail_type": "connect",
+			"sub_type":    "",
+			"version": map[string]any{
+				"impl":           "BreezeFlow",
+				"version":        e.cfg.AppVersion,
+				"onebot_version": ProtocolV12,
+			},
+		}
+		if lifecycle != "connect" {
+			// enable/disable have no standard V12 detail type; the extension
+			// keeps the lifecycle visible without pretending to be a connect.
+			frame["detail_type"] = "qq.lifecycle"
+			frame["sub_type"] = lifecycle
+			delete(frame, "version")
+		}
+		f, err := json.Marshal(frame)
+		if err != nil {
+			return nil
+		}
+		return f
+	}
 	_, body := e.statusBody()
 	f, err := json.Marshal(map[string]any{
 		"time":            time.Now().Unix(),
@@ -508,53 +573,77 @@ func (e *Engine) LifecycleFrame(lifecycle string) []byte {
 }
 
 func (e *Engine) BroadcastLifecycle(lifecycle string) {
-	e.broadcastAll(e.LifecycleFrame(lifecycle))
+	for _, st := range e.stylesInUse() {
+		if f := e.LifecycleFrame(st.protocol, lifecycle); f != nil {
+			e.broadcast(f, st)
+		}
+	}
 }
 
 func (e *Engine) BroadcastHeartbeat(interval time.Duration) {
-	f, err := json.Marshal(map[string]any{
-		"time":            time.Now().Unix(),
-		"self_id":         e.SelfID(),
-		"post_type":       "meta_event",
-		"meta_event_type": "heartbeat",
-		"status":          e.statusBodyMap(),
-		"interval":        int64(interval / time.Millisecond),
-	})
-	if err != nil {
-		return
+	for _, st := range e.stylesInUse() {
+		var f []byte
+		var err error
+		if st.protocol == ProtocolV12 {
+			f, err = json.Marshal(map[string]any{
+				"id":          e.newEventID(),
+				"time":        float64(time.Now().UnixMilli()) / 1000,
+				"type":        "meta",
+				"detail_type": "heartbeat",
+				"sub_type":    "",
+				"interval":    int64(interval / time.Millisecond),
+			})
+		} else {
+			f, err = json.Marshal(map[string]any{
+				"time":            time.Now().Unix(),
+				"self_id":         e.SelfID(),
+				"post_type":       "meta_event",
+				"meta_event_type": "heartbeat",
+				"status":          e.statusBodyMap(),
+				"interval":        int64(interval / time.Millisecond),
+			})
+		}
+		if err != nil {
+			continue
+		}
+		e.broadcast(f, st)
 	}
-	e.broadcastAll(f)
 }
 
-// Event projects a runtime event into the OneBot v11 event form and
-// broadcasts it. MessageFormat selects array or CQ string form.
+// Event projects a runtime event into every subscribed protocol shape and
+// broadcasts it. The V11 projection is always computed first because message
+// bookkeeping (get_msg, recall ids) is defined in terms of it, even when only a
+// V12 consumer is attached.
 func (e *Engine) Event(ev model.Event) {
 	e.eventsIn.Add(1)
 	statusCommand := e.handleStatusCommand(ev)
 	// One debug line per emitted event, so an operator can confirm what the
 	// runtime reported without attaching a client to the websocket.
 	if e.log != nil {
-		e.log.Debugf("emit %s post_type=%s group=%d user=%d", ev.Kind, ev.Kind, ev.GroupID, ev.UserID)
+		e.log.Debugf("emit %s group=%d user=%d", ev.Kind, ev.GroupID, ev.UserID)
 	}
-	var firstOut map[string]any
-	for _, format := range e.formatsInUse() {
-		out, err := e.projectWith(ev, format)
+	id := e.newEventID()
+	e.rememberEvent(ev, id)
+
+	v11, _ := e.project(ev)
+	for _, st := range e.stylesInUse() {
+		out, err := e.projectStyle(ev, st, id)
 		if err != nil {
 			if e.log != nil {
 				e.log.Warnf("project event failed: %v", err)
 			}
 			continue
 		}
-		if firstOut == nil {
-			firstOut = out
+		if out == nil {
+			continue
 		}
 		b, err := e.encode(out)
 		if err != nil {
 			continue
 		}
-		e.broadcast(b, format)
+		e.broadcast(b, st)
 	}
-	if firstOut == nil {
+	if v11 == nil {
 		return
 	}
 	if statusCommand && !e.cfg.RouteStatusCommands {
@@ -565,9 +654,17 @@ func (e *Engine) Event(ev model.Event) {
 		// Persist off the event path: BoltDB commits fsync, which would otherwise
 		// stall the next inbound event by the full write latency. History paths
 		// call rememberMessage synchronously themselves.
-		go e.rememberMessage(ev, firstOut)
+		go e.rememberMessage(ev, v11)
 		e.updateSentSeq(ev)
 	}
+}
+
+// projectStyle renders one event for a specific protocol and message form.
+func (e *Engine) projectStyle(ev model.Event, st style, id string) (map[string]any, error) {
+	if st.protocol == ProtocolV12 {
+		return convert.NewV12(e.SelfID(), e.cfg.ReportSelfMessage).Event(ev, id)
+	}
+	return e.projectWith(ev, st.format)
 }
 
 func (e *Engine) statusBody() (int64, map[string]any) {

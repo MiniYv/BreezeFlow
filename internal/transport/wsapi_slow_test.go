@@ -30,13 +30,17 @@ func (s *slowWSBackend) ExecuteJSON(ctx context.Context, raw []byte) model.Actio
 	return model.OK(map[string]any{"action": req.Action})
 }
 
-func (s *slowWSBackend) Subscribe(int) (<-chan []byte, func()) { return make(chan []byte), func() {} }
+func (s *slowWSBackend) ExecuteV12JSON(context.Context, []byte) []byte { return nil }
+func (s *slowWSBackend) Subscribe(int) (<-chan []byte, func())         { return make(chan []byte), func() {} }
 func (s *slowWSBackend) SubscribeFormat(int, string) (<-chan []byte, func()) {
 	return make(chan []byte), func() {}
 }
-func (s *slowWSBackend) LifecycleFrame(string) []byte     { return nil }
-func (s *slowWSBackend) SelfID() int64                    { return 1 }
-func (s *slowWSBackend) StatusTuple() (bool, bool, int64) { return true, true, 0 }
+func (s *slowWSBackend) SubscribeStyle(int, string, string) (<-chan []byte, func()) {
+	return make(chan []byte), func() {}
+}
+func (s *slowWSBackend) LifecycleFrame(string, string) []byte { return nil }
+func (s *slowWSBackend) SelfID() int64                        { return 1 }
+func (s *slowWSBackend) StatusTuple() (bool, bool, int64)     { return true, true, 0 }
 
 func TestWSSlowActionKeepsConnectionAlive(t *testing.T) {
 	be := &slowWSBackend{delay: 500 * time.Millisecond}
