@@ -382,12 +382,23 @@ func (e *Engine) SubscribeFormat(buf int, format string) (<-chan []byte, func())
 	}
 }
 
+// maxSubscriberDrops is how many consecutive frames a subscriber may miss
+// before it is evicted. The transport sees only a closed channel, so the socket
+// then dies without a close frame; logging the eviction is the only way an
+// operator can tell a slow consumer from a network fault.
+const maxSubscriberDrops = 8
+
+type evictedSub struct {
+	id    int64
+	drops int
+}
+
 // broadcastFrame delivers one already-rendered frame. Only subscribers whose
 // format matches receive it; callers use broadcastEvent when both styles may be
 // needed.
 func (e *Engine) broadcast(frame []byte, format string) {
 	e.mu.Lock()
-	var dead []int64
+	var dead []evictedSub
 	for id, s := range e.subs {
 		if s.closed || s.format != format {
 			continue
@@ -397,18 +408,19 @@ func (e *Engine) broadcast(frame []byte, format string) {
 			s.drops = 0
 		default:
 			s.drops++
-			if s.drops > 8 {
+			if s.drops > maxSubscriberDrops {
 				s.closed = true
 				close(s.ch)
-				dead = append(dead, id)
+				dead = append(dead, evictedSub{id: id, drops: s.drops})
 			}
 		}
 	}
-	for _, id := range dead {
-		delete(e.subs, id)
+	for _, d := range dead {
+		delete(e.subs, d.id)
 	}
 	count := len(e.subs)
 	e.mu.Unlock()
+	e.logEvicted(dead, format)
 	if count > 0 {
 		e.eventsOut.Add(1)
 	}
@@ -418,7 +430,7 @@ func (e *Engine) broadcast(frame []byte, format string) {
 // for lifecycle and heartbeat frames, which carry no message payload.
 func (e *Engine) broadcastAll(frame []byte) {
 	e.mu.Lock()
-	var dead []int64
+	var dead []evictedSub
 	for id, s := range e.subs {
 		if s.closed {
 			continue
@@ -428,17 +440,32 @@ func (e *Engine) broadcastAll(frame []byte) {
 			s.drops = 0
 		default:
 			s.drops++
-			if s.drops > 8 {
+			if s.drops > maxSubscriberDrops {
 				s.closed = true
 				close(s.ch)
-				dead = append(dead, id)
+				dead = append(dead, evictedSub{id: id, drops: s.drops})
 			}
 		}
 	}
-	for _, id := range dead {
-		delete(e.subs, id)
+	for _, d := range dead {
+		delete(e.subs, d.id)
 	}
 	e.mu.Unlock()
+	e.logEvicted(dead, "")
+}
+
+// logEvicted names the consumer that lost its socket to a full buffer. The
+// transport can only observe "channel closed", which reads like a network drop,
+// so the reason has to be recorded here.
+func (e *Engine) logEvicted(dead []evictedSub, format string) {
+	for _, d := range dead {
+		if format == "" {
+			e.log.Warnf("subscriber %d evicted after %d consecutive unbuffered frames", d.id, d.drops)
+			continue
+		}
+		e.log.Warnf("subscriber %d evicted after %d consecutive unbuffered frames (format=%s)",
+			d.id, d.drops, format)
+	}
 }
 
 // formatsInUse reports the distinct render styles currently subscribed, so an

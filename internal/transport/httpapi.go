@@ -100,7 +100,15 @@ func (h *HTTPServer) Start() error {
 	h.ln = ln
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", h.handle)
-	h.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// The body of an action is a small JSON frame, so the request side can be
+	// bounded. The write side is left open on purpose: a media send may run for
+	// the whole command timeout, and a write deadline would cut the reply off.
+	h.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
 	h.setStatus(StatusOK, "listening "+ln.Addr().String())
 	if h.log != nil {
 		h.log.Infof("listening %s path=%s", ln.Addr(), h.cfg.Path)

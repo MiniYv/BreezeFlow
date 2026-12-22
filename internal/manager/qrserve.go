@@ -52,7 +52,7 @@ const (
 	// qrRefreshBeat is how often the keeper checks whether a new code is due.
 	qrRefreshBeat = 4 * time.Second
 	// qrRealLife is what a code actually survives, measured on the live client by the
-// operator: scans fail from about twenty seconds on, so the window is that short;
+	// operator: scans fail from about twenty seconds on, so the window is that short;
 	// the kernel reports 120s but a scan past ~60s is already rejected, so the
 	// replacement happens well before that.
 	qrRealLife = 20 * time.Second
@@ -447,7 +447,14 @@ func startQRServe(link *qqLink) (*http.Server, error) {
 		w.Header().Set("cache-control", "no-store")
 		_, _ = w.Write([]byte(qrPage))
 	})
-	srv := &http.Server{Addr: fmt.Sprintf("0.0.0.0:%d", QRPort), Handler: mux}
+	srv := &http.Server{
+		Addr:              fmt.Sprintf("0.0.0.0:%d", QRPort),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	link.adoptQRServe(srv)
 	startQRRefresher(link)
 	go link.tryQuickLogin(context.Background())
