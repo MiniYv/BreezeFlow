@@ -65,7 +65,18 @@ jobs:
           go run ./scripts/check_sdk.go .
       - name: test
         if: matrix.full
-        run: go test ./... -count=1
+        shell: bash
+        run: |
+          set -o pipefail
+          go test ./... -count=1 2>&1 | tee /tmp/gotest.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -E '^(--- FAIL|FAIL|panic:|DATA RACE)' /tmp/gotest.log | head -30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -40 /tmp/gotest.log
+          fi
+          exit "$status"
       - name: cross build linux/arm64
         if: matrix.full
         env:
@@ -86,7 +97,18 @@ jobs:
           cache: true
       - name: go test -race
         # checkptr flags the upstream silk-go cgo wrapper under -race.
-        run: go test -race -gcflags=all=-d=checkptr=0 ./... -count=1
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -gcflags=all=-d=checkptr=0 ./... -count=1 2>&1 | tee /tmp/race.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -E '^(--- FAIL|FAIL|panic:|DATA RACE)' /tmp/race.log | head -30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -60 /tmp/race.log
+          fi
+          exit "$status"
 
   web:
     name: web
